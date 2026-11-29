@@ -31,6 +31,8 @@
 
 #include <cstdlib>
 #include <memory>
+#include <string>
+#include <utility>
 #include <stdexcept>
 #include <vector>
 
@@ -40,6 +42,7 @@
 #include "../dtypes.hpp"
 #include "../run_options.hpp"
 #include "../own_lu_config.hpp"
+#include "../diagnostics.hpp"
 #include "../own_lu/lu_plan.hpp"
 #include "../own_lu/batched_lu.cuh"   // default_pivot_eps
 
@@ -90,6 +93,12 @@ public:
 
     // The options init() takes (linear_solver_options, resolved by the Python side)
     void set_config(const OwnLuConfig& c) { cfg_ = c; }
+    // The diagnostics asked for (diagnostics.hpp): profile times the low-rank phases (a stream sync
+    // each), low_rank_check computes every low-rank solve's residual
+    void set_diagnostics(const DiagnosticsConfig& d) { diag_ = d; }
+    // The run's diagnostics: the launch structure under "<role>/top_lu", the low-rank path's counts
+    // (+ phase times, residuals) under "<role>/low_rank"; the counters reset once taken
+    void take_diagnostics(std::vector<DiagnosticEntry>& out, const std::string& role);
 
 private:
     struct Launch { int offset, count, k; bool is_u; int mc = 0; };  // mc: longest chain
@@ -195,7 +204,7 @@ private:
     // reference's but for at most lr_Kf_ rows needs no solve (z = z_ref + columns of the inverse: x is z_ref plus
     // a combination of columns); the others are solved on the reference's factors.
     bool lr_on_ = false, is_ref_ = false;
-    bool lr_ready_ = false, lr_failed_ = false, lr_inv_ready_ = false, lr_stats_ = false;
+    bool lr_ready_ = false, lr_failed_ = false, lr_inv_ready_ = false, lr_prof_ = false;
     bool lr_requested_ = false;   // GPUSIM2GRID_OWN_LU_LOWRANK set when init() ran
     std::string lr_reason_;       // why the path is off ("" while it is on): the report's note
     double lr_max_mb_ = 4096.;
@@ -204,6 +213,15 @@ private:
     bool plan_cache_used_ = true;
     bool pdl_ = true;             // every launch with programmatic dependent launch (OwnLuOptions.pdl)
     OwnLuConfig cfg_;
+    DiagnosticsConfig diag_;
+    // diagnostics (take_diagnostics): the low-rank path's counters since the last take -- matrices
+    // classified, kept by the samples, candidates (and by modified rows), solved on the reference / by
+    // columns --, its phase times (profile: name -> ms, calls) and the residual check
+    long long dg_fact_ = 0, dg_matrices_ = 0, dg_kept_ = 0, dg_cand_ = 0, dg_solved_ref_ = 0, dg_by_cols_ = 0;
+    long long dg_hist_[17] = {};
+    std::vector<std::pair<std::string, std::pair<double, long long>>> lr_phase_;   // in first-run order
+    long long chk_calls_ = 0, chk_lanes_[2] = {0, 0}, chk_bad_[2] = {0, 0};
+    double chk_worst_[2] = {0., 0.};
     int lr_K_ = 12;        // most modified rows of a candidate
     int lr_ref_[3] = {0, 1, 2};   // the matrices of the first factorization the reference is the majority of
     int lr_min_ = 32;      // fewest candidates worth the path

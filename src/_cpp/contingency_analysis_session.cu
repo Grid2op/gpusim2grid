@@ -402,6 +402,7 @@ BatchDriverConfig ContingencyAnalysisSession::_current_config() const
     c.reordering_alg             = reordering_alg_;
     c.linear_solver              = linear_solver_;
     c.own_lu                     = own_lu_config_;
+    c.diagnostics                = diagnostics_config_;
     c.matching_alg               = matching_alg_;
     c.pivot_epsilon_alg          = pivot_epsilon_alg_;
     c.ir_n_steps                 = ir_n_steps_;
@@ -811,7 +812,8 @@ void ContingencyAnalysisSession::run()
             nb_iter_per_round_,
             tol_,
             linear_solver_,
-            own_lu_config_);
+            own_lu_config_,
+            diagnostics_config_);
         t_sess_driver_ctor_ms = ms_since(t_ctor0);
         driver_cfg_ = cfg;
         ++driver_build_counter_;
@@ -916,6 +918,7 @@ void ContingencyAnalysisSession::run()
     // The outer loops: the model decides on every row (a contingency keeps the
     // grid's targets).
     solver_->outer_hook_ = outer_.get();
+    if (outer_) outer_->set_diagnostics(diagnostics_config_);
     if (outer_) {
         outer_->set_row_targets(static_cast<int>(contingencies_.size()), {}, {});
         // the buses each contingency masks, as its loops see them
@@ -2177,6 +2180,15 @@ GenPvReleaseViolationsResult ContingencyAnalysisSession::get_gen_pv_release_viol
     if (!solver_) throw std::runtime_error("ContingencyAnalysisSession: call run() first");
     return physical_checks::fetch_gen_pv_release(phys_, *solver_, /*n_case=*/true, "ContingencyAnalysisSession",
                                                  timings_.t_copy_violations_to_host_ms);
+}
+
+std::vector<DiagnosticEntry> ContingencyAnalysisSession::collect_diagnostics()
+{
+    std::vector<DiagnosticEntry> out;
+    if (solver_) solver_->take_diagnostics(out);
+    if (outer_) outer_->take_diagnostics(out);
+    timings_.diagnostics = out;
+    return out;
 }
 
 LinearSolverApplied ContingencyAnalysisSession::get_linear_solver_applied() const

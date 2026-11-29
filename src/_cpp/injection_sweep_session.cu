@@ -179,6 +179,7 @@ BatchDriverConfig InjectionSweepSession::_current_config() const
     c.reordering_alg             = reordering_alg_;
     c.linear_solver              = linear_solver_;
     c.own_lu                     = own_lu_config_;
+    c.diagnostics                = diagnostics_config_;
     c.matching_alg               = matching_alg_;
     c.pivot_epsilon_alg          = pivot_epsilon_alg_;
     c.ir_n_steps                 = ir_n_steps_;
@@ -293,7 +294,8 @@ void InjectionSweepSession::run()
             nb_iter_per_round_,
             tol_,
             linear_solver_,
-            own_lu_config_);
+            own_lu_config_,
+            diagnostics_config_);
         driver_cfg_ = cfg;
         ++driver_build_counter_;
     } else {
@@ -332,6 +334,7 @@ void InjectionSweepSession::run()
 
     // The outer loops: the model decides on every row, from the rows' own targets.
     solver_->outer_hook_ = outer_.get();
+    if (outer_) outer_->set_diagnostics(diagnostics_config_);
     if (outer_) {
         outer_->set_row_targets(n_scenarios_, outer_gen_p_, {});
         // the rows' generator set-points, and the groups' v_set they drive
@@ -643,6 +646,15 @@ void InjectionSweepSession::set_gen_pv_release_targets(Eigen::Ref<const RealMatR
 {
     gen_pv_release_targets_       = targets;
     gen_pv_release_targets_dirty_ = true;
+}
+
+std::vector<DiagnosticEntry> InjectionSweepSession::collect_diagnostics()
+{
+    std::vector<DiagnosticEntry> out;
+    if (solver_) solver_->take_diagnostics(out);
+    if (outer_) outer_->take_diagnostics(out);
+    timings_.diagnostics = out;
+    return out;
 }
 
 LinearSolverApplied InjectionSweepSession::get_linear_solver_applied() const

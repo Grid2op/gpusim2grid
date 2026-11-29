@@ -127,6 +127,11 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         steps, the pivot clamp, ...); a field not given falls back to its
         ``GPUSIM2GRID_*`` variable. See :attr:`linear_solver_options`;
         mutable, next run. :meth:`effective_options` reports what each run used.
+    diagnostics : Diagnostics, dict or None, default None
+        The diagnostics that cost something (pivot counts, profiles, the
+        low-rank residual check, the J dump); a field not given falls back to
+        its ``GPUSIM2GRID_*`` variable. See :attr:`diagnostics`; mutable, next
+        run. :meth:`diagnostic_data` gives what each run measured.
     debug_base_case : bool, default False
         Opt-in diagnostic; see :class:`InjectionSweepGPU`.
     scaling_max_voltage_change, max_dVa, max_dVm : bool/float or None
@@ -239,7 +244,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
                  use_bridge=None, handle_disconnected_grid=False,
                  compute_limit_violations=False, reordering_alg=None,
                  matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver=None, linear_solver_options=None, debug_base_case=False,
+                 linear_solver=None, linear_solver_options=None, diagnostics=None, debug_base_case=False,
                  scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                  use_distributed_slack=True,
                  compute_physical_violations=False, redistribute_slack=False,
@@ -402,6 +407,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         # SchedulingFacadeMixin.linear_solver (the base case stays on cuDSS).
         self._inner.linear_solver = linear_solver
         self._inner.linear_solver_options = linear_solver_options
+        self._inner.diagnostics = diagnostics
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)

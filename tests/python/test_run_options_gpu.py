@@ -4,7 +4,8 @@
 
 """The run options report against real runs (docs/dev_notes/run_options.md): what the
 driver's solver read back (``LinearSolverApplied``) reaches ``effective_options()`` and the
-run's timings, with the origins of the requested values. The host-side logic is in
+run's timings, with the origins of the requested values; and what a run measured about
+itself (``diagnostic_data()``, ``timings.diagnostics``). The host-side logic is in
 test_run_options_report.py."""
 
 import warnings
@@ -19,7 +20,9 @@ pytestmark = requires_gpu
 PREC = "fp32" if _cpp.is_fp32 else "fp64"
 
 _VARS = ("GPUSIM2GRID_OWN_LU_TOP", "GPUSIM2GRID_OWN_LU_LOWRANK", "GPUSIM2GRID_OWN_LU_LOWRANK_MIN",
-         "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "GPUSIM2GRID_OWN_LU_EPS")
+         "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "GPUSIM2GRID_OWN_LU_EPS",
+         "GPUSIM2GRID_COUNT_PIVOTS", "GPUSIM2GRID_OC_PROFILE", "GPUSIM2GRID_OWN_LU_LOWRANK_CHECK",
+         "GPUSIM2GRID_DUMP_J", "GPUSIM2GRID_DUMP_J_MAX")
 
 
 def _grid(case):
@@ -317,3 +320,128 @@ def test_options_block_for_a_timed_region(case118, clean_env, no_defaults):
         assert (at.value, at.origin, at.applied) == ("True", "process_default", "True")
     ca.compute(batch_size=64)
     assert ca.effective_options()["async_timers"].applied == "False"
+
+
+# ------------------------------------------------------------------- diagnostics as data
+def test_diagnostics_travel_with_the_timings(case118, clean_env):
+    """BatchedLu's launch structure is measured on every run, with nothing asked: it is in
+    diagnostic_data(), timings.diagnostics and timings.to_dict()["diagnostics"] alike."""
+    from gpusim2grid import DiagnosticsReport
+    ca = _n1(case118, "own_lu", linear_solver_options={"top": False})
+    assert len(ca.diagnostic_data()) == 0                      # before the first run
+    ca.compute(batch_size=64)
+    diag = ca.diagnostic_data()
+    assert 0 < diag["forward/own_lu", "matrices"] <= 64      # the chunk capacity (rebalanced over the active rows)
+    assert diag["forward/own_lu", "factor launches"] > 0
+    assert DiagnosticsReport.from_timings(ca.timings).to_list() == diag.to_list()
+    assert ca.timings.to_dict()["diagnostics"] == diag.to_list()
+    assert "forward/own_lu" in str(diag)
+    # nothing costly by default: no time measured anywhere
+    assert not any(e["unit"] == "ms" for e in diag)
+
+
+def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env):
+    """The low-rank path's counts are always there (they cost nothing: the classification
+    already downloads them); its phase times only with Diagnostics(profile=True), the
+    residual check with low_rank_check=True. The counters are the run's: a hot re-run
+    reports its own."""
+    opts = {"top": True, "low_rank": True}
+    ca = _n1(case118, "own_lu", linear_solver_options=opts)
+    ca.compute(batch_size=64)
+    if not _top_built(ca):
+        pytest.skip("own LU top not compiled in")
+    if _cpp.is_fp32:
+        pytest.skip("the low-rank path is FP64 only")
+    d1 = ca.diagnostic_data()
+    lr = d1.to_dict()["forward/low_rank"]
+    ap = ca.solver._s.get_linear_solver_applied()
+    assert lr["candidates"] == ap.low_rank_matrices_taken > 0
+    assert lr["matrices classified"] == ap.low_rank_matrices_seen
+    assert not any(k.startswith("phase:") or k.startswith("check:") for k in lr)
+    ca.compute(batch_size=64)                                   # hot: same driver, its own counts
+    assert ca.solver._s.driver_build_counter == 1
+    assert ca.diagnostic_data()["forward/low_rank", "candidates"] == lr["candidates"]
+    ca.diagnostics = {"profile": True, "low_rank_check": True}    # a new driver
+    ca.compute(batch_size=64)
+    d3 = ca.diagnostic_data()
+    phases = [e for e in d3.select("forward/low_rank") if e["name"].startswith("phase:")]
+    assert phases and all(e["unit"] == "ms" and e["count"] > 0 for e in phases)
+    worst = d3["forward/low_rank", "check: worst residual, low-rank lanes"]
+    assert 0 <= worst < 1e-8
+    rep = ca.effective_options()
+    assert (rep["diag.profile"].origin, rep["diag.profile"].value) == ("argument", "True")
+
+
+def test_count_pivots_by_argument_or_variable(case118, clean_env):
+    """count_pivots fills timings.cudss_npivots_* whichever way it is asked for, the
+    argument winning over the variable."""
+    ca = _n1(case118, "own_lu")
+    ca.compute(batch_size=64)
+    assert ca.timings.cudss_npivots_reads == 0
+    ca.diagnostics.count_pivots = True                          # a field of the kept object
+    ca.compute(batch_size=64)
+    assert ca.timings.cudss_npivots_reads > 0
+    clean_env.setenv("GPUSIM2GRID_COUNT_PIVOTS", "1")
+    ca.diagnostics.count_pivots = False
+    ca.compute(batch_size=64)
+    assert ca.timings.cudss_npivots_reads == 0
+    e = ca.effective_options()["diag.count_pivots"]
+    assert (e.value, e.origin, e.overridden) == ("False", "argument", ["env_var GPUSIM2GRID_COUNT_PIVOTS=1"])
+    ca.diagnostics = None
+    ca.compute(batch_size=64)
+    assert ca.timings.cudss_npivots_reads > 0
+    assert ca.effective_options()["diag.count_pivots"].origin == "env_var"
+
+
+def test_dump_j_by_argument(case118, clean_env, tmp_path):
+    ca = _n1(case118, "own_lu", diagnostics={"dump_j": tmp_path, "dump_j_max": 1})
+    ca.compute(batch_size=16)
+    metas = list(tmp_path.glob("h*_meta.txt"))
+    assert len(metas) == 1
+    h = metas[0].name.split("_")[0]
+    assert len(list(tmp_path.glob(f"{h}_vals_*"))) == 1
+    assert ca.diagnostic_data()["forward/dump_j", f"{h}: J values dumped"] == 1
+
+
+def test_retired_variable_is_reported(case118, clean_env):
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_STATS", "1")
+    ca = _n1(case118)
+    ca.compute(batch_size=64)
+    assert any("GPUSIM2GRID_OWN_LU_STATS no longer does anything" in w for w in ca.effective_options().warnings)
+
+
+def test_diagnostics_process_default(case118, clean_env, no_defaults):
+    import gpusim2grid
+    ca = _n1(case118, "own_lu")
+    with gpusim2grid.options(diagnostics={"count_pivots": True}):
+        ca.compute(batch_size=64)
+        assert ca.timings.cudss_npivots_reads > 0
+        assert ca.effective_options()["diag.count_pivots"].origin == "process_default"
+    ca.compute(batch_size=64)
+    assert ca.timings.cudss_npivots_reads == 0
+
+
+@pytest.mark.skipif(not getattr(_cpp, "have_ls2g_outer_loops", False),
+                    reason="gpusim2grid built against a lightsim2grid without NROuter_*")
+@pytest.mark.skipif(bool(_cpp.is_fp32), reason="outer loops are FP64 only")
+@pytest.mark.parametrize("backend", ["host", "device"])
+def test_outer_profile_as_data(clean_env, backend):
+    """Diagnostics(profile=True) times the outer-loop model's parts (what OC_PROFILE printed
+    on stderr when the model was destroyed): per run, the counters reset once taken."""
+    from gpusim2grid import ContingencyAnalysisGPU
+    from test_own_lu import _ieee118_outer
+    grid = _ieee118_outer(False)
+    sn = grid.get_sn_mva()
+    ca = ContingencyAnalysisGPU(grid, precision=PREC, outer_loops=True, nb_iter=30, tol=1e-6 / sn,
+                                outer_loops_backend=backend, diagnostics={"profile": True})
+    ca.add_contingencies_by_branch_id([[0], [1], [2]])
+    ca.compute(batch_size=3)
+    d = ca.diagnostic_data()
+    host = d.select("outer/host")
+    timed = [e for e in host if e["unit"] == "ms"]
+    assert timed and all(e["count"] > 0 for e in timed)
+    if backend == "device":
+        assert d.get("outer/device", "rows loaded through the host model") is not None
+    ca.diagnostics.profile = False
+    ca.compute(batch_size=3)
+    assert len(ca.diagnostic_data().select("outer/host")) == 0

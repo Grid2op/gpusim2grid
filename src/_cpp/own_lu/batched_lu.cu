@@ -424,8 +424,9 @@ void BatchedLu::init(const LuPlan& plan, int batch, cudaStream_t stream, double 
     };
     plan_steps(fw_launch_, fw_steps_, d_fw_run_);
     plan_steps(bw_launch_, bw_steps_, d_bw_run_);
-    // GPUSIM2GRID_OWN_LU_STATS=1 (diagnostic): the launches' widths, how many are narrow
-    if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_STATS"); e != nullptr && *e && *e != '0') {
+    // the launches' widths, how many are narrow (diagnostics.hpp: take_diagnostics)
+    launch_stats_.clear();
+    {
         auto stats = [&](const char* what, const std::vector<Launch>& ls) {
             long long items = 0; int n8 = 0, n32 = 0, n128 = 0, split = 0;
             for (const Launch& L : ls) {
@@ -438,8 +439,15 @@ void BatchedLu::init(const LuPlan& plan, int batch, cudaStream_t stream, double 
                 const bool f = static_cast<long long>(L.count) * L.k <= 32;
                 fus += f; if (f && !in) ++runs; in = f;
             }
-            std::fprintf(stderr, "[own_lu] n %d batch %d %s: %zu launches, %lld items, <=8: %d, <=32: %d, <=128: %d, split: %d, "
-                         "fusable %d in %d runs\n", n_, B_, what, ls.size(), items, n8, n32, n128, split, fus, runs);
+            const std::string w(what);
+            launch_stats_.emplace_back(w + " launches", static_cast<double>(ls.size()));
+            launch_stats_.emplace_back(w + " items", static_cast<double>(items));
+            launch_stats_.emplace_back(w + " launches of <= 8 items", n8);
+            launch_stats_.emplace_back(w + " launches of <= 32 items", n32);
+            launch_stats_.emplace_back(w + " launches of <= 128 items", n128);
+            launch_stats_.emplace_back(w + " launches split over warps", split);
+            launch_stats_.emplace_back(w + " launches fusable", fus);
+            launch_stats_.emplace_back(w + " fusable runs", runs);
         };
         stats("factor", f_launch_); stats("forward", fw_launch_); stats("backward", bw_launch_);
     }

@@ -16,13 +16,16 @@ Origins, from the strongest: ``"argument"`` (a constructor argument or attribute
 ``"process_default"`` (set for the whole process), ``"env_var"`` (the ``GPUSIM2GRID_*``
 variable), ``"default"`` (gpusim2grid's built-in value).
 
-This module is the one resolver of the solver options (``own_lu.*``) and of
-``async_timers``: the engines hand the session a complete ``OwnLuConfig`` and set the timers'
-mode before every run, and the C++ reads none of these variables. Their values are parsed
-strictly (:func:`_strict_bool`, the ranges of :data:`_OWN_LU_CHECKS`): a malformed one is a
-``ValueError`` naming the variable, and an empty one counts as not set. The diagnostics and
-check modes are still read by the C++ itself: their parsers mirror its rules (``atoi``, the
-flag tests), and they are only reported.
+This module is the one resolver of the solver options (``own_lu.*``), of ``async_timers``
+and of the diagnostics (``diag.*``): the engines hand the session a complete ``OwnLuConfig``
+and ``DiagnosticsConfig`` and set the timers' mode before every run, and the C++ reads none
+of these variables. Their values are parsed strictly (:func:`_strict_bool`, the ranges of
+:data:`_OWN_LU_CHECKS` / :data:`_DIAG_CHECKS`): a malformed one is a ``ValueError`` naming the
+variable, and an empty one counts as not set. The developer check modes are still read by
+the C++ itself: their parsers mirror its rules (the flag tests), and they are only reported.
+
+What a run measured about itself (the solvers' structure and counters, the low-rank path's,
+the outer-loop models' profile) comes back as data: :class:`DiagnosticsReport`.
 
 Host only: imports nothing compiled at module level, so the registry and the report are
 tested without a GPU.
@@ -36,7 +39,6 @@ import difflib
 import math
 import numbers
 import os
-import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
@@ -50,47 +52,15 @@ ORIGINS = ("argument", "process_default", "env_var", "default")
 GROUPS = ("solver", "timing", "diagnostic", "check", "build")
 
 
-# ---------------------------------------------------------------- parsers (the C++ rules)
-_INT = re.compile(r"\s*([+-]?\d+)")
-_FLOAT = re.compile(r"\s*([+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|inf(?:inity)?|nan))",
-                    re.IGNORECASE)
-
-
-def _c_atoi(s: str) -> int:
-    """C's ``atoi``: leading spaces, a sign, digits up to the first other character; 0 when
-    there are none."""
-    m = _INT.match(s)
-    return int(m.group(1)) if m else 0
-
-
-def _c_atof(s: str) -> float:
-    """C's ``atof`` (``strtod``): the longest numeric prefix, 0.0 when there is none."""
-    m = _FLOAT.match(s)
-    return float(m.group(1)) if m else 0.0
-
-
+# ------------------------------------------------- parsers of the check modes (the C++ rules)
 def _flag(s: str) -> bool:
     """``e && *e && *e != '0'``: set, non-empty, not starting with '0'."""
     return s != "" and s[0] != "0"
 
 
-def _flag_default_on(s: str) -> bool:
-    """``!(e && e[0] == '0')``: on unless it starts with '0'."""
-    return not (s != "" and s[0] == "0")
-
-
-def _set(s: str) -> bool:
-    """Only whether the variable exists (any value, the empty one included)."""
-    return True
-
-
 def _cudss_flag(s: str) -> bool:
     """``cudss_env_flag``: anything but "", "0", "false", "False", "FALSE"."""
     return s not in ("", "0", "false", "False", "FALSE")
-
-
-def _path(s: str) -> str:
-    return s
 
 
 _TRUE = ("1", "true", "yes", "on")
@@ -139,6 +109,25 @@ def _own_lu_env(field_name: str) -> Callable[[str], Any]:
 def _pivot_eps_default() -> float:
     from ._gpusim2grid import is_fp32
     return 1e-5 if is_fp32 else 1e-12
+
+
+def _diag_env(field_name: str) -> Callable[[str], Any]:
+    """The strict parser of a ``diag.<field>`` variable (its Diagnostics field's type)."""
+    def parse(s: str):
+        kind = _DIAG_CHECKS[field_name][0]
+        v = s.strip()
+        if kind == "bool":
+            return _strict_bool(v)
+        if kind == "path":
+            return v
+        try:
+            value = int(v)
+        except ValueError:
+            raise ValueError("expected an integer") from None
+        if value < 0:
+            raise ValueError("must be >= 0")
+        return value
+    return parse
 
 
 # ------------------------------------------------------------------------ the registry
@@ -198,23 +187,17 @@ REGISTRY: tuple[OptionSpec, ...] = (
     # --- timing
     _spec("async_timers", "GPUSIM2GRID_ASYNC_TIMERS", "timing", False, lambda s: _strict_bool(s),
           "the per-phase timers stop waiting for the GPU (process-wide)"),
-    # --- diagnostics
-    _spec("diag.count_pivots", "GPUSIM2GRID_COUNT_PIVOTS", "diagnostic", False, _cudss_flag,
-          "pivots perturbed / clamped counted into timings.cudss_npivots_*"),
-    _spec("diag.own_lu_stats", "GPUSIM2GRID_OWN_LU_STATS", "diagnostic", False, _flag,
-          "BatchedLu prints its launch widths"),
-    _spec("diag.top_lu_stats", "GPUSIM2GRID_TOP_LU_STATS", "diagnostic", False, _flag,
-          "own LU top prints its launches"),
-    _spec("diag.low_rank_stats", "GPUSIM2GRID_OWN_LU_LOWRANK_STATS", "diagnostic", False, _flag,
-          "the low-rank path prints its counts and phase times"),
-    _spec("diag.low_rank_check", "GPUSIM2GRID_OWN_LU_LOWRANK_CHECK", "diagnostic", False, _set,
-          "with diag.low_rank_stats: prints the worst residuals"),
-    _spec("diag.outer_profile", "GPUSIM2GRID_OC_PROFILE", "diagnostic", False, _flag,
-          "the outer-loop model's profile on stderr"),
-    _spec("diag.dump_j", "GPUSIM2GRID_DUMP_J", "diagnostic", "", _path,
+    # --- diagnostics (the ones that cost something; Diagnostics fields)
+    _spec("diag.count_pivots", "GPUSIM2GRID_COUNT_PIVOTS", "diagnostic", False, _diag_env("count_pivots"),
+          "pivots perturbed / clamped counted into timings.cudss_npivots_* (a host sync per factorization)"),
+    _spec("diag.profile", "GPUSIM2GRID_OC_PROFILE", "diagnostic", False, _diag_env("profile"),
+          "wall time of the outer-loop models' parts and of the low-rank phases (stream syncs)"),
+    _spec("diag.low_rank_check", "GPUSIM2GRID_OWN_LU_LOWRANK_CHECK", "diagnostic", False,
+          _diag_env("low_rank_check"), "every low-rank solve's residual (slow)"),
+    _spec("diag.dump_j", "GPUSIM2GRID_DUMP_J", "diagnostic", "", _diag_env("dump_j"),
           "directory the batch solvers dump J into"),
-    _spec("diag.dump_j_max", "GPUSIM2GRID_DUMP_J_MAX", "diagnostic", 8, _c_atoi,
-          "factorizations dumped per solver"),
+    _spec("diag.dump_j_max", "GPUSIM2GRID_DUMP_J_MAX", "diagnostic", 8, _diag_env("dump_j_max"),
+          "J values dumped per solver"),
     # --- developer check modes and experiments
     _spec("check.outer_device_template", "GPUSIM2GRID_OUTER_DEVICE_CHECK_TEMPLATE", "check", False, _flag,
           "device outer loops: template rows checked against the host load (slow)"),
@@ -235,13 +218,24 @@ REGISTRY: tuple[OptionSpec, ...] = (
 _BY_NAME = {s.name: s for s in REGISTRY}
 _BY_ENV = {s.env: s for s in REGISTRY if s.env}
 
+# Variables that no longer do anything: what they printed is always in the diagnostics now.
+# Known (no "unknown variable" warning); the report says what replaced them.
+RETIRED_ENV = {
+    "GPUSIM2GRID_OWN_LU_STATS": "BatchedLu's launch widths are always in diagnostic_data() ('*/own_lu')",
+    "GPUSIM2GRID_TOP_LU_STATS": "own LU top's launches are always in diagnostic_data() ('*/top_lu')",
+    "GPUSIM2GRID_OWN_LU_LOWRANK_STATS": ("the low-rank counts are always in diagnostic_data() ('*/low_rank'); "
+                                         "its phase times are Diagnostics(profile=True)"),
+}
+
 
 def spec(name: str) -> OptionSpec:
+    """The registry entry of an option, by its dotted name."""
     return _BY_NAME[name]
 
 
 def known_env_names() -> set:
-    return set(_BY_ENV)
+    """Every ``GPUSIM2GRID_*`` variable gpusim2grid knows (retired ones included)."""
+    return set(_BY_ENV) | set(RETIRED_ENV)
 
 
 # ---------------------------------------------------------------- OwnLuOptions (arguments)
@@ -363,23 +357,136 @@ def own_lu_arguments(opts: Optional[OwnLuOptions]) -> dict:
     return {f"own_lu.{k}": (bool(v) if _OWN_LU_CHECKS[k][0] == "bool" else v) for k, v in opts.given().items()}
 
 
+# -------------------------------------------------------------- Diagnostics (arguments)
+@dataclass
+class Diagnostics:
+    """The diagnostics that cost something, handed to the batch facades as
+    ``diagnostics=`` (and to :func:`set_default_options`). A field left None is not given:
+    its ``GPUSIM2GRID_*`` variable decides, else the default (all off). What costs nothing --
+    the solvers' launch structure, the low-rank path's counts, the J dump's -- is always
+    measured: :meth:`diagnostic_data` on a facade, ``timings.diagnostics``.
+
+    Fields (default):
+
+    - ``count_pivots`` (bool) [False]: count the pivots cuDSS perturbs / the own LU clamps
+      into ``timings.cudss_npivots_*`` (a host sync per factorization).
+      ``GPUSIM2GRID_COUNT_PIVOTS``.
+    - ``profile`` (bool) [False]: wall time and calls of the outer-loop models' parts
+      (``'outer/host'``, ``'outer/device'``) and of the low-rank path's phases
+      (``'*/low_rank'``, a stream sync per phase). ``GPUSIM2GRID_OC_PROFILE``.
+    - ``low_rank_check`` (bool) [False]: every low-rank solve's residual, the worst per lane
+      kind (slow). ``GPUSIM2GRID_OWN_LU_LOWRANK_CHECK``.
+    - ``dump_j`` (str or path) [none]: a directory every batch solver dumps its Jacobian
+      skeleton, orders and values into (files ``h<k>_*``). ``GPUSIM2GRID_DUMP_J``.
+    - ``dump_j_max`` (int >= 0) [8]: J values dumped per solver (0: skeletons only).
+      ``GPUSIM2GRID_DUMP_J_MAX``.
+    """
+    count_pivots: Optional[bool] = None
+    profile: Optional[bool] = None
+    low_rank_check: Optional[bool] = None
+    dump_j: Optional[str] = None
+    dump_j_max: Optional[int] = None
+
+    def given(self) -> dict:
+        """The fields set here (not None)."""
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
+                if getattr(self, f.name) is not None}
+
+
+# field -> (kind, lower bound); every field's registry name is "diag.<field>"
+_DIAG_CHECKS = {"count_pivots": ("bool",), "profile": ("bool",), "low_rank_check": ("bool",),
+                "dump_j": ("path",), "dump_j_max": ("int", 0)}
+
+
+def check_diagnostics(diag: Diagnostics) -> None:
+    """ValueError / TypeError naming the field when a given value is not of its kind."""
+    for name, value in diag.given().items():
+        kind = _DIAG_CHECKS[name][0]
+        where = f"diagnostics.{name}"
+        if kind == "bool":
+            if not isinstance(value, (bool, numbers.Integral)) or value not in (0, 1):
+                raise TypeError(f"{where} must be a bool, not {value!r}")
+        elif kind == "path":
+            if not isinstance(value, (str, os.PathLike)):
+                raise TypeError(f"{where} must be a directory (str or path), not {value!r}")
+        else:
+            if not isinstance(value, numbers.Integral) or isinstance(value, bool):
+                raise TypeError(f"{where} must be an int, not {value!r}")
+            if value < 0:
+                raise ValueError(f"{where} must be >= 0, not {value!r}")
+
+
+def coerce_diagnostics(value) -> Diagnostics:
+    """None -> an empty Diagnostics; a dict -> Diagnostics(**dict); a Diagnostics is kept as
+    it is (the same object: changing a field later takes effect). Checked."""
+    if value is None:
+        value = Diagnostics()
+    elif isinstance(value, Mapping):
+        names = [f.name for f in dataclasses.fields(Diagnostics)]
+        unknown = set(value) - set(names)
+        if unknown:
+            raise ValueError(f"unknown diagnostics {sorted(unknown)}; Diagnostics takes {names}")
+        value = Diagnostics(**value)
+    elif not isinstance(value, Diagnostics):
+        raise TypeError(f"diagnostics must be a Diagnostics, a dict or None, not {type(value).__name__}")
+    check_diagnostics(value)
+    return value
+
+
+def diagnostics_arguments(diag: Optional[Diagnostics]) -> dict:
+    """{registry name: value} of the given fields: the report's "argument" origins."""
+    if diag is None:
+        return {}
+    out = {}
+    for k, v in diag.given().items():
+        kind = _DIAG_CHECKS[k][0]
+        out[f"diag.{k}"] = bool(v) if kind == "bool" else (os.fspath(v) if kind == "path" else int(v))
+    return out
+
+
+def resolve_diagnostics_config(diag: Optional[Diagnostics], environ: Optional[Mapping[str, str]] = None,
+                               process_defaults: Optional[Mapping[str, Any]] = None):
+    """The complete ``_gpusim2grid.DiagnosticsConfig`` a run hands its session: every field
+    resolved, argument > process default > variable > default. ValueError on a malformed
+    variable (naming it)."""
+    from ._gpusim2grid import DiagnosticsConfig
+    environ = os.environ if environ is None else environ
+    process_defaults = process_defaults or {}
+    args = diagnostics_arguments(diag)
+    cfg = DiagnosticsConfig()
+    for name, kind in _DIAG_CHECKS.items():
+        key = f"diag.{name}"
+        r = resolve(key, environ, args.get(key), process_defaults.get(key))
+        if kind[0] == "bool":
+            setattr(cfg, name, int(bool(r.value)))
+        elif kind[0] == "path":
+            setattr(cfg, name, os.fspath(r.value or ""))
+        else:
+            setattr(cfg, name, int(r.value))
+    return cfg
+
+
 # ---------------------------------------------------------------------- process defaults
 _PD_LOCK = threading.Lock()
-_PD: dict = {}            # "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool
-_PD_KEYS = ("linear_solver", "linear_solver_options", "async_timers")
+_PD: dict = {}            # "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool,
+                          # "diagnostics" -> Diagnostics
+_PD_KEYS = ("linear_solver", "linear_solver_options", "async_timers", "diagnostics")
 _LINEAR_SOLVERS = ("cudss", "own_lu")
 
 
-def _check_pd(linear_solver, linear_solver_options, async_timers):
+def _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics=None):
+    """The checked copies (OwnLuOptions, Diagnostics) of what set_default_options was given."""
     if linear_solver is not None and linear_solver not in _LINEAR_SOLVERS:
         raise ValueError(f"linear_solver must be one of {list(_LINEAR_SOLVERS)}, not {linear_solver!r}")
     if async_timers is not None and not (isinstance(async_timers, (bool, numbers.Integral))
                                          and async_timers in (0, 1)):
         raise TypeError(f"async_timers must be a bool, not {async_timers!r}")
-    return None if linear_solver_options is None else dataclasses.replace(coerce_own_lu_options(linear_solver_options))
+    own = None if linear_solver_options is None else dataclasses.replace(coerce_own_lu_options(linear_solver_options))
+    diag = None if diagnostics is None else dataclasses.replace(coerce_diagnostics(diagnostics))
+    return own, diag
 
 
-def set_default_options(*, linear_solver=None, linear_solver_options=None, async_timers=None):
+def set_default_options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None):
     """Process-wide defaults of the run options, for every batch facade of this process
     (``ContingencyAnalysisGPU``, ``InjectionSweepGPU``, ``ScenarioSweepGPU``,
     ``BatchPowerFlow``) whose own argument leaves the option unset. They win over the
@@ -394,10 +501,12 @@ def set_default_options(*, linear_solver=None, linear_solver_options=None, async
       a facade's own ``linear_solver_options`` field by field too.
     - ``async_timers``: bool, the per-phase timers stop waiting for the GPU (process-wide
       by nature: there is no per-facade argument).
+    - ``diagnostics``: a :class:`Diagnostics` (or dict); merged field by field like
+      ``linear_solver_options``.
 
     An argument left None changes nothing; :func:`reset_default_options` removes them,
     :func:`options` sets them for a ``with`` block only."""
-    own = _check_pd(linear_solver, linear_solver_options, async_timers)
+    own, diag = _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics)
     with _PD_LOCK:
         if linear_solver is not None:
             _PD["linear_solver"] = linear_solver
@@ -406,21 +515,24 @@ def set_default_options(*, linear_solver=None, linear_solver_options=None, async
             _PD["linear_solver_options"] = merged
         if async_timers is not None:
             _PD["async_timers"] = bool(async_timers)
+        if diag is not None:
+            _PD["diagnostics"] = dataclasses.replace(_PD.get("diagnostics") or Diagnostics(), **diag.given())
 
 
 def get_default_options() -> dict:
     """The process defaults that are set (and nothing else), as given to
-    :func:`set_default_options` (``linear_solver_options`` a copy)."""
+    :func:`set_default_options` (``linear_solver_options`` and ``diagnostics`` copies)."""
     with _PD_LOCK:
         out = dict(_PD)
-    if "linear_solver_options" in out:
-        out["linear_solver_options"] = dataclasses.replace(out["linear_solver_options"])
+    for k in ("linear_solver_options", "diagnostics"):
+        if k in out:
+            out[k] = dataclasses.replace(out[k])
     return out
 
 
 def reset_default_options(*names):
     """Remove the named process defaults (``'linear_solver'``, ``'linear_solver_options'``,
-    ``'async_timers'``), or all of them when none is named."""
+    ``'async_timers'``, ``'diagnostics'``), or all of them when none is named."""
     unknown = set(names) - set(_PD_KEYS)
     if unknown:
         raise ValueError(f"unknown default options {sorted(unknown)}; choose from {list(_PD_KEYS)}")
@@ -430,16 +542,17 @@ def reset_default_options(*names):
 
 
 @contextlib.contextmanager
-def options(*, linear_solver=None, linear_solver_options=None, async_timers=None):
+def options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None):
     """``with gpusim2grid.options(...):`` -- :func:`set_default_options` for the block only:
     the defaults as they were are restored on exit, an exception included. Process-wide
     (not per thread)."""
-    _check_pd(linear_solver, linear_solver_options, async_timers)
+    _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics)
     with _PD_LOCK:
-        saved = {k: (dataclasses.replace(v) if isinstance(v, OwnLuOptions) else v) for k, v in _PD.items()}
+        saved = {k: (dataclasses.replace(v) if isinstance(v, (OwnLuOptions, Diagnostics)) else v)
+                 for k, v in _PD.items()}
     try:
         set_default_options(linear_solver=linear_solver, linear_solver_options=linear_solver_options,
-                            async_timers=async_timers)
+                            async_timers=async_timers, diagnostics=diagnostics)
         yield
     finally:
         with _PD_LOCK:
@@ -456,7 +569,9 @@ def process_default_values() -> dict:
         if "async_timers" in _PD:
             out["async_timers"] = _PD["async_timers"]
         own = _PD.get("linear_solver_options")
+        diag = _PD.get("diagnostics")
     out.update(own_lu_arguments(own))
+    out.update(diagnostics_arguments(diag))
     return out
 
 
@@ -481,7 +596,7 @@ def resolve(name: str, environ: Mapping[str, str], argument: Any = None,
         candidates.append(("process_default", process_default, None))
     if s.env and s.env in environ:
         raw = environ[s.env]
-        python_resolved = s.group in ("solver", "timing")
+        python_resolved = s.group in ("solver", "timing", "diagnostic")
         if not (python_resolved and raw.strip() == ""):      # empty: not set
             try:
                 value = s.parse(raw) if s.parse else raw
@@ -621,6 +736,102 @@ class OptionsReport:
         return f"<OptionsReport: {len(self.entries)} options, {len(self.warnings)} warnings>\n{self}"
 
 
+class DiagnosticsReport:
+    """What a run measured about itself (``timings.diagnostics``), as data: per entry who
+    measured it (``source``: ``'forward/own_lu'``, ``'forward/top_lu'``,
+    ``'forward/low_rank'``, ``'tail/...'``, ``'adjoint/...'``, ``'outer/host'``,
+    ``'outer/device'``), what (``name``), the ``value`` in ``unit`` (``''``: a count), and
+    the calls behind a time or a maximum (``count``, -1: not applicable).
+
+    The solvers' launch structure and the low-rank path's counts are always there; times
+    need ``Diagnostics(profile=True)``, the low-rank residuals ``low_rank_check=True``.
+    Counters are the run's (the adjoint's: those of the backward passes since the previous
+    run). ``report["forward/low_rank", "candidates"]`` a value; :meth:`get` with a default;
+    :meth:`to_dict` ``{source: {name: value}}``; :meth:`to_list` plain dicts (what
+    ``timings.to_dict()["diagnostics"]`` holds); ``str()`` a table."""
+
+    def __init__(self, entries=()):
+        self.entries = [e if isinstance(e, dict) else
+                        {"source": e.source, "name": e.name, "value": e.value, "count": e.count, "unit": e.unit}
+                        for e in entries]
+
+    @classmethod
+    def from_timings(cls, timings) -> "DiagnosticsReport":
+        """The diagnostics a run stored in its ``BatchTimings``."""
+        return cls(timings.diagnostics)
+
+    def __getitem__(self, key):
+        source, name = key
+        for e in self.entries:
+            if e["source"] == source and e["name"] == name:
+                return e["value"]
+        raise KeyError(key)
+
+    def get(self, source: str, name: str, default=None):
+        try:
+            return self[source, name]
+        except KeyError:
+            return default
+
+    def __contains__(self, key) -> bool:
+        return self.get(*key, default=None) is not None
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self):
+        return len(self.entries)
+
+    def sources(self) -> list:
+        """The sources present, in order."""
+        out = []
+        for e in self.entries:
+            if e["source"] not in out:
+                out.append(e["source"])
+        return out
+
+    def select(self, source: str) -> "DiagnosticsReport":
+        """The entries of one source, or of every source under it (``'forward'``)."""
+        return DiagnosticsReport([e for e in self.entries
+                                  if e["source"] == source or e["source"].startswith(source + "/")])
+
+    def to_dict(self) -> dict:
+        out: dict = {}
+        for e in self.entries:
+            out.setdefault(e["source"], {})[e["name"]] = e["value"]
+        return out
+
+    def to_list(self) -> list:
+        return [dict(e) for e in self.entries]
+
+    def __str__(self) -> str:
+        if not self.entries:
+            return "(no diagnostics)"
+        lines = []
+        for src in self.sources():
+            lines.append(src)
+            rows = []
+            for e in self.entries:
+                if e["source"] != src:
+                    continue
+                v = e["value"]
+                val = (f"{v:.3f}" if e["unit"] == "ms" else
+                       (f"{int(v)}" if float(v).is_integer() and abs(v) < 1e15 else f"{v:.3g}"))
+                if e["unit"]:
+                    val += " " + e["unit"]
+                extra = ""
+                if e["count"] >= 0:
+                    extra = f"({e['count']} calls)" if e["unit"] == "ms" else f"(of {e['count']})"
+                rows.append((e["name"], val, extra))
+            w0 = max(len(r[0]) for r in rows)
+            w1 = max(len(r[1]) for r in rows)
+            lines += [f"  {r[0].ljust(w0)}  {r[1].rjust(w1)}  {r[2]}".rstrip() for r in rows]
+        return "\n".join(lines)
+
+    def __repr__(self) -> str:
+        return f"<DiagnosticsReport: {len(self.entries)} entries>\n{self}"
+
+
 @dataclass
 class RunContext:
     """What a report needs to know of the session besides the options themselves."""
@@ -683,20 +894,17 @@ def _no_effect(name: str, values: Mapping[str, Any], ctx: RunContext) -> Optiona
     own = values.get("linear_solver") == "own_lu"
     top = bool(values.get("own_lu.top"))
     lr = bool(values.get("own_lu.low_rank"))
-    if name.startswith("own_lu.") or name in ("diag.own_lu_stats", "diag.top_lu_stats",
-                                              "diag.low_rank_stats", "diag.low_rank_check"):
+    if name.startswith("own_lu.") or name == "diag.low_rank_check":
         if not own:
             return "linear_solver is not 'own_lu'"
-    if name in ("own_lu.fuse", "diag.own_lu_stats") and top:
+    if name == "own_lu.fuse" and top:
         return "BatchedLu only: own_lu.top is on"
-    if (name.startswith("own_lu.top_") or name in ("own_lu.pdl", "own_lu.low_rank", "diag.top_lu_stats")) and not top:
+    if (name.startswith("own_lu.top_") or name in ("own_lu.pdl", "own_lu.low_rank")) and not top:
         return "own_lu.top is off"
-    if (name.startswith("own_lu.low_rank_") or name in ("diag.low_rank_stats", "diag.low_rank_check")) and not top:
+    if (name.startswith("own_lu.low_rank_") or name == "diag.low_rank_check") and not top:
         return "own_lu.top is off"
-    if (name.startswith("own_lu.low_rank_") or name in ("diag.low_rank_stats", "diag.low_rank_check")) and not lr:
+    if (name.startswith("own_lu.low_rank_") or name == "diag.low_rank_check") and not lr:
         return "own_lu.low_rank is off"
-    if name == "diag.low_rank_check" and not values.get("diag.low_rank_stats"):
-        return "diag.low_rank_stats is off"
     if name == "diag.dump_j_max" and not values.get("diag.dump_j"):
         return "diag.dump_j is not set"
     if name == "check.nd_no_postmove" and ctx.reordering_alg is not None and ctx.reordering_alg != "Ls2gConstrainedNd":
@@ -755,14 +963,18 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                 elif r.origin == "argument" and s.name.startswith("own_lu."):
                     warnings.append(f"linear_solver_options.{s.name[len('own_lu.'):]} is given but has no "
                                     f"effect: {why}")
+                elif r.origin == "argument" and s.name.startswith("diag."):
+                    warnings.append(f"diagnostics.{s.name[len('diag.'):]} is given but has no effect: {why}")
         if r.origin == "env_var" and not e.note:
             e.note = f"{s.env}={environ[s.env]}"
         entries.append(e)
 
     known = known_env_names()
     for k in sorted(environ):
-        if k.startswith("GPUSIM2GRID_") and k not in known:
-            close = difflib.get_close_matches(k, sorted(known), n=1, cutoff=0.85)
+        if k in RETIRED_ENV:
+            warnings.append(f"{k} no longer does anything: {RETIRED_ENV[k]}")
+        elif k.startswith("GPUSIM2GRID_") and k not in known:
+            close = difflib.get_close_matches(k, sorted(set(_BY_ENV)), n=1, cutoff=0.85)
             hint = f" (did you mean {close[0]}?)" if close else ""
             warnings.append(f"{k} is set but is not a gpusim2grid variable{hint}")
     return OptionsReport(entries, warnings)

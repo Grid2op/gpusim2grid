@@ -146,6 +146,7 @@ struct ContingencyAnalysisSession {
     // case always stays on cuDSS. Next run(); a change builds a new driver.
     LinearSolver linear_solver_ = LinearSolver::Cudss;
     OwnLuConfig  own_lu_config_;   // linear_solver_options: next run (a new driver when it changes)
+    DiagnosticsConfig diagnostics_config_;   // diagnostics=: next run (a new driver when it changes)
 
     // NR step-scaling (MaxVoltageChange), forwarded to BOTH base_state_'s
     // AcPfNrState AND the batch driver used by run() -- see AcPfNrState's own
@@ -564,6 +565,9 @@ struct ContingencyAnalysisSession {
         timings_.options_warnings = std::move(warnings);
     }
     LinearSolverApplied get_linear_solver_applied() const;
+    // The last run's diagnostics (diagnostics.hpp), taken from the driver's batch solvers and the
+    // outer-loop model (their counters reset) into its timings; called right after the run.
+    std::vector<DiagnosticEntry> collect_diagnostics();
 
     // =========================================================================
     // compute_limit_violations result accessors — synchronous D→H copy on

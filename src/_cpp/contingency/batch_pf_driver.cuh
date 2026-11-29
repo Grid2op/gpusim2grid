@@ -640,6 +640,7 @@ struct BatchPfDriver {
     int             ir_n_steps_        = 0;   // CUDSS_CONFIG_IR_N_STEPS, forward and adjoint
     LinearSolver    linear_solver_kind_ = LinearSolver::Cudss;   // forward, tail and adjoint
     OwnLuConfig     own_lu_cfg_;                                 // linear_solver_options (forward, adjoint)
+    DiagnosticsConfig diag_cfg_;                                 // diagnostics= (every batch solver)
     // The order every batch solver gets: the own LU's (AcPfNrState::own_lu_perm,
     // chosen on the host from reordering_alg), else cuDSS's user permutation.
     const std::vector<int>* _solver_perm() const
@@ -755,7 +756,9 @@ struct BatchPfDriver {
         // Who factorizes and solves the batch Jacobians (linear_solver.hpp).
         LinearSolver              linear_solver = LinearSolver::Cudss,
         // linear_solver='own_lu': its options (own_lu_config.hpp; not given = its variable)
-        const OwnLuConfig&        own_lu = OwnLuConfig{});
+        const OwnLuConfig&        own_lu = OwnLuConfig{},
+        // the diagnostics that cost something (diagnostics.hpp), handed to every batch solver
+        const DiagnosticsConfig&  diagnostics = DiagnosticsConfig{});
 
     ~BatchPfDriver() = default;
 
@@ -806,6 +809,14 @@ struct BatchPfDriver {
 
     // What the forward batch solver does (the run options report's "applied" column)
     LinearSolverApplied linear_solver_applied() const { return linear_solver_.applied(); }
+    // The run's diagnostics of the batch solvers (diagnostics.hpp): the forward's, the
+    // continuous tail's handle, the adjoint's; their counters reset once taken
+    void take_diagnostics(std::vector<DiagnosticEntry>& out)
+    {
+        linear_solver_.take_diagnostics(out, "forward");
+        if (tail_solver_) tail_solver_->take_diagnostics(out, "tail");
+        if (adjoint_) adjoint_->solver.take_diagnostics(out, "adjoint");
+    }
 
     // -------------------------------------------------------------------------
     // mark_reused — a session reusing this driver for another run() calls

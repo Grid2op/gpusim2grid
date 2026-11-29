@@ -208,15 +208,14 @@ def test_top_lu_writes_the_entries_without_a_value_or_a_contribution(monkeypatch
 
 @pytest.mark.skipif(bool(_cpp.is_fp32), reason="the low-rank first steps are FP64 only; FP64 parity bounds")
 @pytest.mark.parametrize("scheduling", ["chunked", "continuous"])
-def test_low_rank_first_steps(case118, scheduling, monkeypatch, capfd):
+def test_low_rank_first_steps(case118, scheduling, monkeypatch):
     """GPUSIM2GRID_OWN_LU_LOWRANK=1 (own_lu_top): a row at its first Newton iteration -- the base
     voltages, so the base case's J but for the rows of its tripped branch's buses -- is not factorized:
     its step is the reference factorization's, corrected by the Woodbury identity. Same statuses and
-    iteration counts as with every matrix factorized, V to rounding; and the path was taken (its
-    diagnostic line counts the candidates), by columns and by a solve on the reference's factors
+    iteration counts as with every matrix factorized, V to rounding; and the path was taken (the
+    run's diagnostics count the candidates), by columns and by a solve on the reference's factors
     (GPUSIM2GRID_OWN_LU_LOWRANK_KF=0: every candidate)."""
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
-    monkeypatch.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_STATS", "1")
     runs = {}
     for name, env in (("off", {}), ("on", {"GPUSIM2GRID_OWN_LU_LOWRANK": "1"}),
                       ("solved", {"GPUSIM2GRID_OWN_LU_LOWRANK": "1", "GPUSIM2GRID_OWN_LU_LOWRANK_KF": "0"})):
@@ -224,33 +223,32 @@ def test_low_rank_first_steps(case118, scheduling, monkeypatch, capfd):
             monkeypatch.delenv(k, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
-        capfd.readouterr()
         ca, nbr = _n1(case118, "own_lu", scheduling)
         ca.compute(batch_size=64)
-        err = capfd.readouterr().err
         runs[name] = _outcome(ca, nbr)
-        lines = [l for l in err.splitlines() if "low rank:" in l and "candidates, by rows" in l]
+        diag = ca.diagnostic_data()
+        assert diag.get("forward/top_lu", "factor below L0: launches") is not None
         if name == "off":
-            assert not lines
+            assert "forward/low_rank" not in diag.sources()
             continue
-        n_cand = sum(int(l.split("kept by the samples,")[1].split("candidates")[0]) for l in lines)
-        assert n_cand >= nbr // 2, err[-2000:]     # most rows' first iteration
-        by_cols = sum(int(l.split("on the reference,")[1].split("by columns")[0])
-                      for l in err.splitlines() if "by columns" in l)
-        assert (by_cols > 0) == (name == "on"), err[-2000:]
+        n_cand = diag["forward/low_rank", "candidates"]
+        assert n_cand >= nbr // 2, str(diag)     # most rows' first iteration
+        by_rows = sum(v for k, v in diag.to_dict()["forward/low_rank"].items() if k.startswith("candidates with "))
+        assert by_rows == n_cand
+        by_cols = diag["forward/low_rank", "candidates solved by columns"]
+        assert (by_cols > 0) == (name == "on"), str(diag)
     assert (runs["off"][0] == CONVERGED).sum() > nbr // 2
     for name in ("on", "solved"):
         _same_rows(runs[name], runs["off"], parity_tol("state"))
 
 
 @pytest.mark.skipif(bool(_cpp.is_fp32), reason="the low-rank first steps are FP64 only; FP64 parity bounds")
-def test_low_rank_first_steps_injection_sweep(case118, monkeypatch, capfd):
+def test_low_rank_first_steps_injection_sweep(case118, monkeypatch):
     """An injection sweep's rows share the base case's J at their first iteration (no modified row:
     the reference's solve as it is) and differ by their right-hand sides only -- everywhere, so each is
     solved on the reference's factors. Same rows as with every matrix factorized."""
     from gpusim2grid import InjectionSweepGPU
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
-    monkeypatch.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_STATS", "1")
     n_rows = 96
     n_bus = case118.get_Ybus_solver().shape[0]
     sn = case118.get_sn_mva()
@@ -261,14 +259,13 @@ def test_low_rank_first_steps_injection_sweep(case118, monkeypatch, capfd):
         monkeypatch.delenv("GPUSIM2GRID_OWN_LU_LOWRANK", raising=False)
         if name == "on":
             monkeypatch.setenv("GPUSIM2GRID_OWN_LU_LOWRANK", "1")
-        capfd.readouterr()
         sw = InjectionSweepGPU(case118, precision=PREC, nb_iter=10, linear_solver="own_lu")
         sw.set_injections(Sbus.real * sn * scale, Sbus.imag * sn * scale, sn)
         sw.compute(batch_size=n_rows)
-        err = capfd.readouterr().err
         runs[name] = _outcome(sw, n_rows)
-        if name == "on":
-            assert f"{n_rows} candidates, by rows: 0:{n_rows}" in err, err[-2000:]
+        if name == "on":   # the first factorization: every row a candidate with no modified row
+            diag = sw.diagnostic_data()
+            assert diag["forward/low_rank", "candidates with 0 modified rows"] >= n_rows, str(diag)
     assert (runs["off"][0] == CONVERGED).all()
     _same_rows(runs["on"], runs["off"], parity_tol("state"))
 

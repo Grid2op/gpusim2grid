@@ -4,8 +4,9 @@
 
 """The run options report, host side (docs/dev_notes/run_options.md): the registry of
 ``gpusim2grid._options`` against the sources and the doc, its parsers (strict for the
-options it resolves, mirroring the C++ rules for the diagnostics the C++ still reads), the
-origins, the resolved config, and the report built from a fake solver read-back. No GPU:
+options it resolves, mirroring the C++ rules for the check modes the C++ still reads), the
+origins, the resolved configs, the report built from a fake solver read-back, and the
+diagnostics report built from fake entries. No GPU:
 these run on the GPU-less CI legs too (the GPU side is test_run_options_gpu.py)."""
 
 import pathlib
@@ -52,22 +53,10 @@ def test_registry_names_are_unique_and_grouped():
 
 
 # ------------------------------------------------------------ parsers (the C++ rules)
-@pytest.mark.parametrize("s, v", [("12", 12), ("  -3", -3), ("12abc", 12), ("abc", 0), ("", 0), ("+7", 7)])
-def test_atoi(s, v):
-    assert opt._c_atoi(s) == v
-
-
-@pytest.mark.parametrize("s, v", [("1e-3", 1e-3), ("1e-3x", 1e-3), (" 4096", 4096.0), ("x", 0.0), (".5", 0.5)])
-def test_atof(s, v):
-    assert opt._c_atof(s) == v
-
-
-def test_diagnostic_flags_follow_the_cpp_tests():
-    """The diagnostics and check modes are still read by the C++: their parsers are its rules."""
+def test_check_mode_flags_follow_the_cpp_tests():
+    """The check modes are still read by the C++: their parsers are its rules."""
     # e && *e && *e != '0'   (note: "false" is on -- the C++ only looks at the first character)
     assert [opt._flag(s) for s in ("", "0", "00", "1", "yes", "false")] == [False, False, False, True, True, True]
-    # !(e && e[0] == '0')   (set to "" stays on)
-    assert [opt._flag_default_on(s) for s in ("", "0", "1", "no")] == [True, False, True, True]
     # cudss_env_flag
     assert [opt._cudss_flag(s) for s in ("", "0", "false", "False", "FALSE", "1", "no")] == \
         [False, False, False, False, False, True, True]
@@ -80,6 +69,8 @@ def test_diagnostic_flags_follow_the_cpp_tests():
     ("GPUSIM2GRID_OWN_LU_LOWRANK_K", "6", 6), ("GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "0.5", 0.5),
     ("GPUSIM2GRID_OWN_LU_IR", "ALL", "all"), ("GPUSIM2GRID_OWN_LU_EPS", "1e-9", 1e-9),
     ("GPUSIM2GRID_ASYNC_TIMERS", "on", True),
+    ("GPUSIM2GRID_COUNT_PIVOTS", "true", True), ("GPUSIM2GRID_OC_PROFILE", "0", False),
+    ("GPUSIM2GRID_DUMP_J", "/some/dir", "/some/dir"), ("GPUSIM2GRID_DUMP_J_MAX", "0", 0),
 ])
 def test_strict_parsing(env, raw, value):
     name = next(s.name for s in opt.REGISTRY if s.env == env)
@@ -96,6 +87,9 @@ def test_strict_parsing(env, raw, value):
     ("GPUSIM2GRID_OWN_LU_IR", "some", "'clamped' or 'all'"),
     ("GPUSIM2GRID_OWN_LU_EPS", "-1", ">= 0.0"),
     ("GPUSIM2GRID_ASYNC_TIMERS", "2", "expected 1/0"),
+    ("GPUSIM2GRID_OC_PROFILE", "2", "expected 1/0"),           # the C++'s first-character test: on
+    ("GPUSIM2GRID_DUMP_J_MAX", "3x", "expected an integer"),   # atoi read 3
+    ("GPUSIM2GRID_DUMP_J_MAX", "-1", ">= 0"),
 ])
 def test_malformed_value_names_the_variable(env, raw, match):
     name = next(s.name for s in opt.REGISTRY if s.env == env)
@@ -106,6 +100,8 @@ def test_malformed_value_names_the_variable(env, raw, match):
 def test_empty_value_counts_as_not_set():
     r = opt.resolve("own_lu.pdl", {"GPUSIM2GRID_TOP_LU_PDL": ""})
     assert (r.value, r.origin) == (True, "default")
+    r = opt.resolve("diag.low_rank_check", {"GPUSIM2GRID_OWN_LU_LOWRANK_CHECK": ""})   # the C++ took any value
+    assert (r.value, r.origin) == (False, "default")
 
 
 def test_registry_defaults_are_the_cpp_ones():
@@ -123,6 +119,10 @@ def test_registry_defaults_are_the_cpp_ones():
             assert d == (1e-5 if cpp.is_fp32 else 1e-12)
         else:
             assert getattr(cfg, name) == d, name
+    diag = cpp.DiagnosticsConfig()
+    for name, check in opt._DIAG_CHECKS.items():
+        d = opt.spec(f"diag.{name}").default_value()
+        assert getattr(diag, name) == (int(d) if check[0] == "bool" else d), name
 
 
 # -------------------------------------------------------------------------- origins
@@ -249,11 +249,21 @@ def test_report_flags_an_applied_value_that_differs():
 
 
 def test_report_dependent_diagnostics():
-    env = {"GPUSIM2GRID_DUMP_J_MAX": "3", "GPUSIM2GRID_OWN_LU_LOWRANK_CHECK": ""}
+    env = {"GPUSIM2GRID_DUMP_J_MAX": "3", "GPUSIM2GRID_OWN_LU_LOWRANK_CHECK": "1"}
     rep = build_report(RunContext(Resolved("own_lu", "argument"), _own_top()), environ=env)
     assert rep["diag.dump_j_max"].note == "no effect: diag.dump_j is not set"
     assert rep["diag.low_rank_check"].origin == "env_var"
+    assert rep["diag.low_rank_check"].note == "no effect: own_lu.top is off"
     assert len(rep.warnings) == 2
+
+
+def test_report_retired_variable_says_what_replaced_it():
+    env = {"GPUSIM2GRID_OWN_LU_LOWRANK_STATS": "1", "GPUSIM2GRID_TOP_LU_STATS": "1"}
+    rep = build_report(RunContext(Resolved("own_lu", "argument"), _own_top()), environ=env)
+    assert len(rep.warnings) == 2
+    assert all("no longer does anything" in w for w in rep.warnings)
+    assert any("profile=True" in w for w in rep.warnings)
+    assert not any("not a gpusim2grid variable" in w for w in rep.warnings)
 
 
 def test_report_text_and_dicts():
@@ -412,3 +422,88 @@ def test_report_process_default_origin(no_defaults):
     assert rep["linear_solver"].origin == "process_default"
     lr = rep["own_lu.low_rank"]
     assert (lr.value, lr.origin, lr.overridden) == ("True", "process_default", ["env_var GPUSIM2GRID_OWN_LU_LOWRANK=0"])
+
+
+# ---------------------------------------------------------------------- Diagnostics
+def test_diagnostics_coercion():
+    d = opt.coerce_diagnostics({"profile": True, "dump_j": pathlib.Path("/x")})
+    assert isinstance(d, opt.Diagnostics) and d.given() == {"profile": True, "dump_j": pathlib.Path("/x")}
+    same = opt.Diagnostics(count_pivots=True)
+    assert opt.coerce_diagnostics(same) is same                 # kept by reference
+    assert opt.coerce_diagnostics(None).given() == {}
+    with pytest.raises(ValueError, match="unknown diagnostics"):
+        opt.coerce_diagnostics({"profil": True})
+    with pytest.raises(TypeError, match="must be a Diagnostics"):
+        opt.coerce_diagnostics(3)
+
+
+@pytest.mark.parametrize("kw, err, match", [
+    ({"profile": 2}, TypeError, "diagnostics.profile must be a bool"),
+    ({"dump_j": 3}, TypeError, "diagnostics.dump_j must be a directory"),
+    ({"dump_j_max": -1}, ValueError, "diagnostics.dump_j_max must be >= 0"),
+    ({"dump_j_max": 1.5}, TypeError, "must be an int"),
+])
+def test_diagnostics_are_checked(kw, err, match):
+    with pytest.raises(err, match=match):
+        opt.coerce_diagnostics(kw)
+
+
+def test_resolved_diagnostics_config():
+    pytest.importorskip("gpusim2grid._gpusim2grid")
+    env = {"GPUSIM2GRID_OC_PROFILE": "1", "GPUSIM2GRID_DUMP_J": "/env", "GPUSIM2GRID_DUMP_J_MAX": "2"}
+    cfg = opt.resolve_diagnostics_config(opt.Diagnostics(dump_j=pathlib.Path("/arg")), env,
+                                         {"diag.count_pivots": True})
+    assert (cfg.count_pivots, cfg.profile, cfg.low_rank_check) == (1, 1, 0)
+    assert (cfg.dump_j, cfg.dump_j_max) == ("/arg", 2)          # argument > variable
+
+
+def test_report_diagnostics_argument_origin_and_no_effect():
+    ctx = RunContext(Resolved("cudss", "default"), _applied(),
+                     arguments=opt.diagnostics_arguments(opt.Diagnostics(profile=True, low_rank_check=True)))
+    rep = build_report(ctx, environ={"GPUSIM2GRID_OC_PROFILE": "0"})
+    assert (rep["diag.profile"].value, rep["diag.profile"].origin) == ("True", "argument")
+    assert rep["diag.profile"].overridden == ["env_var GPUSIM2GRID_OC_PROFILE=0"]
+    assert rep["diag.low_rank_check"].note == "no effect: linear_solver is not 'own_lu'"
+    assert rep.warnings == ["diagnostics.low_rank_check is given but has no effect: linear_solver is not 'own_lu'"]
+    assert "diag.dump_j" not in rep                              # not set: not listed
+
+
+def test_diagnostics_process_defaults_merge(no_defaults):
+    opt.set_default_options(diagnostics={"profile": True})
+    opt.set_default_options(diagnostics=opt.Diagnostics(dump_j_max=0))
+    assert opt.get_default_options()["diagnostics"] == opt.Diagnostics(profile=True, dump_j_max=0)
+    assert opt.process_default_values() == {"diag.profile": True, "diag.dump_j_max": 0}
+    with opt.options(diagnostics={"profile": False}):
+        assert opt.process_default_values()["diag.profile"] is False
+    assert opt.process_default_values()["diag.profile"] is True
+    opt.reset_default_options("diagnostics")
+    assert opt.get_default_options() == {}
+
+
+def _fake_diag():
+    E = SimpleNamespace
+    return [E(source="forward/top_lu", name="factor below L0: launches", value=12.0, count=-1, unit=""),
+            E(source="forward/low_rank", name="candidates", value=186.0, count=-1, unit=""),
+            E(source="forward/low_rank", name="phase: inverse", value=1.25, count=3, unit="ms"),
+            E(source="adjoint/own_lu", name="levels", value=40.0, count=-1, unit=""),
+            E(source="outer/host", name="check ReactiveLimits", value=0.5, count=10, unit="ms")]
+
+
+def test_diagnostics_report_access_and_text():
+    rep = opt.DiagnosticsReport(_fake_diag())
+    assert len(rep) == 5
+    assert rep["forward/low_rank", "candidates"] == 186.0
+    assert rep.get("forward/low_rank", "nothing", -1) == -1
+    with pytest.raises(KeyError):
+        rep["outer/device", "x"]
+    assert ("outer/host", "check ReactiveLimits") in rep
+    assert rep.sources() == ["forward/top_lu", "forward/low_rank", "adjoint/own_lu", "outer/host"]
+    assert len(rep.select("forward")) == 3 and len(rep.select("forward/low_rank")) == 2
+    assert rep.to_dict()["outer/host"] == {"check ReactiveLimits": 0.5}
+    assert rep.to_list()[2] == {"source": "forward/low_rank", "name": "phase: inverse", "value": 1.25,
+                                "count": 3, "unit": "ms"}
+    text = str(rep)
+    assert "forward/low_rank" in text and "1.250 ms  (3 calls)" in text and "186" in text
+    assert str(opt.DiagnosticsReport()) == "(no diagnostics)"
+    # what timings.to_dict()["diagnostics"] holds reads back the same
+    assert opt.DiagnosticsReport(rep.to_list()).to_list() == rep.to_list()

@@ -212,7 +212,7 @@ class SchedulingEngineMixin:
           ``'none'``, ``'ls2g_constrained'`` (same as the default),
           ``'ls2g_constrained_nd'`` and ``'ls2g_constrained_minfill'`` (MinFill
           whatever the grid's setting) are taken too. A pivot below ``1e-12 * max|J|`` (``1e-5`` in an FP32 build) is clamped (counted by
-          ``timings.cudss_npivots_*`` with ``GPUSIM2GRID_COUNT_PIVOTS=1``);
+          ``timings.cudss_npivots_*`` with ``diagnostics={'count_pivots': True}``);
           ``ir_n_steps`` refines. ``matching_alg`` must stay ``'none'``.
 
         None (the constructor's default) is the process default
@@ -250,13 +250,32 @@ class SchedulingEngineMixin:
         from .._options import coerce_own_lu_options
         self._linear_solver_options = coerce_own_lu_options(value)
 
+    @property
+    def diagnostics(self):
+        """:class:`gpusim2grid.Diagnostics`: the diagnostics that cost something (pivot
+        counts, the profile of the outer loops and of the low-rank path, the low-rank
+        residual check, the J dump), off by default. A field left None is not given: its
+        ``GPUSIM2GRID_*`` variable decides. Assign a Diagnostics, a dict of its fields or
+        None; the object itself is kept, so changing a field takes effect on the next run
+        (a new driver when they change). What a run measured: :meth:`diagnostic_data`."""
+        if self._diagnostics is None:
+            from .._options import Diagnostics
+            self._diagnostics = Diagnostics()
+        return self._diagnostics
+
+    @diagnostics.setter
+    def diagnostics(self, value):
+        from .._options import coerce_diagnostics
+        self._diagnostics = coerce_diagnostics(value)
+
     def _push_run_options(self):
         """Right before a run: every solver option resolved once (argument, then the
         environment as it is now, then the default) into the complete config the session
         takes -- a field changed since it was assigned included --, and the timers' mode
         set. ValueError on a malformed variable or an out-of-range field."""
         from .._gpusim2grid import set_async_timers
-        from .._options import check_own_lu_options, process_default_values, resolve, resolve_own_lu_config
+        from .._options import (check_diagnostics, check_own_lu_options, process_default_values, resolve,
+                                resolve_diagnostics_config, resolve_own_lu_config)
         pd = process_default_values()
         if self._linear_solver_origin != "argument":       # the process default may have changed
             ls = resolve_linear_solver(None)
@@ -266,31 +285,49 @@ class SchedulingEngineMixin:
         if opts is not None:
             check_own_lu_options(opts)
         self._s.own_lu_config = resolve_own_lu_config(opts, os.environ, pd)
+        if self._diagnostics is not None:
+            check_diagnostics(self._diagnostics)
+        self._s.diagnostics_config = resolve_diagnostics_config(self._diagnostics, os.environ, pd)
         set_async_timers(bool(resolve("async_timers", os.environ, process_default=pd.get("async_timers")).value))
 
     # ------------------------------------------------------------ run options report
     _linear_solver_origin = "default"
     _linear_solver_options = None
+    _diagnostics = None
     _last_options = None
+    _last_diagnostics = None
 
     def _options_context(self):
         from .._gpusim2grid import get_async_timers
-        from .._options import RunContext, own_lu_arguments, process_default_values, resolve
+        from .._options import RunContext, diagnostics_arguments, own_lu_arguments, process_default_values, resolve
         pd = process_default_values()
         arg = (_LINEAR_SOLVER_NAME[self._s.linear_solver] if self._linear_solver_origin == "argument" else None)
         ls = resolve("linear_solver", {}, argument=arg, process_default=pd.get("linear_solver"))
         return RunContext(ls, applied=self._s.get_linear_solver_applied(),
                           reordering_alg=self._s.reordering_alg.name,
-                          arguments=own_lu_arguments(self._linear_solver_options),
+                          arguments={**own_lu_arguments(self._linear_solver_options),
+                                     **diagnostics_arguments(self._diagnostics)},
                           process_defaults=pd, async_timers=get_async_timers())
 
     def _record_run_options(self):
-        """Right after a run: the report of what it used, kept here and stored in that
-        run's timings (``timings.options`` / ``to_dict()["options"]``)."""
-        from .._options import build_report
+        """Right after a run: the report of what it used and what it measured, kept here and
+        stored in that run's timings (``timings.options`` / ``timings.diagnostics``,
+        ``to_dict()["options"]`` / ``["diagnostics"]``)."""
+        from .._options import DiagnosticsReport, build_report
         report = build_report(self._options_context())
         self._last_options = report
         self._s.set_run_options(report.to_records(), report.warnings)
+        self._last_diagnostics = DiagnosticsReport(self._s.collect_diagnostics())
+
+    def diagnostic_data(self):
+        """:class:`gpusim2grid.DiagnosticsReport`: what the last run measured about itself
+        -- the batch solvers' launch structure, the own LU top's low-rank path's counts
+        (matrices classified, candidates, solved by columns...), and with
+        :attr:`diagnostics` the outer-loop models' and the low-rank phases' wall times, the
+        low-rank residuals. ``print()`` it for a table; the same entries travel with that
+        run's timings (``timings.to_dict()["diagnostics"]``). Empty before the first run."""
+        from .._options import DiagnosticsReport
+        return self._last_diagnostics if self._last_diagnostics is not None else DiagnosticsReport()
 
     def effective_options(self):
         """:class:`gpusim2grid.OptionsReport`: the options of the last run -- per option
@@ -381,6 +418,19 @@ class SchedulingFacadeMixin:
     def effective_options(self):
         """See :meth:`SchedulingEngineMixin.effective_options`."""
         return self._inner.effective_options()
+
+    def diagnostic_data(self):
+        """See :meth:`SchedulingEngineMixin.diagnostic_data`."""
+        return self._inner.diagnostic_data()
+
+    @property
+    def diagnostics(self):
+        """See :attr:`SchedulingEngineMixin.diagnostics`."""
+        return self._inner.diagnostics
+
+    @diagnostics.setter
+    def diagnostics(self, value):
+        self._inner.diagnostics = value
 
     @property
     def linear_solver_options(self):

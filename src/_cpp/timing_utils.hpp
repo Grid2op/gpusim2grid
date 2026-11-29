@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "run_options.hpp"   // OptionRecord
+#include "diagnostics.hpp"   // DiagnosticEntry
 
 // ---------------------------------------------------------------------------
 // Helper: duration between two steady_clock time points, in milliseconds.
@@ -536,6 +537,9 @@ struct BatchTimings {
     // right after the run (session.set_run_options), so that it travels with these timings.
     std::vector<OptionRecord> options;
     std::vector<std::string> options_warnings;   // unknown or ineffective variables, ...
+    // What the run measured about itself (diagnostics.hpp): collected by the session right
+    // after the run (collect_diagnostics), the solvers' and the outer-loop models' entries.
+    std::vector<DiagnosticEntry> diagnostics;
 
     // Mean wall time per contingency (across all chunks).
     double t_per_contingency_ms() const {

@@ -48,6 +48,7 @@
 #include "../dtypes.hpp"
 #include "../run_options.hpp"
 #include "../own_lu_config.hpp"
+#include "../diagnostics.hpp"
 #include "lu_plan.hpp"
 
 namespace own_lu {
@@ -113,6 +114,18 @@ public:
 
     // The options init() takes (linear_solver_options, resolved by the Python side)
     void set_config(const OwnLuConfig& c) { cfg_ = c; }
+    // The diagnostics asked for (diagnostics.hpp; BatchedLu has none that cost anything)
+    void set_diagnostics(const DiagnosticsConfig& d) { diag_ = d; }
+    // Its diagnostics (diagnostics.hpp): the structure of its launches, computed at init()
+    void take_diagnostics(std::vector<DiagnosticEntry>& out, const std::string& source) const
+    {
+        add_diag(out, source, "dimension", n_);
+        add_diag(out, source, "matrices", B_);
+        add_diag(out, source, "levels", levels_);
+        add_diag(out, source, "LU entries", n_ent_);
+        for (const auto& kv : launch_stats_) add_diag(out, source, kv.first, kv.second);
+        add_diag(out, source, "launches per solve (fused runs counted once)", solve_launches());
+    }
 
     // What this solver uses (the run options report, run_options.hpp)
     void fill_applied(LinearSolverApplied& a) const
@@ -130,6 +143,9 @@ private:
     bool refine_all_ = false;
     bool fuse_on_ = false;   // init(): narrow solve levels fused (OwnLuConfig::fuse and device support)
     OwnLuConfig cfg_;
+    DiagnosticsConfig diag_;
+    // init(): per phase (factor / forward / backward) its launches, their widths, the fusable ones
+    std::vector<std::pair<std::string, double>> launch_stats_;
     struct Launch { int offset, count, k; bool is_u; };
     // a triangular solve's steps: one launch, or a run of consecutive narrow levels (each fitting one
     // pass of a 32-warp block: count * k <= 32) in one fused kernel, levels [first, last) of the run

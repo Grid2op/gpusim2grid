@@ -876,6 +876,32 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readwrite("plan_cache", &OwnLuConfig::plan_cache)
         .def("__eq__", [](const OwnLuConfig& a, const OwnLuConfig& b) { return a == b; });
 
+    // Diagnostics as data (diagnostics.hpp, docs/dev_notes/run_options.md)
+    pybind11::class_<DiagnosticsConfig>(m, "DiagnosticsConfig",
+        "The diagnostics a session's next run takes, every field resolved by the Python side "
+        "(gpusim2grid.Diagnostics, then process default, then GPUSIM2GRID_* variable, then default). "
+        "Part of the driver's configuration: a change builds a new driver.")
+        .def(pybind11::init<>())
+        .def_readwrite("count_pivots", &DiagnosticsConfig::count_pivots)
+        .def_readwrite("profile", &DiagnosticsConfig::profile)
+        .def_readwrite("low_rank_check", &DiagnosticsConfig::low_rank_check)
+        .def_readwrite("dump_j", &DiagnosticsConfig::dump_j)
+        .def_readwrite("dump_j_max", &DiagnosticsConfig::dump_j_max)
+        .def("__eq__", [](const DiagnosticsConfig& a, const DiagnosticsConfig& b) { return a == b; });
+    pybind11::class_<DiagnosticEntry>(m, "DiagnosticEntry",
+        "One value a run measured about itself: who (source, e.g. 'forward/low_rank', 'outer/host'), "
+        "what (name), the value in `unit` ('' = a count), and the calls behind a time (count, -1 = n/a).")
+        .def(pybind11::init<>())
+        .def_readwrite("source", &DiagnosticEntry::source)
+        .def_readwrite("name", &DiagnosticEntry::name)
+        .def_readwrite("value", &DiagnosticEntry::value)
+        .def_readwrite("count", &DiagnosticEntry::count)
+        .def_readwrite("unit", &DiagnosticEntry::unit)
+        .def("__repr__", [](const DiagnosticEntry& e) {
+            return "<DiagnosticEntry " + e.source + " | " + e.name + " = " + std::to_string(e.value)
+                + (e.unit.empty() ? "" : " " + e.unit) + ">";
+        });
+
     pybind11::class_<LinearSolverApplied>(m, "LinearSolverApplied",
         "What the forward batch solver of a session's live driver does (valid = False before "
         "the first run): the 'applied' column of the run options report.")
@@ -1161,6 +1187,10 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readonly("options_warnings", &BatchTimings::options_warnings,
                       "list[str]: the warnings of the run's options report (unknown or ineffective "
                       "GPUSIM2GRID_* variables, ...).")
+        .def_readonly("diagnostics", &BatchTimings::diagnostics,
+                      "list[DiagnosticEntry]: what the run measured about itself (the batch solvers' "
+                      "structure and counters, the low-rank path's, the outer-loop models' profile...). "
+                      "See diagnostic_data() on the facades.")
         .def_readonly("cudss_npivots_total", &BatchTimings::cudss_npivots_total,
                       "Prototype: CUDSS_DATA_NPIVOTS summed over the forward factorizations "
                       "(GPUSIM2GRID_COUNT_PIVOTS set; -1 otherwise)")
@@ -1327,6 +1357,14 @@ PYBIND11_MODULE(_gpusim2grid, m)
             for (const OptionRecord& r : t.options) options.append(option_record_dict(r));
             result["options"]      = options;
             result["options_warnings"] = t.options_warnings;
+            py::list diagnostics;
+            for (const DiagnosticEntry& e : t.diagnostics) {
+                py::dict d;
+                d["source"] = e.source; d["name"] = e.name; d["value"] = e.value;
+                d["count"] = e.count; d["unit"] = e.unit;
+                diagnostics.append(d);
+            }
+            result["diagnostics"]  = diagnostics;
             return result;
         }, "Nested dict view of the coarse timing buckets: "
            "{'total': ms, 'cpu_preproc': {'total': ms, ...}, 'h2d': {'total': ms, ...}, "
@@ -2034,6 +2072,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::arg("warnings") = std::vector<std::string>{},
          "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
          "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("collect_diagnostics", &ContingencyAnalysisSession::collect_diagnostics,
+         "list[DiagnosticEntry]: the last run's diagnostics, taken from the batch solvers and the "
+         "outer-loop model (their counters reset) and stored in the timings. Call once, right after run().")
     .def("get_linear_solver_applied", &ContingencyAnalysisSession::get_linear_solver_applied,
          "LinearSolverApplied: what the live driver's forward solver does (valid = False "
          "before the first run).")
@@ -2159,6 +2200,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "default) works here. The other values only work on "
                    "AcPfNrSession's single-system solve, and even there "
                    "MaxDiagProduct/Auto have been observed to silently produce NaN.")
+    .def_readwrite("diagnostics_config", &ContingencyAnalysisSession::diagnostics_config_,
+                   "DiagnosticsConfig: the diagnostics of the next run (a new driver when it changes).")
     .def_readwrite("own_lu_config", &ContingencyAnalysisSession::own_lu_config_,
                    "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
                    "Takes effect on the next run (a new driver when it changes).")
@@ -2484,6 +2527,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::arg("warnings") = std::vector<std::string>{},
          "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
          "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("collect_diagnostics", &InjectionSweepSession::collect_diagnostics,
+         "list[DiagnosticEntry]: the last run's diagnostics, taken from the batch solvers and the "
+         "outer-loop model (their counters reset) and stored in the timings. Call once, right after run().")
     .def("get_linear_solver_applied", &InjectionSweepSession::get_linear_solver_applied,
          "LinearSolverApplied: what the live driver's forward solver does (valid = False "
          "before the first run).")
@@ -2558,6 +2604,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "default) works here. The other values only work on "
                    "AcPfNrSession's single-system solve, and even there "
                    "MaxDiagProduct/Auto have been observed to silently produce NaN.")
+    .def_readwrite("diagnostics_config", &InjectionSweepSession::diagnostics_config_,
+                   "DiagnosticsConfig: the diagnostics of the next run (a new driver when it changes).")
     .def_readwrite("own_lu_config", &InjectionSweepSession::own_lu_config_,
                    "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
                    "Takes effect on the next run (a new driver when it changes).")
@@ -2970,6 +3018,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::arg("warnings") = std::vector<std::string>{},
          "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
          "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("collect_diagnostics", &ScenarioSweepSession::collect_diagnostics,
+         "list[DiagnosticEntry]: the last run's diagnostics, taken from the batch solvers and the "
+         "outer-loop model (their counters reset) and stored in the timings. Call once, right after run().")
     .def("get_linear_solver_applied", &ScenarioSweepSession::get_linear_solver_applied,
          "LinearSolverApplied: what the live driver's forward solver does (valid = False "
          "before the first run).")
@@ -3074,6 +3125,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "(MatchingAlg enum; takes effect on the next run(), which always "
                    "reruns ANALYSIS). Only NoMatching (the default) works in this "
                    "session's batch mode.")
+    .def_readwrite("diagnostics_config", &ScenarioSweepSession::diagnostics_config_,
+                   "DiagnosticsConfig: the diagnostics of the next run (a new driver when it changes).")
     .def_readwrite("own_lu_config", &ScenarioSweepSession::own_lu_config_,
                    "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
                    "Takes effect on the next run (a new driver when it changes).")

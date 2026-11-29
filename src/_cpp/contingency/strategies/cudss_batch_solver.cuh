@@ -105,6 +105,7 @@
 #include "../../linear_solver.hpp"
 #include "../../run_options.hpp"
 #include "../../own_lu_config.hpp"
+#include "../../diagnostics.hpp"
 #if defined(GPUSIM2GRID_HAVE_TOP_LU) && __has_include("../../fused_lu/own_lu_switch.cuh")
 #include "../../fused_lu/own_lu_switch.cuh"  // prototype: GPUSIM2GRID_OWN_LU_TOP=1 (untracked)
 #endif
@@ -197,7 +198,7 @@ struct CudssBatchSolver {
     // Deferred / per-chunk ANALYSIS bookkeeping (see the file header).
     bool   analysis_pending_          = false;
     std::vector<int> user_perm_;               // prototype: CUDSS_DATA_USER_PERM handed over
-    bool   count_pivots_              = false; // GPUSIM2GRID_COUNT_PIVOTS
+    bool   count_pivots_              = false; // DiagnosticsConfig::count_pivots
     int    npivots_entries_           = -1;    // entries NPIVOTS returned (diagnostic)
     bool   factorized_since_analysis_ = false;
     int    n_analysis_                = 0;
@@ -240,11 +241,12 @@ struct CudssBatchSolver {
     cuda_real_type* d_dx_cur_ = nullptr;
     int ir_n_steps_ = 0;
     OwnLuConfig own_cfg_;   // initialize()'s: the own LU's options
+    DiagnosticsConfig diag_;   // initialize()'s: the diagnostics asked for (diagnostics.hpp)
 
-    // GPUSIM2GRID_DUMP_J=<dir> (diagnostic, the batched-LU go/no-go of
+    // DiagnosticsConfig::dump_j = <dir> (GPUSIM2GRID_DUMP_J; the batched-LU go/no-go of
     // docs/dev_notes/batched_lu_and_constrained_ordering.md): every handle writes
     // its skeleton, its permutations (user, and cuDSS's own after ANALYSIS) and the
-    // J values of its first GPUSIM2GRID_DUMP_J_MAX (default 8) factorizations, as
+    // J values of its first dump_j_max (default 8) factorizations, as
     // raw little-endian files <dir>/h<k>_*.{i32,f64} (.f32 for the values of an
     // FP32 build) + h<k>_meta.txt.
     std::string dump_dir_;
@@ -293,9 +295,11 @@ struct CudssBatchSolver {
                     int             ir_n_steps = 0,
                     const std::vector<int>* user_perm = nullptr,
                     LinearSolver    linear_solver = LinearSolver::Cudss,
-                    const OwnLuConfig* own_cfg = nullptr)   // own LU's options; nullptr: the built-in defaults
+                    const OwnLuConfig* own_cfg = nullptr,   // own LU's options; nullptr: the built-in defaults
+                    const DiagnosticsConfig* diag = nullptr) // diagnostics; nullptr: none
     {
         own_cfg_ = own_cfg ? *own_cfg : OwnLuConfig{};
+        diag_ = diag ? *diag : DiagnosticsConfig{};
         auto chk = [](cudssStatus_t s, const char* msg) {
             if (s != CUDSS_STATUS_SUCCESS)
                 throw std::runtime_error(
@@ -320,7 +324,7 @@ struct CudssBatchSolver {
         nnz_J_  = nnz_J;
         announce_mode();
         ir_n_steps_ = ir_n_steps;
-        count_pivots_ = cudss_env_flag("GPUSIM2GRID_COUNT_PIVOTS");
+        count_pivots_ = diag_.count_pivots != 0;
         if (mode_ == CudssBatchMode::OwnLu) {   // no cuDSS object at all
             if (user_perm && static_cast<int>(user_perm->size()) != dim_J)
                 throw std::invalid_argument("[CudssBatchSolver::initialize] the own LU's order needs dim_J entries");
@@ -657,6 +661,15 @@ struct CudssBatchSolver {
 
     int active_count() const { return mode_ == CudssBatchMode::OwnLu ? own_.active() : ubatch_; }
 
+    // The run's diagnostics (diagnostics.hpp), appended under `role` ("forward", "tail",
+    // "adjoint"): the own LU's, the J dump's. Counters reset once taken.
+    void take_diagnostics(std::vector<DiagnosticEntry>& out, const std::string& role)
+    {
+        if (mode_ == CudssBatchMode::OwnLu && own_.initialized()) own_.take_diagnostics(out, role);
+        if (dump_id_ >= 0)
+            add_diag(out, role + "/dump_j", "h" + std::to_string(dump_id_) + ": J values dumped", dump_count_);
+    }
+
     // =========================================================================
     // factor()   — CUDSS_PHASE_FACTORIZATION  (first numeric factorization)
     // refactor() — CUDSS_PHASE_REFACTORIZATION (subsequent refactorizations)
@@ -727,6 +740,7 @@ private:
         const double eps = std::isnan(own_cfg_.pivot_eps) ? own_lu::default_pivot_eps() : own_cfg_.pivot_eps;
         const bool cache = own_cfg_.plan_cache != 0;
         own_.set_config(own_cfg_);
+        own_.set_diagnostics(diag_);
         own_.init(*own_lu::build_lu_plan_cached(dim_J_, ip, ix, user_perm_, cache), ubatch_, cs_, eps);
     }
 
@@ -741,12 +755,11 @@ private:
 
     void _dump_init()
     {
-        const char* d = std::getenv("GPUSIM2GRID_DUMP_J");
-        if (!d || !*d) return;
+        if (diag_.dump_j.empty()) return;
         static int next_id = 0;
-        dump_dir_ = d;
+        dump_dir_ = diag_.dump_j;
         dump_id_  = next_id++;
-        if (const char* m = std::getenv("GPUSIM2GRID_DUMP_J_MAX")) dump_max_ = std::atoi(m);
+        dump_max_ = diag_.dump_j_max;
         cudaStreamSynchronize(cs_);
         std::vector<int> ip(dim_J_ + 1), ix(nnz_J_);
         cudaMemcpy(ip.data(), d_J_outer_, ip.size() * sizeof(int), cudaMemcpyDeviceToHost);

@@ -91,6 +91,7 @@ ScenarioSweepDriverConfig ScenarioSweepSession::_current_config() const
     c.reordering_alg             = reordering_alg_;
     c.linear_solver              = linear_solver_;
     c.own_lu                     = own_lu_config_;
+    c.diagnostics                = diagnostics_config_;
     c.matching_alg               = matching_alg_;
     c.pivot_epsilon_alg          = pivot_epsilon_alg_;
     c.ir_n_steps                 = ir_n_steps_;
@@ -1671,7 +1672,8 @@ void ScenarioSweepSession::run()
             nb_iter_per_round_,
             tol_,
             linear_solver_,
-            own_lu_config_);
+            own_lu_config_,
+            diagnostics_config_);
         driver_cfg_ = cfg;
         ++driver_build_counter_;
         ++source_build_counter_;
@@ -1895,6 +1897,7 @@ void ScenarioSweepSession::run()
     // The outer loops: the model decides on every row; it starts the rows' loops
     // from their own generator set-points.
     solver_->outer_hook_ = outer_.get();
+    if (outer_) outer_->set_diagnostics(diagnostics_config_);
     // gradients through the loops: each row's last control state is kept (the adjoint of its
     // last inner solve, every decision of its loops held, as lightsim2grid)
     solver_->keep_outer_adjoint_ = outer_ && keep_final_jacobian_;
@@ -2528,6 +2531,15 @@ void ScenarioSweepSession::set_gen_pv_release_targets(Eigen::Ref<const RealMatRM
 {
     gen_pv_release_targets_       = targets;
     gen_pv_release_targets_dirty_ = true;
+}
+
+std::vector<DiagnosticEntry> ScenarioSweepSession::collect_diagnostics()
+{
+    std::vector<DiagnosticEntry> out;
+    if (solver_) solver_->take_diagnostics(out);
+    if (outer_) outer_->take_diagnostics(out);
+    timings_.diagnostics = out;
+    return out;
 }
 
 LinearSolverApplied ScenarioSweepSession::get_linear_solver_applied() const
