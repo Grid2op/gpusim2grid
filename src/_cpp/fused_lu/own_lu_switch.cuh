@@ -26,14 +26,18 @@ namespace top_lu {
 
 class OwnLuSwitch {
 public:
+    // The options init() takes (linear_solver_options; a field not given: its variable)
+    void set_config(const OwnLuConfig& c) { cfg_ = c; }
+
     void init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps)
     {
-        const char* e = std::getenv("GPUSIM2GRID_OWN_LU_TOP");
-        top_on_ = e != nullptr && *e != '\0' && *e != '0';
+        top_on_ = own_lu_cfg::pick(cfg_.top, "GPUSIM2GRID_OWN_LU_TOP", 0, own_lu_cfg::flag) != 0;
+        top_.set_config(cfg_);
+        own_.set_config(cfg_);
         n_ent_ = plan.n_ent;
         if (top_on_) {
             top_.init(plan, batch, stream, eps);
-            std::fprintf(stderr, "[own_lu] GPUSIM2GRID_OWN_LU_TOP: trailing block |T| = %d (levels >= %d of %d), "
+            std::fprintf(stderr, "[own_lu] own LU top: trailing block |T| = %d (levels >= %d of %d), "
                          "launches factor %d solve %d\n", top_.top_size(), top_.top_level(), plan.levels,
                          top_.launches_factor(), top_.launches_solve());
         } else {
@@ -59,6 +63,7 @@ private:
     own_lu::BatchedLu own_;
     TopLu top_;
     bool top_on_ = false, init_ = false;
+    OwnLuConfig cfg_;
     int n_ent_ = 0;
 };
 

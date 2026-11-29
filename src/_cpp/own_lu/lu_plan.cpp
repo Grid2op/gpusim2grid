@@ -337,9 +337,10 @@ bool plan_cache_enabled()
 
 std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
                                                    const std::vector<int>& indices,
-                                                   const std::vector<int>& order)
+                                                   const std::vector<int>& order,
+                                                   bool use_cache)
 {
-    if (!plan_cache_enabled()) return std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
+    if (!use_cache) return std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
     struct Entry {
         int n;
         std::vector<int> indptr, indices, order;

@@ -401,6 +401,7 @@ BatchDriverConfig ContingencyAnalysisSession::_current_config() const
     c.strategy                   = strategy_type_;
     c.reordering_alg             = reordering_alg_;
     c.linear_solver              = linear_solver_;
+    c.own_lu                     = own_lu_config_;
     c.matching_alg               = matching_alg_;
     c.pivot_epsilon_alg          = pivot_epsilon_alg_;
     c.ir_n_steps                 = ir_n_steps_;
@@ -809,7 +810,8 @@ void ContingencyAnalysisSession::run()
             scheduling_,
             nb_iter_per_round_,
             tol_,
-            linear_solver_);
+            linear_solver_,
+            own_lu_config_);
         t_sess_driver_ctor_ms = ms_since(t_ctor0);
         driver_cfg_ = cfg;
         ++driver_build_counter_;

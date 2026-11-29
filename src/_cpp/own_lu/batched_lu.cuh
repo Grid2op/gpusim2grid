@@ -47,6 +47,7 @@
 
 #include "../dtypes.hpp"
 #include "../run_options.hpp"
+#include "../own_lu_config.hpp"
 #include "lu_plan.hpp"
 
 namespace own_lu {
@@ -115,6 +116,9 @@ public:
     long long contributions() const { return contributions_; }
     bool initialized() const { return B_ > 0; }
 
+    // The options init() takes (linear_solver_options; a field not given: its variable)
+    void set_config(const OwnLuConfig& c) { cfg_ = c; }
+
     // What this solver uses (the run options report, run_options.hpp)
     void fill_applied(LinearSolverApplied& a) const
     {
@@ -122,7 +126,7 @@ public:
         a.pivot_eps = eps_;
         a.refine_all = refine_all_;
         a.fuse = fuse_on_;
-        a.plan_cache = plan_cache_enabled();
+        a.plan_cache = cfg_.plan_cache >= 0 ? cfg_.plan_cache != 0 : plan_cache_enabled();
     }
 
 private:
@@ -130,6 +134,7 @@ private:
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask);
     bool refine_all_ = false;
     bool fuse_on_ = false;   // init(): narrow solve levels fused (GPUSIM2GRID_OWN_LU_FUSE, device support)
+    OwnLuConfig cfg_;
     struct Launch { int offset, count, k; bool is_u; };
     // a triangular solve's steps: one launch, or a run of consecutive narrow levels (each fitting one
     // pass of a 32-warp block: count * k <= 32) in one fused kernel, levels [first, last) of the run

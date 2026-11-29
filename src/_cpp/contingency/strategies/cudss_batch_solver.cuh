@@ -104,6 +104,7 @@
 #include "../../own_lu/lu_order.hpp"
 #include "../../linear_solver.hpp"
 #include "../../run_options.hpp"
+#include "../../own_lu_config.hpp"
 #if defined(GPUSIM2GRID_HAVE_TOP_LU) && __has_include("../../fused_lu/own_lu_switch.cuh")
 #include "../../fused_lu/own_lu_switch.cuh"  // prototype: GPUSIM2GRID_OWN_LU_TOP=1 (untracked)
 #endif
@@ -238,6 +239,7 @@ struct CudssBatchSolver {
     cuda_real_type* d_F_cur_  = nullptr;
     cuda_real_type* d_dx_cur_ = nullptr;
     int ir_n_steps_ = 0;
+    OwnLuConfig own_cfg_;   // initialize()'s: the own LU's options (fields not given: their variables)
 
     // GPUSIM2GRID_DUMP_J=<dir> (diagnostic, the batched-LU go/no-go of
     // docs/dev_notes/batched_lu_and_constrained_ordering.md): every handle writes
@@ -290,8 +292,10 @@ struct CudssBatchSolver {
                     PivotEpsilonAlg pivot_epsilon_alg = PivotEpsilonAlg::Default,
                     int             ir_n_steps = 0,
                     const std::vector<int>* user_perm = nullptr,
-                    LinearSolver    linear_solver = LinearSolver::Cudss)
+                    LinearSolver    linear_solver = LinearSolver::Cudss,
+                    const OwnLuConfig* own_cfg = nullptr)   // own LU's options; nullptr: all from the environment
     {
+        own_cfg_ = own_cfg ? *own_cfg : OwnLuConfig{};
         auto chk = [](cudssStatus_t s, const char* msg) {
             if (s != CUDSS_STATUS_SUCCESS)
                 throw std::runtime_error(
@@ -720,9 +724,10 @@ private:
         cudaMemcpy(ip.data(), d_J_outer_, ip.size() * sizeof(int), cudaMemcpyDeviceToHost);
         cudaMemcpy(ix.data(), d_J_inner_, ix.size() * sizeof(int), cudaMemcpyDeviceToHost);
         user_perm_ = perm ? *perm : own_lu::amd_order(dim_J_, ip, ix);
-        double eps = own_lu::default_pivot_eps();
-        if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_EPS")) eps = std::atof(e);
-        own_.init(*own_lu::build_lu_plan_cached(dim_J_, ip, ix, user_perm_), ubatch_, cs_, eps);
+        const double eps = own_lu_cfg::pick(own_cfg_.pivot_eps, "GPUSIM2GRID_OWN_LU_EPS", own_lu::default_pivot_eps());
+        const bool cache = own_cfg_.plan_cache >= 0 ? own_cfg_.plan_cache != 0 : own_lu::plan_cache_enabled();
+        own_.set_config(own_cfg_);
+        own_.init(*own_lu::build_lu_plan_cached(dim_J_, ip, ix, user_perm_, cache), ubatch_, cs_, eps);
     }
 
     template <class T>

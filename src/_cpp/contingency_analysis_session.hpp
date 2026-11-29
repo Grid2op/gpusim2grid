@@ -45,6 +45,7 @@
 #include "gen_contingency_data.hpp"              // GenContingencyData
 #include "reordering_alg.hpp"
 #include "linear_solver.hpp"
+#include "own_lu_config.hpp"
 #include "matching_alg.hpp"
 #include "pivot_epsilon_alg.hpp"
 #include "contingency/batch_driver_config.hpp"   // BatchDriverConfig
@@ -144,6 +145,7 @@ struct ContingencyAnalysisSession {
     // Who factorizes / solves the batch Jacobians (linear_solver.hpp); the base
     // case always stays on cuDSS. Next run(); a change builds a new driver.
     LinearSolver linear_solver_ = LinearSolver::Cudss;
+    OwnLuConfig  own_lu_config_;   // linear_solver_options: next run (a new driver when it changes)
 
     // NR step-scaling (MaxVoltageChange), forwarded to BOTH base_state_'s
     // AcPfNrState AND the batch driver used by run() -- see AcPfNrState's own

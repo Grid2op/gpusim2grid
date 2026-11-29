@@ -220,3 +220,58 @@ def test_report_text_and_dicts():
     rows = rep.to_list()
     assert rows[0] == {"name": "linear_solver", "value": "own_lu", "origin": "argument", "env_name": "",
                        "applied": "own_lu", "note": "", "overridden": []}
+
+
+# ------------------------------------------------------------- OwnLuOptions (arguments)
+def test_own_lu_options_coercion():
+    o = opt.coerce_own_lu_options({"top": True, "low_rank_max_rows": 6})
+    assert isinstance(o, opt.OwnLuOptions) and o.given() == {"top": True, "low_rank_max_rows": 6}
+    same = opt.OwnLuOptions(low_rank=True)
+    assert opt.coerce_own_lu_options(same) is same      # kept: a later field change takes effect
+    assert opt.coerce_own_lu_options(None).given() == {}
+    with pytest.raises(ValueError, match="unknown linear_solver_options"):
+        opt.coerce_own_lu_options({"lowrank": True})
+    with pytest.raises(TypeError, match="must be an OwnLuOptions"):
+        opt.coerce_own_lu_options("own_lu")
+
+
+@pytest.mark.parametrize("kw, err, match", [
+    ({"top": "yes"}, TypeError, "linear_solver_options.top must be a bool"),
+    ({"low_rank_max_rows": 0}, ValueError, r"low_rank_max_rows must be \[1, 16\]"),
+    ({"low_rank_max_rows": 17}, ValueError, r"\[1, 16\]"),
+    ({"low_rank_max_rows": 2.5}, TypeError, "must be an int"),
+    ({"pivot_eps": -1.0}, ValueError, ">= 0.0"),
+    ({"pivot_eps": float("nan")}, TypeError, "finite number"),
+    ({"refine": "some"}, ValueError, "'clamped' or 'all'"),
+    ({"top_block": -1}, ValueError, ">= 0"),
+])
+def test_own_lu_options_are_checked(kw, err, match):
+    with pytest.raises(err, match=match):
+        opt.check_own_lu_options(opt.OwnLuOptions(**kw))
+
+
+def test_own_lu_config_sets_only_the_given_fields():
+    cfg = opt.own_lu_config(opt.OwnLuOptions(top=True, refine="all", low_rank_max_mb=10, pivot_eps=1e-9))
+    assert (cfg.top, cfg.refine_all, cfg.low_rank_max_mb, cfg.pivot_eps) == (1, 1, 10.0, 1e-9)
+    assert (cfg.low_rank, cfg.top_block, cfg.fuse) == (-1, -1, -1)       # not given: the variables decide
+    assert opt.own_lu_config(opt.OwnLuOptions(refine="clamped", fuse=False)).refine_all == 0
+    empty = opt.own_lu_config(None)
+    import math
+    assert empty.top == -1 and math.isnan(empty.pivot_eps)
+
+
+def test_report_argument_wins_over_the_variable():
+    env = {"GPUSIM2GRID_OWN_LU_TOP": "1"}
+    args = opt.own_lu_arguments(opt.OwnLuOptions(top=False))
+    rep = build_report(RunContext(Resolved("own_lu", "argument"), _applied(solver="own_lu", pivot_eps=1e-12),
+                                  arguments=args), environ=env)
+    top = rep["own_lu.top"]
+    assert (top.value, top.origin, top.applied) == ("False", "argument", "False")
+    assert top.overridden == ["env_var GPUSIM2GRID_OWN_LU_TOP=1"]
+    assert "overrides env_var GPUSIM2GRID_OWN_LU_TOP=1" in str(rep)
+
+
+def test_report_argument_without_effect_warns():
+    args = opt.own_lu_arguments(opt.OwnLuOptions(low_rank=True))
+    rep = build_report(RunContext(Resolved("cudss", "default"), _applied(), arguments=args), environ={})
+    assert rep.warnings == ["linear_solver_options.low_rank is given but has no effect: linear_solver is not 'own_lu'"]

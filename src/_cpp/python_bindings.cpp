@@ -853,6 +853,28 @@ PYBIND11_MODULE(_gpusim2grid, m)
                  + ", applied=" + r.applied + ")";
         });
 
+    pybind11::class_<OwnLuConfig>(m, "OwnLuConfig",
+        "linear_solver='own_lu's options as the batch solvers take them (own_lu_config.hpp). Filled by "
+        "gpusim2grid._options from OwnLuOptions; a field left at -1 (integers, flags) or NaN (doubles) is "
+        "'not given' and falls back to its GPUSIM2GRID_* variable.")
+        .def(pybind11::init<>())
+        .def_readwrite("top", &OwnLuConfig::top)
+        .def_readwrite("top_block", &OwnLuConfig::top_block)
+        .def_readwrite("top_block_large", &OwnLuConfig::top_block_large)
+        .def_readwrite("top_large_until", &OwnLuConfig::top_large_until)
+        .def_readwrite("top_fuse_until", &OwnLuConfig::top_fuse_until)
+        .def_readwrite("pdl", &OwnLuConfig::pdl)
+        .def_readwrite("low_rank", &OwnLuConfig::low_rank)
+        .def_readwrite("low_rank_max_rows", &OwnLuConfig::low_rank_max_rows)
+        .def_readwrite("low_rank_max_rhs_rows", &OwnLuConfig::low_rank_max_rhs_rows)
+        .def_readwrite("low_rank_min_matrices", &OwnLuConfig::low_rank_min_matrices)
+        .def_readwrite("low_rank_max_mb", &OwnLuConfig::low_rank_max_mb)
+        .def_readwrite("pivot_eps", &OwnLuConfig::pivot_eps)
+        .def_readwrite("refine_all", &OwnLuConfig::refine_all)
+        .def_readwrite("fuse", &OwnLuConfig::fuse)
+        .def_readwrite("plan_cache", &OwnLuConfig::plan_cache)
+        .def("__eq__", [](const OwnLuConfig& a, const OwnLuConfig& b) { return a == b; });
+
     pybind11::class_<LinearSolverApplied>(m, "LinearSolverApplied",
         "What the forward batch solver of a session's live driver does (valid = False before "
         "the first run): the 'applied' column of the run options report.")
@@ -2136,6 +2158,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "default) works here. The other values only work on "
                    "AcPfNrSession's single-system solve, and even there "
                    "MaxDiagProduct/Auto have been observed to silently produce NaN.")
+    .def_readwrite("own_lu_config", &ContingencyAnalysisSession::own_lu_config_,
+                   "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
+                   "Takes effect on the next run (a new driver when it changes).")
     .def_readwrite("linear_solver", &ContingencyAnalysisSession::linear_solver_,
                    "LinearSolver: who factorizes and solves the batch Jacobians (Cudss, or OwnLu: "
                    "the batched LU of our own, its order chosen on the host from reordering_alg). "
@@ -2532,6 +2557,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "default) works here. The other values only work on "
                    "AcPfNrSession's single-system solve, and even there "
                    "MaxDiagProduct/Auto have been observed to silently produce NaN.")
+    .def_readwrite("own_lu_config", &InjectionSweepSession::own_lu_config_,
+                   "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
+                   "Takes effect on the next run (a new driver when it changes).")
     .def_readwrite("linear_solver", &InjectionSweepSession::linear_solver_,
                    "LinearSolver: who factorizes and solves the batch Jacobians (Cudss, or OwnLu: "
                    "the batched LU of our own, its order chosen on the host from reordering_alg). "
@@ -3045,6 +3073,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "(MatchingAlg enum; takes effect on the next run(), which always "
                    "reruns ANALYSIS). Only NoMatching (the default) works in this "
                    "session's batch mode.")
+    .def_readwrite("own_lu_config", &ScenarioSweepSession::own_lu_config_,
+                   "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
+                   "Takes effect on the next run (a new driver when it changes).")
     .def_readwrite("linear_solver", &ScenarioSweepSession::linear_solver_,
                    "LinearSolver: who factorizes and solves the batch Jacobians (Cudss, or OwnLu: "
                    "the batched LU of our own, its order chosen on the host from reordering_alg). "

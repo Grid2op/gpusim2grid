@@ -12,6 +12,7 @@ It is a thin, batch-oriented facade over :class:`_ContingencyAnalysisSolver`.
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -211,6 +212,11 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         adjoint); ``'own_lu'`` is the batched LU of our own, its order chosen on
         the host from ``reordering_alg`` (lightsim2grid's constrained order by
         default). See :attr:`linear_solver`; mutable, next run.
+    linear_solver_options : OwnLuOptions, dict or None, default None
+        Options of ``linear_solver='own_lu'`` (own LU top, its low-rank first
+        steps, the pivot clamp, ...); a field not given falls back to its
+        ``GPUSIM2GRID_*`` variable. See :attr:`linear_solver_options`;
+        mutable, next run. :meth:`effective_options` reports what each run used.
     debug_base_case : bool, default False
         Only meaningful with ``init_from_n_powerflow=True`` and a MultiSlack/
         VoltageControl extension active (bridge path). By default, that
@@ -396,7 +402,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
                  use_bridge=None, handle_disconnected_grid=False,
                  compute_limit_violations=False, reordering_alg=None,
                  matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver=None, debug_base_case=False,
+                 linear_solver=None, linear_solver_options=None, debug_base_case=False,
                  scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                  use_distributed_slack=True,
                  compute_physical_violations=False, redistribute_slack=False,
@@ -611,6 +617,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         # Who factorizes / solves the batch Jacobians, see
         # SchedulingFacadeMixin.linear_solver (the base case stays on cuDSS).
         self._inner.linear_solver = linear_solver
+        self._inner.linear_solver_options = linear_solver_options
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)
@@ -1421,6 +1428,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         dst.ir_n_steps = src.ir_n_steps
         dst.linear_solver = src.linear_solver
         dst._linear_solver_origin = src._linear_solver_origin   # the report: a copy, not an argument
+        dst.linear_solver_options = dataclasses.replace(src.linear_solver_options)
         dst.handle_disconnected_grid = src.handle_disconnected_grid
         # the limits this analysis checks, not the (copied) grid's: the second
         # pass' records replace the first pass' of the rows it re-solves

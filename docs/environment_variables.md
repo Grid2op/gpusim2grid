@@ -36,6 +36,23 @@ Read by `pip install` (the in-tree build backend and CMake), not at runtime. Det
 
 ## `linear_solver="own_lu"`
 
+The solver choices below are also fields of `OwnLuOptions`, given as `linear_solver_options=`
+on the batch facades (or assigned to that attribute). A given field wins over its variable:
+
+| Variable | `OwnLuOptions` field |
+|---|---|
+| `GPUSIM2GRID_OWN_LU_TOP` | `top` |
+| `GPUSIM2GRID_TOP_LU_M` / `_M_LARGE` / `_NB` / `_FUSE_NB` | `top_block` / `top_block_large` / `top_large_until` / `top_fuse_until` |
+| `GPUSIM2GRID_TOP_LU_PDL` | `pdl` |
+| `GPUSIM2GRID_OWN_LU_LOWRANK` | `low_rank` |
+| `GPUSIM2GRID_OWN_LU_LOWRANK_K` / `_KF` / `_MIN` / `_MAX_MB` | `low_rank_max_rows` / `low_rank_max_rhs_rows` / `low_rank_min_matrices` / `low_rank_max_mb` |
+| `GPUSIM2GRID_OWN_LU_EPS` | `pivot_eps` |
+| `GPUSIM2GRID_OWN_LU_IR` | `refine` |
+| `GPUSIM2GRID_OWN_LU_FUSE` | `fuse` |
+| `GPUSIM2GRID_OWN_LU_PLAN_CACHE` | `plan_cache` |
+
+The `*_STATS` and `*_CHECK` diagnostics stay variables only.
+
 | Variable | Values | Default | Effect |
 |---|---|---|---|
 | `GPUSIM2GRID_OWN_LU_EPS` | a number `≥ 0` | `1e-12` (FP64 build), `1e-5` (FP32 build) | The relative pivot clamp: a pivot below `x · max\|J\|` is clamped and counted in `cudss_npivots_*`. `0`: no clamp. |

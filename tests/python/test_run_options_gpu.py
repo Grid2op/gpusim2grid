@@ -157,3 +157,72 @@ def test_scenario_and_injection_sweeps_report_too(case14, clean_env):
         rep = sw.effective_options()
         assert rep["linear_solver"].applied == "own_lu", cls.__name__
         assert sw.timings.to_dict()["options"][0]["origin"] == "argument"
+
+
+# ------------------------------------------------------------- OwnLuOptions (arguments)
+def _rows(ca):
+    return (np.asarray(ca.get_row_status()), np.asarray(ca.get_row_iterations()),
+            ca.V_results.to_numpy())
+
+
+@pytest.mark.skipif(bool(_cpp.is_fp32), reason="the low-rank first steps are FP64 only")
+def test_low_rank_by_argument_equals_by_variable(case118, clean_env):
+    """The same options through linear_solver_options or through the environment: the same
+    solver, the same rows (bit for bit: the same arithmetic)."""
+    from gpusim2grid import OwnLuOptions
+    by_arg = _n1(case118, "own_lu", linear_solver_options=OwnLuOptions(top=True, low_rank=True))
+    by_arg.compute(batch_size=64)
+    if not _top_built(by_arg):
+        pytest.skip("own LU top not compiled in")
+    rep = by_arg.effective_options()
+    lr = rep["own_lu.low_rank"]
+    assert (lr.origin, lr.applied) == ("argument", "True") and "took the path" in lr.note
+    assert rep["own_lu.top"].origin == "argument"
+
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK", "1")
+    by_env = _n1(case118, "own_lu")
+    by_env.compute(batch_size=64)
+    assert by_env.effective_options()["own_lu.low_rank"].origin == "env_var"
+    assert by_env.effective_options()["own_lu.low_rank"].note == lr.note
+    a, b = _rows(by_arg), _rows(by_env)
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[1], b[1])
+    np.testing.assert_array_equal(a[2], b[2])
+
+
+def test_argument_beats_the_variable(case118, clean_env):
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_EPS", "1e-10")
+    ca = _n1(case118, "own_lu", linear_solver_options={"top": False, "pivot_eps": 1e-11})
+    ca.compute(batch_size=64)
+    rep = ca.effective_options()
+    top, eps = rep["own_lu.top"], rep["own_lu.pivot_eps"]
+    assert (top.origin, top.applied, top.overridden) == ("argument", "False", ["env_var GPUSIM2GRID_OWN_LU_TOP=1"])
+    assert (eps.value, eps.applied, eps.overridden) == ("1e-11", "1e-11", ["env_var GPUSIM2GRID_OWN_LU_EPS=1e-10"])
+
+
+def test_changing_a_field_takes_effect_on_the_next_run(case118, clean_env):
+    """The OwnLuOptions object is kept: a field changed after the run reaches the next one,
+    through a new driver; an unchanged one reuses the driver."""
+    ca = _n1(case118, "own_lu")
+    ca.compute(batch_size=64)
+    s = ca._inner._s
+    builds = s.driver_build_counter
+    ca.compute(batch_size=64)
+    assert s.driver_build_counter == builds                  # nothing changed: hot
+    ca.linear_solver_options.pivot_eps = 1e-9
+    ca.compute(batch_size=64)
+    assert s.driver_build_counter == builds + 1               # a new driver for the new options
+    eps = ca.effective_options()["own_lu.pivot_eps"]
+    assert (eps.value, eps.origin, eps.applied) == ("1e-09", "argument", "1e-09")
+    ca.linear_solver_options = None
+    ca.compute(batch_size=64)
+    assert ca.effective_options()["own_lu.pivot_eps"].origin == "default"
+
+
+def test_invalid_field_is_refused_at_the_next_run(case118, clean_env):
+    ca = _n1(case118, "own_lu")
+    ca.linear_solver_options.low_rank_max_rows = 40
+    with pytest.raises(ValueError, match=r"low_rank_max_rows must be \[1, 16\]"):
+        ca.compute(batch_size=64)

@@ -24,8 +24,10 @@ tested without a GPU.
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import math
+import numbers
 import os
 import re
 from dataclasses import dataclass, field
@@ -206,6 +208,143 @@ def spec(name: str) -> OptionSpec:
 
 def known_env_names() -> set:
     return set(_BY_ENV)
+
+
+# ---------------------------------------------------------------- OwnLuOptions (arguments)
+@dataclass
+class OwnLuOptions:
+    """Options of ``linear_solver='own_lu'``, handed to the batch facades as
+    ``linear_solver_options=`` (or assigned to that attribute; a ``dict`` with these keys
+    is accepted too). Every field defaults to ``None``: not given here, so its
+    ``GPUSIM2GRID_*`` variable decides, else the built-in default (shown in brackets). A
+    given field wins over the variable. Mutable: the facade reads it at every run, so
+    ``ca.linear_solver_options.low_rank = False`` takes effect on the next one (a new
+    batch driver, as a ``linear_solver`` change). ``effective_options()`` shows what each
+    run used and why.
+
+    - ``top`` (bool) [False]: own LU top, the last elimination levels factored and solved
+      in shared memory, one block per matrix (prototype). ``GPUSIM2GRID_OWN_LU_TOP``.
+    - ``top_block`` (int >= 0) [0 = as large as shared memory holds]: the largest trailing
+      block. ``GPUSIM2GRID_TOP_LU_M``.
+    - ``top_block_large`` (int >= 0) [104]: the trailing block above ``top_large_until``
+      active matrices. ``GPUSIM2GRID_TOP_LU_M_LARGE``.
+    - ``top_large_until`` (int >= 0) [768]: up to this many active matrices the large
+      trailing block. ``GPUSIM2GRID_TOP_LU_NB``.
+    - ``top_fuse_until`` (int >= 0) [0]: the narrow solve levels fused up to this many
+      active matrices. ``GPUSIM2GRID_TOP_LU_FUSE_NB``.
+    - ``pdl`` (bool) [True]: own LU top's launches with programmatic dependent launch.
+      ``GPUSIM2GRID_TOP_LU_PDL``.
+    - ``low_rank`` (bool) [False]: with ``top``, FP64 builds: a matrix whose rows are a
+      reference matrix's but for a few is not factorized, its solve is the reference's
+      corrected by the Woodbury identity (a contingency row's first Newton iteration).
+      Results to rounding. ``GPUSIM2GRID_OWN_LU_LOWRANK``.
+    - ``low_rank_max_rows`` (int in [1, 16]) [12], ``low_rank_max_rhs_rows`` (int in
+      [0, 16]) [8], ``low_rank_min_matrices`` (int >= 1) [32], ``low_rank_max_mb``
+      (float > 0) [4096]: its parameters (``GPUSIM2GRID_OWN_LU_LOWRANK_K`` / ``_KF`` /
+      ``_MIN`` / ``_MAX_MB``, docs/environment_variables.md).
+    - ``pivot_eps`` (float >= 0) [1e-12, 1e-5 in FP32]: the relative pivot clamp.
+      ``GPUSIM2GRID_OWN_LU_EPS``.
+    - ``refine`` ('clamped' | 'all') ['clamped']: what ``ir_n_steps`` refines.
+      ``GPUSIM2GRID_OWN_LU_IR``.
+    - ``fuse`` (bool) [True]: BatchedLu (not ``top``): the runs of narrow solve levels
+      fused. ``GPUSIM2GRID_OWN_LU_FUSE``.
+    - ``plan_cache`` (bool) [True]: the symbolic plans kept process-wide per pattern.
+      ``GPUSIM2GRID_OWN_LU_PLAN_CACHE``.
+    """
+    top: Optional[bool] = None
+    top_block: Optional[int] = None
+    top_block_large: Optional[int] = None
+    top_large_until: Optional[int] = None
+    top_fuse_until: Optional[int] = None
+    pdl: Optional[bool] = None
+    low_rank: Optional[bool] = None
+    low_rank_max_rows: Optional[int] = None
+    low_rank_max_rhs_rows: Optional[int] = None
+    low_rank_min_matrices: Optional[int] = None
+    low_rank_max_mb: Optional[float] = None
+    pivot_eps: Optional[float] = None
+    refine: Optional[str] = None
+    fuse: Optional[bool] = None
+    plan_cache: Optional[bool] = None
+
+    def given(self) -> dict:
+        """The fields set here (not None)."""
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
+                if getattr(self, f.name) is not None}
+
+
+# field -> (kind, lower bound, upper bound); every field's registry name is "own_lu.<field>"
+_OWN_LU_CHECKS = {
+    "top": ("bool",), "pdl": ("bool",), "low_rank": ("bool",), "fuse": ("bool",), "plan_cache": ("bool",),
+    "top_block": ("int", 0, None), "top_block_large": ("int", 0, None), "top_large_until": ("int", 0, None),
+    "top_fuse_until": ("int", 0, None), "low_rank_max_rows": ("int", 1, 16),
+    "low_rank_max_rhs_rows": ("int", 0, 16), "low_rank_min_matrices": ("int", 1, None),
+    "low_rank_max_mb": ("float", 0.0, None), "pivot_eps": ("float", 0.0, None), "refine": ("choice",),
+}
+
+
+def coerce_own_lu_options(value) -> OwnLuOptions:
+    """None -> an empty OwnLuOptions; a dict -> OwnLuOptions(**dict); an OwnLuOptions is
+    kept as it is (the same object: changing a field later takes effect). Checked."""
+    if value is None:
+        value = OwnLuOptions()
+    elif isinstance(value, Mapping):
+        unknown = set(value) - {f.name for f in dataclasses.fields(OwnLuOptions)}
+        if unknown:
+            raise ValueError(f"unknown linear_solver_options {sorted(unknown)}; "
+                             f"OwnLuOptions takes {[f.name for f in dataclasses.fields(OwnLuOptions)]}")
+        value = OwnLuOptions(**value)
+    elif not isinstance(value, OwnLuOptions):
+        raise TypeError(f"linear_solver_options must be an OwnLuOptions, a dict or None, not {type(value).__name__}")
+    check_own_lu_options(value)
+    return value
+
+
+def check_own_lu_options(opts: OwnLuOptions) -> None:
+    """ValueError / TypeError naming the field when a given value is out of its range."""
+    for name, value in opts.given().items():
+        kind = _OWN_LU_CHECKS[name]
+        where = f"linear_solver_options.{name}"
+        if kind[0] == "bool":
+            if not isinstance(value, (bool, numbers.Integral)) or value not in (0, 1):
+                raise TypeError(f"{where} must be a bool, not {value!r}")
+        elif kind[0] == "choice":
+            if value not in ("clamped", "all"):
+                raise ValueError(f"{where} must be 'clamped' or 'all', not {value!r}")
+        else:
+            ok = (isinstance(value, numbers.Integral) and not isinstance(value, bool)) if kind[0] == "int" \
+                else (isinstance(value, numbers.Real) and not isinstance(value, bool) and math.isfinite(value))
+            if not ok:
+                raise TypeError(f"{where} must be {'an int' if kind[0] == 'int' else 'a finite number'}, not {value!r}")
+            lo, hi = kind[1], kind[2]
+            if (lo is not None and value < lo) or (hi is not None and value > hi):
+                rng = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+                raise ValueError(f"{where} must be {rng}, not {value!r}")
+
+
+def own_lu_config(opts: Optional[OwnLuOptions]):
+    """The ``_gpusim2grid.OwnLuConfig`` a session takes: the given fields set, the others
+    left 'not given' (their variables decide, in the solver)."""
+    from ._gpusim2grid import OwnLuConfig
+    cfg = OwnLuConfig()
+    for name, value in (opts.given().items() if opts is not None else ()):
+        kind = _OWN_LU_CHECKS[name][0]
+        if name == "refine":
+            cfg.refine_all = 1 if value == "all" else 0
+        elif kind == "bool":
+            setattr(cfg, name, int(bool(value)))
+        elif kind == "int":
+            setattr(cfg, name, int(value))
+        else:
+            setattr(cfg, name, float(value))
+    return cfg
+
+
+def own_lu_arguments(opts: Optional[OwnLuOptions]) -> dict:
+    """{registry name: value} of the given fields: the report's "argument" origins."""
+    if opts is None:
+        return {}
+    return {f"own_lu.{k}": (bool(v) if _OWN_LU_CHECKS[k][0] == "bool" else v) for k, v in opts.given().items()}
 
 
 # --------------------------------------------------------------------------- resolution
@@ -456,6 +595,9 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                     e.note = f"no effect: {why}"
                 if r.origin == "env_var":
                     warnings.append(f"{s.env} is set but has no effect: {why}")
+                elif r.origin == "argument" and s.name.startswith("own_lu."):
+                    warnings.append(f"linear_solver_options.{s.name[len('own_lu.'):]} is given but has no "
+                                    f"effect: {why}")
         if r.origin == "env_var" and not e.note:
             e.note = f"{s.env}={environ[s.env]}"
         entries.append(e)

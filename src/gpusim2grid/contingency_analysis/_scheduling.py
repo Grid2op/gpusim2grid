@@ -223,15 +223,45 @@ class SchedulingEngineMixin:
         # the run options report: None restores the default, anything else is an argument
         self._linear_solver_origin = "default" if value is None else "argument"
 
+    @property
+    def linear_solver_options(self):
+        """:class:`gpusim2grid.OwnLuOptions`: the options of ``linear_solver='own_lu'``
+        (own LU top, its low-rank first steps, the pivot clamp, ...). A field left None
+        is not given: its ``GPUSIM2GRID_*`` variable decides, else the built-in default;
+        a given one wins over the variable. Assign an OwnLuOptions, a dict of its fields
+        or None (nothing given). The object itself is kept: changing one of its fields
+        takes effect on the next run, like assigning it (a new driver when the options
+        change). :meth:`effective_options` shows what a run used."""
+        if self._linear_solver_options is None:
+            from .._options import OwnLuOptions
+            self._linear_solver_options = OwnLuOptions()
+        return self._linear_solver_options
+
+    @linear_solver_options.setter
+    def linear_solver_options(self, value):
+        from .._options import coerce_own_lu_options
+        self._linear_solver_options = coerce_own_lu_options(value)
+
+    def _push_run_options(self):
+        """Right before a run: the session takes the current linear_solver_options (a
+        field changed since it was assigned included)."""
+        from .._options import check_own_lu_options, own_lu_config
+        opts = self._linear_solver_options
+        if opts is not None:
+            check_own_lu_options(opts)
+        self._s.own_lu_config = own_lu_config(opts)
+
     # ------------------------------------------------------------ run options report
     _linear_solver_origin = "default"
+    _linear_solver_options = None
     _last_options = None
 
     def _options_context(self):
-        from .._options import Resolved, RunContext
+        from .._options import Resolved, RunContext, own_lu_arguments
         ls = Resolved(self.linear_solver, self._linear_solver_origin)
         return RunContext(ls, applied=self._s.get_linear_solver_applied(),
-                          reordering_alg=self._s.reordering_alg.name)
+                          reordering_alg=self._s.reordering_alg.name,
+                          arguments=own_lu_arguments(self._linear_solver_options))
 
     def _record_run_options(self):
         """Right after a run: the report of what it used, kept here and stored in that
@@ -329,6 +359,15 @@ class SchedulingFacadeMixin:
     def effective_options(self):
         """See :meth:`SchedulingEngineMixin.effective_options`."""
         return self._inner.effective_options()
+
+    @property
+    def linear_solver_options(self):
+        """See :attr:`SchedulingEngineMixin.linear_solver_options`."""
+        return self._inner.linear_solver_options
+
+    @linear_solver_options.setter
+    def linear_solver_options(self, value):
+        self._inner.linear_solver_options = value
 
     @property
     def linear_solver(self):

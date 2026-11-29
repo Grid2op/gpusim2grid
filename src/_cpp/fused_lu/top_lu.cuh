@@ -39,6 +39,7 @@
 
 #include "../dtypes.hpp"
 #include "../run_options.hpp"
+#include "../own_lu_config.hpp"
 #include "../own_lu/lu_plan.hpp"
 #include "../own_lu/batched_lu.cuh"   // own_lu_refine_all
 
@@ -86,6 +87,9 @@ public:
     // What this solver uses, the low-rank path's state and counters included (the run options
     // report, run_options.hpp)
     void fill_applied(LinearSolverApplied& a) const;
+
+    // The options init() takes (linear_solver_options; a field not given: its variable)
+    void set_config(const OwnLuConfig& c) { cfg_ = c; }
 
 private:
     struct Launch { int offset, count, k; bool is_u; int mc = 0; };  // mc: longest chain
@@ -198,6 +202,8 @@ private:
     long long lr_n_fact_ = 0, lr_seen_ = 0, lr_taken_ = 0;   // lr_classify calls, matrices, candidates kept
     int max_top_used_ = 0, cap_large_used_ = 104;           // init_symbolic's trailing block caps
     bool plan_cache_used_ = true;
+    bool pdl_ = true;             // every launch with programmatic dependent launch (OwnLuOptions.pdl)
+    OwnLuConfig cfg_;
     int lr_K_ = 12;        // most modified rows of a candidate
     int lr_ref_[3] = {0, 1, 2};   // the matrices of the first factorization the reference is the majority of
     int lr_min_ = 32;      // fewest candidates worth the path

@@ -6,6 +6,8 @@ Change Log
 - [ADDED] ``effective_options()`` on the batch facades and ``BatchPowerFlow``, also in ``timings.to_dict()["options"]``:
   per run, each option's value, its origin (argument / env_var / default) and what the solver applied, and warnings
   for unknown or ineffective ``GPUSIM2GRID_*`` variables.
+- [ADDED] ``linear_solver_options=OwnLuOptions(...)`` (or a dict) on the batch facades and ``BatchPowerFlow``: own LU
+  top, its low-rank first steps, the pivot clamp... as arguments; a given field wins over its ``GPUSIM2GRID_*`` variable.
 - [IMPROVED] ``linear_solver`` defaults to ``None`` (still ``'cudss'``) on the facades, so the report can tell an
   explicit choice from the default.
 - [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not

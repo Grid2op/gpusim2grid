@@ -399,9 +399,9 @@ void BatchedLu::init(const LuPlan& plan, int batch, cudaStream_t stream, double 
     // the triangular solves' steps: runs of at least two consecutive narrow levels fused
     // (GPUSIM2GRID_OWN_LU_FUSE=0: none, every level its own launch)
     // (and none when the fused kernel cannot run at its block size on this device / build)
-    refine_all_ = own_lu_refine_all();
-    const char* fuse_env = std::getenv("GPUSIM2GRID_OWN_LU_FUSE");
-    const bool fuse = !(fuse_env != nullptr && fuse_env[0] == '0') && fused_solve_supported();
+    refine_all_ = cfg_.refine_all >= 0 ? cfg_.refine_all != 0 : own_lu_refine_all();
+    const bool fuse = own_lu_cfg::pick(cfg_.fuse, "GPUSIM2GRID_OWN_LU_FUSE", 1, own_lu_cfg::flag_default_on) != 0
+                   && fused_solve_supported();
     fuse_on_ = fuse;
     auto plan_steps = [&](const std::vector<Launch>& ls, std::vector<SolveStep>& steps, thrust::device_vector<int>& d_run) {
         steps.clear();
