@@ -53,6 +53,7 @@ public:
     std::vector<int> clamped_counts() const { return top_on_ ? top_.clamped_counts() : own_.clamped_counts(); }
     int n_ent() const { return n_ent_; }
     bool initialized() const { return init_; }
+    void fill_applied(LinearSolverApplied& a) const { top_on_ ? top_.fill_applied(a) : own_.fill_applied(a); }
 
 private:
     own_lu::BatchedLu own_;

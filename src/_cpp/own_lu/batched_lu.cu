@@ -402,6 +402,7 @@ void BatchedLu::init(const LuPlan& plan, int batch, cudaStream_t stream, double 
     refine_all_ = own_lu_refine_all();
     const char* fuse_env = std::getenv("GPUSIM2GRID_OWN_LU_FUSE");
     const bool fuse = !(fuse_env != nullptr && fuse_env[0] == '0') && fused_solve_supported();
+    fuse_on_ = fuse;
     auto plan_steps = [&](const std::vector<Launch>& ls, std::vector<SolveStep>& steps, thrust::device_vector<int>& d_run) {
         steps.clear();
         const int n_lv = static_cast<int>(ls.size());

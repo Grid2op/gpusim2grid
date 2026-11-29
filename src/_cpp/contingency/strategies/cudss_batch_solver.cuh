@@ -103,6 +103,7 @@
 #include "../../own_lu/lu_plan.hpp"
 #include "../../own_lu/lu_order.hpp"
 #include "../../linear_solver.hpp"
+#include "../../run_options.hpp"
 #if defined(GPUSIM2GRID_HAVE_TOP_LU) && __has_include("../../fused_lu/own_lu_switch.cuh")
 #include "../../fused_lu/own_lu_switch.cuh"  // prototype: GPUSIM2GRID_OWN_LU_TOP=1 (untracked)
 #endif
@@ -635,6 +636,21 @@ struct CudssBatchSolver {
             throw std::runtime_error("[CudssBatchSolver::set_active_count] own LU only");
         own_.set_active(n);
     }
+    // What this solver does, for the run options report (run_options.hpp)
+    LinearSolverApplied applied() const
+    {
+        LinearSolverApplied a;
+        a.valid = true;
+        switch (mode_) {
+            case CudssBatchMode::BlockDiag:  a.solver = "cudss_block_diag"; break;
+            case CudssBatchMode::NonUniform: a.solver = "cudss_non_uniform"; break;
+            case CudssBatchMode::OwnLu:      a.solver = "own_lu"; break;
+            default:                         a.solver = "cudss"; break;
+        }
+        if (mode_ == CudssBatchMode::OwnLu && own_.initialized()) own_.fill_applied(a);
+        return a;
+    }
+
     int active_count() const { return mode_ == CudssBatchMode::OwnLu ? own_.active() : ubatch_; }
 
     // =========================================================================

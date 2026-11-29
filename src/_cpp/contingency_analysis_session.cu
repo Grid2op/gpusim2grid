@@ -2176,3 +2176,8 @@ GenPvReleaseViolationsResult ContingencyAnalysisSession::get_gen_pv_release_viol
     return physical_checks::fetch_gen_pv_release(phys_, *solver_, /*n_case=*/true, "ContingencyAnalysisSession",
                                                  timings_.t_copy_violations_to_host_ms);
 }
+
+LinearSolverApplied ContingencyAnalysisSession::get_linear_solver_applied() const
+{
+    return solver_ ? solver_->linear_solver_applied() : LinearSolverApplied{};
+}

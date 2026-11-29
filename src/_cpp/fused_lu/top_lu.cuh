@@ -38,6 +38,7 @@
 #include <thrust/device_vector.h>
 
 #include "../dtypes.hpp"
+#include "../run_options.hpp"
 #include "../own_lu/lu_plan.hpp"
 #include "../own_lu/batched_lu.cuh"   // own_lu_refine_all
 
@@ -81,6 +82,10 @@ public:
     int top_level(int c = 0) const { return tops_[c].l0_; }
     int launches_factor() const;
     int launches_solve() const;
+
+    // What this solver uses, the low-rank path's state and counters included (the run options
+    // report, run_options.hpp)
+    void fill_applied(LinearSolverApplied& a) const;
 
 private:
     struct Launch { int offset, count, k; bool is_u; int mc = 0; };  // mc: longest chain
@@ -187,6 +192,12 @@ private:
     // a combination of columns); the others are solved on the reference's factors.
     bool lr_on_ = false, is_ref_ = false;
     bool lr_ready_ = false, lr_failed_ = false, lr_inv_ready_ = false, lr_stats_ = false;
+    bool lr_requested_ = false;   // GPUSIM2GRID_OWN_LU_LOWRANK set when init() ran
+    std::string lr_reason_;       // why the path is off ("" while it is on): the report's note
+    double lr_max_mb_ = 4096.;
+    long long lr_n_fact_ = 0, lr_seen_ = 0, lr_taken_ = 0;   // lr_classify calls, matrices, candidates kept
+    int max_top_used_ = 0, cap_large_used_ = 104;           // init_symbolic's trailing block caps
+    bool plan_cache_used_ = true;
     int lr_K_ = 12;        // most modified rows of a candidate
     int lr_ref_[3] = {0, 1, 2};   // the matrices of the first factorization the reference is the majority of
     int lr_min_ = 32;      // fewest candidates worth the path

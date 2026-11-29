@@ -4,6 +4,12 @@ None of these is needed for normal use: every option of a run is a constructor a
 attribute of the facades. The variables below select what a build compiles, or turn on
 diagnostics and check modes. **Default** is the value used when the variable is not set.
 
+`effective_options()` on `ContingencyAnalysisGPU`, `InjectionSweepGPU`, `ScenarioSweepGPU` and
+`BatchPowerFlow` reports, for the last run, every runtime variable below that was in effect: its
+value, where it came from, what the solver actually applied, and warnings for a `GPUSIM2GRID_*`
+variable that is unknown (a typo) or has no effect on that run. The same rows are in that run's
+`timings.to_dict()["options"]`. See `docs/dev_notes/run_options.md`.
+
 ## Build time
 
 Read by `pip install` (the in-tree build backend and CMake), not at runtime. Details in

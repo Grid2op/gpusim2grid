@@ -801,6 +801,9 @@ struct BatchPfDriver {
         if (adjoint_) adjoint_->factorized_for_solve = -1;
     }
 
+    // What the forward batch solver does (the run options report's "applied" column)
+    LinearSolverApplied linear_solver_applied() const { return linear_solver_.applied(); }
+
     // -------------------------------------------------------------------------
     // mark_reused — a session reusing this driver for another run() calls
     // this first so the one-time construction costs (allocation, cuDSS

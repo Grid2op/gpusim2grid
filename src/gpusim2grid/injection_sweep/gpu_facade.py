@@ -104,7 +104,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         nothing when none was (``GPUSIM2GRID_OWN_LU_IR=all``: every one). Mutable:
         takes effect on the next :meth:`compute` (the base case keeps the
         construction value).
-    linear_solver : {'cudss', 'own_lu'}, default 'cudss'
+    linear_solver : {'cudss', 'own_lu'} or None, default None ('cudss')
         Who factorizes and solves the batch Jacobians (forward, continuous tail,
         adjoint); ``'own_lu'`` is the batched LU of our own, its order chosen on
         the host from ``reordering_alg`` (lightsim2grid's constrained order by
@@ -230,7 +230,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
                  nb_iter=4, max_iter_base=10, tol_base=1e-8, device=None,
                  auto_branch_data=True, use_bridge=None, reordering_alg=None,
                  matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver="cudss", debug_base_case=False,
+                 linear_solver=None, debug_base_case=False,
                  scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                  use_distributed_slack=True,
                  compute_physical_violations=False, scheduling=None,

@@ -41,7 +41,9 @@ _LINEAR_SOLVER_NAME = {v: k for k, v in _LINEAR_SOLVER_MAP.items()}
 
 
 def resolve_linear_solver(value):
-    """'cudss' / 'own_lu' (or the LinearSolver enum) -> enum."""
+    """'cudss' / 'own_lu' (or the LinearSolver enum) -> enum; None -> the default ('cudss')."""
+    if value is None:
+        return _LinearSolver.Cudss
     if isinstance(value, _LinearSolver):
         return value
     if value not in _LINEAR_SOLVER_MAP:
@@ -218,6 +220,41 @@ class SchedulingEngineMixin:
         ls = resolve_linear_solver(value)
         self._check_own_lu(linear_solver=ls)
         self._s.linear_solver = ls
+        # the run options report: None restores the default, anything else is an argument
+        self._linear_solver_origin = "default" if value is None else "argument"
+
+    # ------------------------------------------------------------ run options report
+    _linear_solver_origin = "default"
+    _last_options = None
+
+    def _options_context(self):
+        from .._options import Resolved, RunContext
+        ls = Resolved(self.linear_solver, self._linear_solver_origin)
+        return RunContext(ls, applied=self._s.get_linear_solver_applied(),
+                          reordering_alg=self._s.reordering_alg.name)
+
+    def _record_run_options(self):
+        """Right after a run: the report of what it used, kept here and stored in that
+        run's timings (``timings.options`` / ``to_dict()["options"]``)."""
+        from .._options import build_report
+        report = build_report(self._options_context())
+        self._last_options = report
+        self._s.set_run_options(report.to_records(), report.warnings)
+
+    def effective_options(self):
+        """:class:`gpusim2grid.OptionsReport`: the options of the last run -- per option
+        the requested value, its origin (``'argument'``, ``'process_default'``,
+        ``'env_var'`` or ``'default'``: who set it, not whether it differs from the
+        default), what the solver applied (``'-'``: no read-back, or that path did not
+        run) and a note (e.g. why the low-rank path stayed off, how many matrices took
+        it) -- and warnings for ``GPUSIM2GRID_*`` variables that are unknown or have no
+        effect. ``print()`` it for a table; the same rows travel with that run's timings
+        (``timings.to_dict()["options"]``). Before the first run: what the next run would
+        be asked to use, nothing applied yet. See docs/dev_notes/run_options.md."""
+        if self._last_options is not None:
+            return self._last_options
+        from .._options import build_report
+        return build_report(self._options_context())
 
     def _check_own_lu(self, linear_solver=None, reordering_alg=None, matching_alg=None):
         """ValueError if the session's settings, with the given ones (enums)
@@ -288,6 +325,10 @@ class SchedulingEngineMixin:
 class SchedulingFacadeMixin:
     """For the ``*GPU`` facades: expects ``self._inner`` (an engine carrying
     :class:`SchedulingEngineMixin`)."""
+
+    def effective_options(self):
+        """See :meth:`SchedulingEngineMixin.effective_options`."""
+        return self._inner.effective_options()
 
     @property
     def linear_solver(self):

@@ -863,6 +863,15 @@ struct ScenarioSweepSession {
     RealVect get_or_amps()    const;   // (n_scenarios * n_branches,) real
     RealVect get_ex_amps()    const;   // (n_scenarios * n_branches,) real
     BatchTimings get_timings() const;  // run() timings + cumulative adjoint counters
+    // The run options report (docs/dev_notes/run_options.md): the Python side stores the last
+    // run's records in its timings, and reads back what the live driver's solver applied
+    // (valid = false before the first run).
+    void set_run_options(std::vector<OptionRecord> records, std::vector<std::string> warnings)
+    {
+        timings_.options = std::move(records);
+        timings_.options_warnings = std::move(warnings);
+    }
+    LinearSolverApplied get_linear_solver_applied() const;
 
     // Per-scenario disconnected flag (1 == topology change islanded the grid,
     // scenario skipped/NaN; 0 == solved). Size n_scenarios(); empty before

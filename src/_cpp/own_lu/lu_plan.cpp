@@ -326,15 +326,20 @@ LuPlan build_lu_plan(int n, const std::vector<int>& indptr, const std::vector<in
     return P;
 }
 
-std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
-                                                   const std::vector<int>& indices,
-                                                   const std::vector<int>& order)
+bool plan_cache_enabled()
 {
     static const bool on = [] {
         const char* e = std::getenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE");
         return !(e && e[0] == '0');
     }();
-    if (!on) return std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
+    return on;
+}
+
+std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
+                                                   const std::vector<int>& indices,
+                                                   const std::vector<int>& order)
+{
+    if (!plan_cache_enabled()) return std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
     struct Entry {
         int n;
         std::vector<int> indptr, indices, order;

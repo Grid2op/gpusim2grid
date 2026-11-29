@@ -553,6 +553,15 @@ struct ContingencyAnalysisSession {
     RealVect get_or_amps()    const;   // (n_contingencies * n_branches,) real
     RealVect get_ex_amps()    const;   // (n_contingencies * n_branches,) real
     BatchTimings get_timings() const { return timings_; }
+    // The run options report (docs/dev_notes/run_options.md): the Python side stores the last
+    // run's records in its timings, and reads back what the live driver's solver applied
+    // (valid = false before the first run).
+    void set_run_options(std::vector<OptionRecord> records, std::vector<std::string> warnings)
+    {
+        timings_.options = std::move(records);
+        timings_.options_warnings = std::move(warnings);
+    }
+    LinearSolverApplied get_linear_solver_applied() const;
 
     // =========================================================================
     // compute_limit_violations result accessors — synchronous D→H copy on

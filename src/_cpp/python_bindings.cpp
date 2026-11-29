@@ -825,6 +825,61 @@ PYBIND11_MODULE(_gpusim2grid, m)
         });
 
     // -----------------------------------------------------------------
+    // Run options report (run_options.hpp, docs/dev_notes/run_options.md)
+    // -----------------------------------------------------------------
+    auto option_record_dict = [](const OptionRecord& r) {
+        pybind11::dict d;
+        d["name"] = r.name; d["value"] = r.value; d["origin"] = r.origin;
+        d["env_name"] = r.env_name; d["applied"] = r.applied; d["note"] = r.note;
+        d["overridden"] = r.overridden;
+        return d;
+    };
+    pybind11::class_<OptionRecord>(m, "OptionRecord",
+        "One row of a run's options report: the requested value (as text), its origin "
+        "('argument' | 'process_default' | 'env_var' | 'default'), the variable it is read from, "
+        "what the solver applied ('-': no read-back), a note, and the lower origins it overrode. "
+        "Built by gpusim2grid._options after each run; see effective_options() on the facades.")
+        .def(pybind11::init<>())
+        .def_readwrite("name", &OptionRecord::name)
+        .def_readwrite("value", &OptionRecord::value)
+        .def_readwrite("origin", &OptionRecord::origin)
+        .def_readwrite("env_name", &OptionRecord::env_name)
+        .def_readwrite("applied", &OptionRecord::applied)
+        .def_readwrite("note", &OptionRecord::note)
+        .def_readwrite("overridden", &OptionRecord::overridden)
+        .def("to_dict", option_record_dict)
+        .def("__repr__", [](const OptionRecord& r) {
+            return "OptionRecord(" + r.name + "=" + r.value + ", origin=" + r.origin
+                 + ", applied=" + r.applied + ")";
+        });
+
+    pybind11::class_<LinearSolverApplied>(m, "LinearSolverApplied",
+        "What the forward batch solver of a session's live driver does (valid = False before "
+        "the first run): the 'applied' column of the run options report.")
+        .def_readonly("valid", &LinearSolverApplied::valid)
+        .def_readonly("solver", &LinearSolverApplied::solver)
+        .def_readonly("top", &LinearSolverApplied::top)
+        .def_readonly("pivot_eps", &LinearSolverApplied::pivot_eps)
+        .def_readonly("refine_all", &LinearSolverApplied::refine_all)
+        .def_readonly("fuse", &LinearSolverApplied::fuse)
+        .def_readonly("plan_cache", &LinearSolverApplied::plan_cache)
+        .def_readonly("top_block", &LinearSolverApplied::top_block)
+        .def_readonly("top_block_large", &LinearSolverApplied::top_block_large)
+        .def_readonly("top_large_until", &LinearSolverApplied::top_large_until)
+        .def_readonly("top_fuse_until", &LinearSolverApplied::top_fuse_until)
+        .def_readonly("pdl", &LinearSolverApplied::pdl)
+        .def_readonly("low_rank_requested", &LinearSolverApplied::low_rank_requested)
+        .def_readonly("low_rank_armed", &LinearSolverApplied::low_rank_armed)
+        .def_readonly("low_rank_reason", &LinearSolverApplied::low_rank_reason)
+        .def_readonly("low_rank_max_rows", &LinearSolverApplied::low_rank_max_rows)
+        .def_readonly("low_rank_max_rhs_rows", &LinearSolverApplied::low_rank_max_rhs_rows)
+        .def_readonly("low_rank_min_matrices", &LinearSolverApplied::low_rank_min_matrices)
+        .def_readonly("low_rank_max_mb", &LinearSolverApplied::low_rank_max_mb)
+        .def_readonly("low_rank_factorizations", &LinearSolverApplied::low_rank_factorizations)
+        .def_readonly("low_rank_matrices_seen", &LinearSolverApplied::low_rank_matrices_seen)
+        .def_readonly("low_rank_matrices_taken", &LinearSolverApplied::low_rank_matrices_taken);
+
+    // -----------------------------------------------------------------
     // BatchTimings — returned by run_contingency_analysis_gpu and
     // run_injection_sweep_gpu.  Exposed under the legacy alias
     // "ContingencyTimings" as well (see m.attr() below) so that existing
@@ -1077,6 +1132,12 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readonly("cudss_user_perm_honoured", &BatchTimings::cudss_user_perm_honoured,
                       "Prototype: 1 if cuDSS's reordering equals the user permutation "
                       "(reordering_alg='ls2g_constrained'), 0 if not, -1 without one")
+        .def_readonly("options", &BatchTimings::options,
+                      "list[OptionRecord]: the run's options report (empty when the run did not "
+                      "go through a facade or engine). See effective_options() on the facades.")
+        .def_readonly("options_warnings", &BatchTimings::options_warnings,
+                      "list[str]: the warnings of the run's options report (unknown or ineffective "
+                      "GPUSIM2GRID_* variables, ...).")
         .def_readonly("cudss_npivots_total", &BatchTimings::cudss_npivots_total,
                       "Prototype: CUDSS_DATA_NPIVOTS summed over the forward factorizations "
                       "(GPUSIM2GRID_COUNT_PIVOTS set; -1 otherwise)")
@@ -1139,7 +1200,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "report it, overstating that call's true incremental wall time by roughly "
                       "that amount.")
         // --- to_dict: nested dict view of the coarse buckets and what they're made of ---
-        .def("to_dict", [](const BatchTimings& t) {
+        .def("to_dict", [option_record_dict](const BatchTimings& t) {
             namespace py = pybind11;
 
             auto entry_dict = [](const TimingEntry& e) {
@@ -1239,6 +1300,10 @@ PYBIND11_MODULE(_gpusim2grid, m)
             wall["main_phase_ms"]   = t.t_main_phase_wall_ms;
             wall["tail_phase_ms"]   = t.t_tail_phase_wall_ms;
             result["wall"]         = wall;
+            py::list options;
+            for (const OptionRecord& r : t.options) options.append(option_record_dict(r));
+            result["options"]      = options;
+            result["options_warnings"] = t.options_warnings;
             return result;
         }, "Nested dict view of the coarse timing buckets: "
            "{'total': ms, 'cpu_preproc': {'total': ms, ...}, 'h2d': {'total': ms, ...}, "
@@ -1942,6 +2007,13 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          "Copy extremity-terminal ampere flows to host: (n_contingencies * n_branches,). "
          "Requires compute_flows().")
+    .def("set_run_options", &ContingencyAnalysisSession::set_run_options, pybind11::arg("records"),
+         pybind11::arg("warnings") = std::vector<std::string>{},
+         "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
+         "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("get_linear_solver_applied", &ContingencyAnalysisSession::get_linear_solver_applied,
+         "LinearSolverApplied: what the live driver's forward solver does (valid = False "
+         "before the first run).")
     .def("get_timings",    &ContingencyAnalysisSession::get_timings,
          "Return the :class:`BatchTimings` from the most recent run().")
     .def_property_readonly("n_contingencies", &ContingencyAnalysisSession::n_contingencies,
@@ -2382,6 +2454,13 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          "Copy extremity-terminal ampere flows to host: (n_scenarios * n_branches,). "
          "Requires compute_flows().")
+    .def("set_run_options", &InjectionSweepSession::set_run_options, pybind11::arg("records"),
+         pybind11::arg("warnings") = std::vector<std::string>{},
+         "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
+         "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("get_linear_solver_applied", &InjectionSweepSession::get_linear_solver_applied,
+         "LinearSolverApplied: what the live driver's forward solver does (valid = False "
+         "before the first run).")
     .def("get_timings",    &InjectionSweepSession::get_timings,
          "Return the :class:`BatchTimings` from the most recent run().")
     .def_property_readonly("n_scenarios", &InjectionSweepSession::n_scenarios,
@@ -2858,6 +2937,13 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          "Copy extremity-terminal ampere flows to host: (n_scenarios * n_branches,). "
          "Requires compute_flows().")
+    .def("set_run_options", &ScenarioSweepSession::set_run_options, pybind11::arg("records"),
+         pybind11::arg("warnings") = std::vector<std::string>{},
+         "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
+         "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("get_linear_solver_applied", &ScenarioSweepSession::get_linear_solver_applied,
+         "LinearSolverApplied: what the live driver's forward solver does (valid = False "
+         "before the first run).")
     .def("get_timings",    &ScenarioSweepSession::get_timings,
          "Return the :class:`BatchTimings` from the most recent run().")
     .def("get_disconnected", &ScenarioSweepSession::get_disconnected,

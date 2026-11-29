@@ -46,6 +46,7 @@
 #include <string>
 
 #include "../dtypes.hpp"
+#include "../run_options.hpp"
 #include "lu_plan.hpp"
 
 namespace own_lu {
@@ -114,10 +115,21 @@ public:
     long long contributions() const { return contributions_; }
     bool initialized() const { return B_ > 0; }
 
+    // What this solver uses (the run options report, run_options.hpp)
+    void fill_applied(LinearSolverApplied& a) const
+    {
+        a.top = false;
+        a.pivot_eps = eps_;
+        a.refine_all = refine_all_;
+        a.fuse = fuse_on_;
+        a.plan_cache = plan_cache_enabled();
+    }
+
 private:
     // solve() on the matrices `mask` selects (clamp counts > 0; nullptr: all)
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask);
     bool refine_all_ = false;
+    bool fuse_on_ = false;   // init(): narrow solve levels fused (GPUSIM2GRID_OWN_LU_FUSE, device support)
     struct Launch { int offset, count, k; bool is_u; };
     // a triangular solve's steps: one launch, or a run of consecutive narrow levels (each fitting one
     // pass of a 32-warp block: count * k <= 32) in one fused kernel, levels [first, last) of the run

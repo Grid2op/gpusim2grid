@@ -642,3 +642,8 @@ void InjectionSweepSession::set_gen_pv_release_targets(Eigen::Ref<const RealMatR
     gen_pv_release_targets_       = targets;
     gen_pv_release_targets_dirty_ = true;
 }
+
+LinearSolverApplied InjectionSweepSession::get_linear_solver_applied() const
+{
+    return solver_ ? solver_->linear_solver_applied() : LinearSolverApplied{};
+}

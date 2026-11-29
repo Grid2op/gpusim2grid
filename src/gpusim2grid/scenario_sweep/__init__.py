@@ -428,6 +428,7 @@ class _ScenarioSweepSolver(PhysicalChecksEngineMixin, SlackRedistributionEngineM
         """Run all scenarios; fills V_results and residuals on device."""
         self._warn_tol_above_violation_tol()
         self._s.run()
+        self._record_run_options()
 
     def compute_flows(self):
         """Compute branch flows for all scenarios from stored V_results.

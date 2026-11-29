@@ -8,6 +8,8 @@
 #include <chrono>
 #include <vector>
 
+#include "run_options.hpp"   // OptionRecord
+
 // ---------------------------------------------------------------------------
 // Helper: duration between two steady_clock time points, in milliseconds.
 // Wall-clock helper — used only for t_init_ms / t_analyze_ms.
@@ -529,6 +531,11 @@ struct BatchTimings {
               + t_flow_computation + t_schedule + t_oc_controls
               + t_oc_load + t_tail_compact).wall_ms;
     }
+
+    // The run's options report (docs/dev_notes/run_options.md): set by the Python side
+    // right after the run (session.set_run_options), so that it travels with these timings.
+    std::vector<OptionRecord> options;
+    std::vector<std::string> options_warnings;   // unknown or ineffective variables, ...
 
     // Mean wall time per contingency (across all chunks).
     double t_per_contingency_ms() const {

@@ -1116,10 +1116,16 @@ inline int split_for(int static_k, int count, int mc, int nb)
 
 // Every launch of TopLu, with programmatic dependent launch (GPUSIM2GRID_TOP_LU_PDL=0: off): the launch of a
 // kernel overlaps its predecessor's drain, the kernel waiting in TOP_PDL_WAIT for its results
+inline bool top_pdl_on()
+{
+    static const bool on = [] { const char* e = std::getenv("GPUSIM2GRID_TOP_LU_PDL"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 template <typename... KArgs, typename... Args>
 inline void pdl_launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
 {
-    static const bool on = [] { const char* e = std::getenv("GPUSIM2GRID_TOP_LU_PDL"); return !(e && e[0] == '0'); }();
+    const bool on = top_pdl_on();
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -1163,6 +1169,7 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
         const char* e = std::getenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE");
         return !(e && e[0] == '0');
     }();
+    plan_cache_used_ = cache_on;
     if (!cache_on) {
         init_symbolic(plan, max_top, split_chain, split_items);
     } else {
@@ -1201,16 +1208,30 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
     alloc_batch(batch);
     // the low-rank first steps (GPUSIM2GRID_OWN_LU_LOWRANK=1): FP64 only, J row-major, A_ref^-1 within its budget
     lr_on_ = lr_ready_ = lr_failed_ = lr_inv_ready_ = lr_f_ready_ = false;
+    lr_n_fact_ = lr_seen_ = lr_taken_ = 0;
     ref_.reset();
     auto env_on = [](const char* name) { const char* e = std::getenv(name); return e != nullptr && *e != '\0' && *e != '0'; };
-    if (!is_ref_ && env_on("GPUSIM2GRID_OWN_LU_LOWRANK") && sizeof(cuda_real_type) == 8 && batch >= 3
-        && d_jptr_.size() == static_cast<size_t>(n_) + 1) {
+    lr_requested_ = !is_ref_ && env_on("GPUSIM2GRID_OWN_LU_LOWRANK");
+    // why the path stays off, for the run options report (the first reason that applies)
+    lr_reason_ = !lr_requested_                                 ? "not requested"
+               : sizeof(cuda_real_type) != 8                    ? "FP32 build (FP64 only)"
+               : batch < 3                                      ? "fewer than 3 matrices per factorization"
+               : d_jptr_.size() != static_cast<size_t>(n_) + 1 ? "J not available row-major"
+               : "";
+    if (lr_requested_ && lr_reason_.empty()) {
         double max_mb = 4096.;
         if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB")) max_mb = std::atof(e);
+        lr_max_mb_ = max_mb;
         if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_K")) lr_K_ = std::min(std::max(std::atoi(e), 1), kLrMaxK);
         if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_MIN")) lr_min_ = std::max(std::atoi(e), 1);
         lr_stats_ = env_on("GPUSIM2GRID_OWN_LU_LOWRANK_STATS");
-        if (static_cast<double>(n_) * n_ * sizeof(cuda_real_type) <= max_mb * 1048576.) {
+        const double inv_mb = static_cast<double>(n_) * n_ * sizeof(cuda_real_type) / 1048576.;
+        if (inv_mb > max_mb) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "the reference's inverse (%.0f MB) exceeds low_rank_max_mb (%g)", inv_mb, max_mb);
+            lr_reason_ = buf;
+        }
+        if (inv_mb <= max_mb) {
             lr_on_ = true;
             ref_ = std::make_unique<TopLu>();
             ref_->is_ref_ = true;
@@ -1251,6 +1272,7 @@ void TopLu::copy_symbolic_from(const TopLu& o)
         tops_[c].d_tm_.clear();   // batch-sized: alloc_batch
     }
     top_nb_ = o.top_nb_; fuse_nb_ = o.fuse_nb_;
+    max_top_used_ = o.max_top_used_; cap_large_used_ = o.cap_large_used_;
     d_jptr_ = o.d_jptr_; d_jcol_ = o.d_jcol_; d_samp_ = o.d_samp_; n_samp_ = o.n_samp_;
     d_tpos_ = o.d_tpos_; d_lev_ = o.d_lev_; n_lev_ = o.n_lev_;
     cur_ = 0;
@@ -1535,6 +1557,8 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
     if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_M_LARGE")) cap_large = std::atoi(e);
     if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_NB")) top_nb_ = std::atoi(e);
     if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_FUSE_NB")) fuse_nb_ = std::atoi(e);
+    max_top_used_ = max_top;
+    cap_large_used_ = cap_large;
     auto build_top = [&](Top& t, int cap) {
         // T: the pivots of level >= L0, L0 the lowest level whose T x T (stored sparsely: its pattern's entries) and the
         // T solves' lists fit one block's shared memory
@@ -1748,6 +1772,30 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
     }
 }
 
+void TopLu::fill_applied(LinearSolverApplied& a) const
+{
+    a.top = true;
+    a.pivot_eps = eps_;
+    a.refine_all = refine_all_;
+    a.fuse = false;   // BatchedLu's switch; the top's fused runs: top_fuse_until
+    a.plan_cache = plan_cache_used_;
+    a.top_block = max_top_used_;
+    a.top_block_large = cap_large_used_;
+    a.top_large_until = top_nb_;
+    a.top_fuse_until = fuse_nb_;
+    a.pdl = top_pdl_on();
+    a.low_rank_requested = lr_requested_;
+    a.low_rank_armed = lr_on_ && !lr_failed_;
+    a.low_rank_reason = lr_reason_;
+    a.low_rank_max_rows = lr_K_;
+    a.low_rank_max_rhs_rows = lr_Kf_;
+    a.low_rank_min_matrices = lr_min_;
+    a.low_rank_max_mb = lr_max_mb_;
+    a.low_rank_factorizations = lr_n_fact_;
+    a.low_rank_matrices_seen = lr_seen_;
+    a.low_rank_matrices_taken = lr_taken_;
+}
+
 int TopLu::launches_factor() const
 {
     const bool dense = tops_[0].m_ > 0 && !levels_only_;
@@ -1815,6 +1863,7 @@ void TopLu::lr_setup_reference(const cuda_real_type* values)
     }
     if (ref_->batch_clamp_total() != 0) {
         lr_failed_ = true;
+        lr_reason_ = "the reference matrix clamps a pivot";
         if (lr_stats_) std::fprintf(stderr, "[top_lu] low rank: the reference clamps a pivot, path off\n");
         return;
     }
@@ -1827,12 +1876,18 @@ void TopLu::lr_setup_reference(const cuda_real_type* values)
 void TopLu::lr_build_inverse()
 {
     using T = cuda_real_type;
-    if (n_lev_ > kLrLev) { lr_failed_ = true; return; }
+    if (n_lev_ > kLrLev) {
+        lr_failed_ = true;
+        lr_reason_ = "more elimination levels (" + std::to_string(n_lev_) + ") than the inverse's kernels take ("
+                   + std::to_string(kLrLev) + ")";
+        return;
+    }
     try {
         d_winv_.alloc(static_cast<size_t>(n_) * n_);
     } catch (const std::exception&) {
         cudaGetLastError();
         lr_failed_ = true;
+        lr_reason_ = "the reference's inverse could not be allocated";
         return;
     }
     const Top& t = ref_->tops_[ref_->cur_];
@@ -1866,6 +1921,8 @@ void TopLu::lr_classify(const cuda_real_type* values)
     const int nb = nb_, K = lr_K_;
     int* kind = rawm(d_kind_);
     int* cnt = rawm(d_lr_cnt_);
+    ++lr_n_fact_;
+    lr_seen_ += nb;
     OWN_LU_CHECK(cudaMemsetAsync(cnt + B_, 0, sizeof(int), stream_));
     pdl_launch(lr_sample<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_samp_), n_samp_,
                nnz_, nb, K, kind, cnt, cnt + B_);
@@ -1906,6 +1963,7 @@ void TopLu::lr_classify(const cuda_real_type* values)
     OWN_LU_CHECK(cudaStreamSynchronize(stream_));   // h_perm_ may be rewritten by the next call
     nreg_ = nb - nc;
     nc_ = nc;
+    lr_taken_ += nc;
     lane_map_ = true;
 }
 

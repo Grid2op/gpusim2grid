@@ -26,6 +26,7 @@ from .scenario_sweep import ScenarioSweepGPU
 from .acpf_nr import AcPfGPU
 from ._gpusim2grid import warmup
 from ._outer_loops import OuterLoopsBackend, outer_device_census
+from ._options import OptionsReport
 
 __all__ = [
     "ContingencyAnalysisGPU",
@@ -40,6 +41,7 @@ __all__ = [
     "warmup",
     "OuterLoopsBackend",
     "outer_device_census",
+    "OptionsReport",
     "get_cmake_dir",
 ]
 

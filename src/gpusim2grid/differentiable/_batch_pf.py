@@ -382,7 +382,7 @@ class BatchPowerFlow:
     def from_lsgrid(cls, grid, *, nb_iter=4, handle_disconnected_grid=False,
                     strategy="direct_refactor_every", snapshot_jacobian=False,
                     device=None, reordering_alg=None, matching_alg=None,
-                    pivot_epsilon_alg=None, ir_n_steps=0, linear_solver="cudss",
+                    pivot_epsilon_alg=None, ir_n_steps=0, linear_solver=None,
                     use_distributed_slack=True, scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                     init_from_n_powerflow=True, max_iter_base=10, tol_base=1e-8,
                     precision=None, gen_v_conflict_tol=GEN_V_CONFLICT_TOL,
@@ -689,6 +689,11 @@ class BatchPowerFlow:
     def timings(self):
         """:class:`BatchTimings` of the last call (+ cumulative adjoint counters)."""
         return self._solver.timings
+
+    def effective_options(self):
+        """:class:`gpusim2grid.OptionsReport` of the last forward (see
+        :meth:`gpusim2grid.ScenarioSweepGPU.effective_options`)."""
+        return self._solver.effective_options()
 
     @property
     def sweep(self):
