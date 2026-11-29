@@ -80,7 +80,8 @@ These work today but are early and **subject to change**:
   (`compute_physical_violations`: reactive limits, PQ → PV releases, slack active-power
   limits, HVDC saturation), checked on the GPU per row.
 - **Own batched LU** (`linear_solver="own_lu"`, experimental) — a batched sparse LU in
-  place of cuDSS in the batch solves.
+  place of cuDSS in the batch solves, tuned by `linear_solver_options=OwnLuOptions(...)`;
+  `effective_options()` reports what a run used and where each value came from.
 
 Coming soon:
 
@@ -148,8 +149,8 @@ lightsim2grid match the build.
 For the details — the CUDA major chosen from the environment, a toolkit or cuDSS not
 from PyPI, GPU architectures — see the installation page of the
 [documentation](#building-the-docs).
-The environment variables (build choices, diagnostics, check modes) are listed in
-[docs/environment_variables.md](docs/environment_variables.md).
+The environment variables (build choices, diagnostics, check modes, and the own LU
+options' fallbacks) are listed in [docs/environment_variables.md](docs/environment_variables.md).
 
 ## Quickstart
 

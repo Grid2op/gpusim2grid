@@ -204,7 +204,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         One step costs one more residual and solve per Newton iteration. With
         ``linear_solver='own_lu'`` only the matrices whose factorization clamped
         a pivot are refined (the others' factors are their own matrix's), and
-        nothing when none was (``GPUSIM2GRID_OWN_LU_IR=all``: every one). Mutable:
+        nothing when none was (``linear_solver_options={'refine': 'all'}``: every one). Mutable:
         takes effect on the next :meth:`compute` (the base case keeps the
         construction value).
     linear_solver : {'cudss', 'own_lu'} or None, default None ('cudss')

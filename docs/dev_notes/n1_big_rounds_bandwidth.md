@@ -3,6 +3,9 @@
 **Design note, not documentation.** Written on 2026-11-26 while reviewing PR #46 (own_lu_top,
 device outer loops). Not implemented: two ideas parked behind another one to check first.
 
+The `GPUSIM2GRID_OWN_LU_*` / `GPUSIM2GRID_TOP_LU_*` variables below are now fallbacks of
+`linear_solver_options=OwnLuOptions(...)` (field names in docs/environment_variables.md, PR #49).
+
 Setting: `bench_n1.sh` on PtFige-20260911-1230 (8 803 contingencies, loose convergence),
 `linear_solver='own_lu'` with `GPUSIM2GRID_OWN_LU_TOP=1`, `outer_loops_backend='device'`,
 `batch_size=4096`, tail 1 x 4096, RTX PRO 6000 Blackwell (FP64 at 1/64 of the FP32 rate). LU nnz
