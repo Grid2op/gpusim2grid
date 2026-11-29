@@ -1,9 +1,10 @@
 # Run options: arguments instead of environment variables, and a report of what ran
 
 **Design note, not documentation.** Proposal written on 2026-11-29, on top of PR #48 (the
-low-rank first Newton iteration of own LU top). Nothing below is implemented yet; the commits
-that implement it follow this note on the same branch, in the order of the last section. It is
-not part of the built documentation (`docs/*.rst`).
+low-rank first Newton iteration of own LU top). **Implemented** on the same branch, in the
+order of the last section (2026-11-29); what changed on the way is marked *Implemented*
+below. It is not part of the built documentation (`docs/*.rst`, see `docs/api.rst` "Run
+options").
 
 ## Why
 
@@ -168,14 +169,30 @@ A process default is merged field by field under the arguments (an argument
 only: the timers are process-wide, so a per-session argument would lie. It is pushed to C++
 (`set_async_timers`) at each run instead of the current read-once `static`.
 
+*Implemented* -- differences from the proposal:
+
+- The report's warnings travel in the timings as their own list (`timings.options_warnings`,
+  `to_dict()["options_warnings"]`), next to the rows.
+- The report lists the solver and timing options always, a diagnostic or check mode only when
+  something set it.
+- A given `OwnLuOptions` field without effect is a warning too, not only a variable.
+- Item 2 made the parsing of the resolved variables strict, so a few values change meaning:
+  `false` is off (the C++ looked at the first character and found it on), `12abc` and `99`
+  raise instead of being `atoi`'d and clamped. An empty value counts as not set.
+- The asynchronous timers are a process-wide atomic the engines set before every run; until
+  the first set (a solve no engine drives, such as a facade's base case) it is still read
+  from the variable once.
+- `benchmark_cudss_batch_raw` takes `own_lu_config=`: a solver built without a session reads
+  no variable, so the raw benchmark and the C++ tests pass the config.
+
 ## Commit plan
 
 In this order, at least one commit each, each with its tests:
 
 1. *(done)* `docs/environment_variables.md`: the three missing variables, and
    `test_environment_variables_doc.py`.
-2. *(this note)*
-3. **The report (item 4).** The registry; `LinearSolverApplied` read back from the driver's
+2. *(done)* this note.
+3. *(done)* **The report (item 4).** The registry; `LinearSolverApplied` read back from the driver's
    solver (low-rank state, reason and counters included); `BatchTimings::options` filled per
    run and in `to_dict()`; `effective_options()` and the warnings; `linear_solver` defaulting
    to `None`. Origins at this step: `"argument"` (for `linear_solver` only), `"env_var"`,
@@ -183,17 +200,17 @@ In this order, at least one commit each, each with its tests:
    rules, and `applied` shows any disagreement (for instance a read-once variable changed
    after the first session). Tests: host tests of the parser, warnings and table; GPU tests of
    the applied read-back (low-rank armed, and off in each case we can produce).
-4. **`OwnLuOptions` (item 1).** The dataclass and `linear_solver_options=` on the facades,
+4. *(done)* **`OwnLuOptions` (item 1).** The dataclass and `linear_solver_options=` on the facades,
    engines and `BatchPowerFlow`; `OwnLuConfig` in `BatchDriverConfig`, down to the solvers.
    At this step a field left unset still falls back to the C++'s own `getenv`. Origin
    `"argument"`. Tests: an argument changes what is applied, a change rebuilds the driver,
    results equal those of the same setting through the environment.
-5. **One resolver (item 2).** Python resolves argument > environment > default for every
+5. *(done)* **One resolver (item 2).** Python resolves argument > environment > default for every
    solver option and hands the C++ a complete `OwnLuConfig`; the `getenv` calls for these
    options and the three read-once `static`s are removed (`async_timers` through a setter).
    Overridden losers reported, malformed values raise. Tests: changing a variable between two
    runs of one process takes effect; the registry's defaults equal the C++ struct's.
-6. **Process defaults (item 3).** `set_default_options` / `options()` /
+6. *(done)* **Process defaults (item 3).** `set_default_options` / `options()` /
    `get_default_options` / `reset_default_options`, origin `"process_default"`, precedence as
    above. Tests: precedence over every pair of origins, the context manager restores on
    exceptions, field-by-field merge.

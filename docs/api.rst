@@ -169,6 +169,46 @@ Jacobian from the forward and rebuilds them in the backward (see below).
 
 .. _outer-loops:
 
+Run options
+~~~~~~~~~~~
+
+The linear solver's options are arguments: ``linear_solver_options=OwnLuOptions(...)`` (or a
+dict) on the batch facades and ``BatchPowerFlow.from_lsgrid``, mutable as an attribute, read at
+every run. A field left None falls back to the process default, then to its ``GPUSIM2GRID_*``
+variable, then to the built-in default (``docs/environment_variables.md`` maps the variables
+to the fields). ``effective_options()`` reports, for the last run, each option's value, its
+origin (``argument`` / ``process_default`` / ``env_var`` / ``default``: who set it), what the
+solver actually applied, and warnings for unknown or ineffective ``GPUSIM2GRID_*`` variables;
+the same rows are in that run's ``timings.to_dict()["options"]``.
+
+.. code-block:: python
+
+    import gpusim2grid
+    from gpusim2grid import ContingencyAnalysisGPU, OwnLuOptions
+
+    ca = ContingencyAnalysisGPU(grid, linear_solver="own_lu",
+                                linear_solver_options=OwnLuOptions(top=True, low_rank=True))
+    ca.compute(batch_size=4096)
+    print(ca.effective_options())        # e.g. "own_lu.low_rank  True  argument  True  8211 of ..."
+
+    # for every facade of the process (arguments still win), or for one block only
+    gpusim2grid.set_default_options(linear_solver="own_lu", linear_solver_options={"top": True})
+    with gpusim2grid.options(async_timers=True):
+        ca.compute(batch_size=4096)
+
+.. autoclass:: gpusim2grid.OwnLuOptions
+
+.. autoclass:: gpusim2grid.OptionsReport
+   :members: to_list, from_timings
+
+.. autofunction:: gpusim2grid.set_default_options
+
+.. autofunction:: gpusim2grid.options
+
+.. autofunction:: gpusim2grid.get_default_options
+
+.. autofunction:: gpusim2grid.reset_default_options
+
 Outer loops
 ~~~~~~~~~~~
 

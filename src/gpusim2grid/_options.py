@@ -30,12 +30,14 @@ tested without a GPU.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import difflib
 import math
 import numbers
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
@@ -359,6 +361,103 @@ def own_lu_arguments(opts: Optional[OwnLuOptions]) -> dict:
     if opts is None:
         return {}
     return {f"own_lu.{k}": (bool(v) if _OWN_LU_CHECKS[k][0] == "bool" else v) for k, v in opts.given().items()}
+
+
+# ---------------------------------------------------------------------- process defaults
+_PD_LOCK = threading.Lock()
+_PD: dict = {}            # "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool
+_PD_KEYS = ("linear_solver", "linear_solver_options", "async_timers")
+_LINEAR_SOLVERS = ("cudss", "own_lu")
+
+
+def _check_pd(linear_solver, linear_solver_options, async_timers):
+    if linear_solver is not None and linear_solver not in _LINEAR_SOLVERS:
+        raise ValueError(f"linear_solver must be one of {list(_LINEAR_SOLVERS)}, not {linear_solver!r}")
+    if async_timers is not None and not (isinstance(async_timers, (bool, numbers.Integral))
+                                         and async_timers in (0, 1)):
+        raise TypeError(f"async_timers must be a bool, not {async_timers!r}")
+    return None if linear_solver_options is None else dataclasses.replace(coerce_own_lu_options(linear_solver_options))
+
+
+def set_default_options(*, linear_solver=None, linear_solver_options=None, async_timers=None):
+    """Process-wide defaults of the run options, for every batch facade of this process
+    (``ContingencyAnalysisGPU``, ``InjectionSweepGPU``, ``ScenarioSweepGPU``,
+    ``BatchPowerFlow``) whose own argument leaves the option unset. They win over the
+    ``GPUSIM2GRID_*`` variables and lose to the facade's arguments (origin
+    ``"process_default"`` in :meth:`effective_options`). Read at every run, so a change
+    reaches facades built before it.
+
+    - ``linear_solver``: ``'cudss'`` or ``'own_lu'``, for facades built with
+      ``linear_solver=None`` (the default).
+    - ``linear_solver_options``: an :class:`OwnLuOptions` (or dict); merged field by field
+      into the current defaults (a field left None keeps the current default), and under
+      a facade's own ``linear_solver_options`` field by field too.
+    - ``async_timers``: bool, the per-phase timers stop waiting for the GPU (process-wide
+      by nature: there is no per-facade argument).
+
+    An argument left None changes nothing; :func:`reset_default_options` removes them,
+    :func:`options` sets them for a ``with`` block only."""
+    own = _check_pd(linear_solver, linear_solver_options, async_timers)
+    with _PD_LOCK:
+        if linear_solver is not None:
+            _PD["linear_solver"] = linear_solver
+        if own is not None:
+            merged = dataclasses.replace(_PD.get("linear_solver_options") or OwnLuOptions(), **own.given())
+            _PD["linear_solver_options"] = merged
+        if async_timers is not None:
+            _PD["async_timers"] = bool(async_timers)
+
+
+def get_default_options() -> dict:
+    """The process defaults that are set (and nothing else), as given to
+    :func:`set_default_options` (``linear_solver_options`` a copy)."""
+    with _PD_LOCK:
+        out = dict(_PD)
+    if "linear_solver_options" in out:
+        out["linear_solver_options"] = dataclasses.replace(out["linear_solver_options"])
+    return out
+
+
+def reset_default_options(*names):
+    """Remove the named process defaults (``'linear_solver'``, ``'linear_solver_options'``,
+    ``'async_timers'``), or all of them when none is named."""
+    unknown = set(names) - set(_PD_KEYS)
+    if unknown:
+        raise ValueError(f"unknown default options {sorted(unknown)}; choose from {list(_PD_KEYS)}")
+    with _PD_LOCK:
+        for k in (names or _PD_KEYS):
+            _PD.pop(k, None)
+
+
+@contextlib.contextmanager
+def options(*, linear_solver=None, linear_solver_options=None, async_timers=None):
+    """``with gpusim2grid.options(...):`` -- :func:`set_default_options` for the block only:
+    the defaults as they were are restored on exit, an exception included. Process-wide
+    (not per thread)."""
+    _check_pd(linear_solver, linear_solver_options, async_timers)
+    with _PD_LOCK:
+        saved = {k: (dataclasses.replace(v) if isinstance(v, OwnLuOptions) else v) for k, v in _PD.items()}
+    try:
+        set_default_options(linear_solver=linear_solver, linear_solver_options=linear_solver_options,
+                            async_timers=async_timers)
+        yield
+    finally:
+        with _PD_LOCK:
+            _PD.clear()
+            _PD.update(saved)
+
+
+def process_default_values() -> dict:
+    """The process defaults as {registry name: value} (what :func:`resolve` takes)."""
+    with _PD_LOCK:
+        out = {}
+        if "linear_solver" in _PD:
+            out["linear_solver"] = _PD["linear_solver"]
+        if "async_timers" in _PD:
+            out["async_timers"] = _PD["async_timers"]
+        own = _PD.get("linear_solver_options")
+    out.update(own_lu_arguments(own))
+    return out
 
 
 # --------------------------------------------------------------------------- resolution

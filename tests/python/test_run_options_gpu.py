@@ -277,3 +277,43 @@ def test_raw_benchmark_takes_a_config(case118, residual_atol):
     r = _cpp.benchmark_cudss_batch_raw(n, indptr.tolist(), indices.tolist(), data.astype(float).tolist(), 8,
                                        n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu, own_lu_config=cfg)
     assert r.n_nonfinite_slots == 0 and r.max_rel_residual < residual_atol
+
+
+# --------------------------------------------------------------- process defaults (item 3)
+@pytest.fixture
+def no_defaults():
+    import gpusim2grid
+    gpusim2grid.reset_default_options()
+    yield
+    gpusim2grid.reset_default_options()
+    _cpp.set_async_timers(False)
+
+
+def test_process_defaults_reach_a_facade_built_before(case118, clean_env, no_defaults):
+    import gpusim2grid
+    ca = _n1(case118)                                  # linear_solver not given
+    ca.compute(batch_size=64)
+    assert ca.effective_options()["linear_solver"].applied == "cudss"
+    gpusim2grid.set_default_options(linear_solver="own_lu", linear_solver_options={"pivot_eps": 1e-10})
+    assert ca.linear_solver == "own_lu"
+    ca.compute(batch_size=64)
+    rep = ca.effective_options()
+    assert (rep["linear_solver"].origin, rep["linear_solver"].applied) == ("process_default", "own_lu")
+    assert (rep["own_lu.pivot_eps"].origin, rep["own_lu.pivot_eps"].applied) == ("process_default", "1e-10")
+    # an argument beats the process default, field by field
+    explicit = _n1(case118, "cudss", linear_solver_options={"pivot_eps": 1e-11})
+    explicit.linear_solver = "own_lu"
+    explicit.compute(batch_size=64)
+    eps = explicit.effective_options()["own_lu.pivot_eps"]
+    assert (eps.origin, eps.applied, eps.overridden) == ("argument", "1e-11", ["process_default 1e-10"])
+
+
+def test_options_block_for_a_timed_region(case118, clean_env, no_defaults):
+    import gpusim2grid
+    ca = _n1(case118)
+    with gpusim2grid.options(async_timers=True):
+        ca.compute(batch_size=64)
+        at = ca.effective_options()["async_timers"]
+        assert (at.value, at.origin, at.applied) == ("True", "process_default", "True")
+    ca.compute(batch_size=64)
+    assert ca.effective_options()["async_timers"].applied == "False"

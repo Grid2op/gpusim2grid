@@ -42,9 +42,11 @@ _LINEAR_SOLVER_NAME = {v: k for k, v in _LINEAR_SOLVER_MAP.items()}
 
 
 def resolve_linear_solver(value):
-    """'cudss' / 'own_lu' (or the LinearSolver enum) -> enum; None -> the default ('cudss')."""
+    """'cudss' / 'own_lu' (or the LinearSolver enum) -> enum; None -> the process default
+    (gpusim2grid.set_default_options), else 'cudss'."""
     if value is None:
-        return _LinearSolver.Cudss
+        from .._options import get_default_options
+        return _LINEAR_SOLVER_MAP[get_default_options().get("linear_solver", "cudss")]
     if isinstance(value, _LinearSolver):
         return value
     if value not in _LINEAR_SOLVER_MAP:
@@ -213,7 +215,12 @@ class SchedulingEngineMixin:
           ``timings.cudss_npivots_*`` with ``GPUSIM2GRID_COUNT_PIVOTS=1``);
           ``ir_n_steps`` refines. ``matching_alg`` must stay ``'none'``.
 
+        None (the constructor's default) is the process default
+        (:func:`gpusim2grid.set_default_options`), else ``'cudss'``, read at every run.
+
         Takes effect on the next run (a new driver)."""
+        if self._linear_solver_origin != "argument":
+            return _LINEAR_SOLVER_NAME[resolve_linear_solver(None)]
         return _LINEAR_SOLVER_NAME[self._s.linear_solver]
 
     @linear_solver.setter
@@ -249,12 +256,17 @@ class SchedulingEngineMixin:
         takes -- a field changed since it was assigned included --, and the timers' mode
         set. ValueError on a malformed variable or an out-of-range field."""
         from .._gpusim2grid import set_async_timers
-        from .._options import check_own_lu_options, resolve, resolve_own_lu_config
+        from .._options import check_own_lu_options, process_default_values, resolve, resolve_own_lu_config
+        pd = process_default_values()
+        if self._linear_solver_origin != "argument":       # the process default may have changed
+            ls = resolve_linear_solver(None)
+            self._check_own_lu(linear_solver=ls)
+            self._s.linear_solver = ls
         opts = self._linear_solver_options
         if opts is not None:
             check_own_lu_options(opts)
-        self._s.own_lu_config = resolve_own_lu_config(opts)
-        set_async_timers(bool(resolve("async_timers", os.environ).value))
+        self._s.own_lu_config = resolve_own_lu_config(opts, os.environ, pd)
+        set_async_timers(bool(resolve("async_timers", os.environ, process_default=pd.get("async_timers")).value))
 
     # ------------------------------------------------------------ run options report
     _linear_solver_origin = "default"
@@ -262,13 +274,15 @@ class SchedulingEngineMixin:
     _last_options = None
 
     def _options_context(self):
-        from .._options import Resolved, RunContext, own_lu_arguments
-        ls = Resolved(self.linear_solver, self._linear_solver_origin)
         from .._gpusim2grid import get_async_timers
+        from .._options import RunContext, own_lu_arguments, process_default_values, resolve
+        pd = process_default_values()
+        arg = (_LINEAR_SOLVER_NAME[self._s.linear_solver] if self._linear_solver_origin == "argument" else None)
+        ls = resolve("linear_solver", {}, argument=arg, process_default=pd.get("linear_solver"))
         return RunContext(ls, applied=self._s.get_linear_solver_applied(),
                           reordering_alg=self._s.reordering_alg.name,
                           arguments=own_lu_arguments(self._linear_solver_options),
-                          async_timers=get_async_timers())
+                          process_defaults=pd, async_timers=get_async_timers())
 
     def _record_run_options(self):
         """Right after a run: the report of what it used, kept here and stored in that

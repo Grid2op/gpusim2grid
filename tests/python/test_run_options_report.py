@@ -331,3 +331,84 @@ def test_report_argument_without_effect_warns():
     args = opt.own_lu_arguments(opt.OwnLuOptions(low_rank=True))
     rep = build_report(RunContext(Resolved("cudss", "default"), _applied(), arguments=args), environ={})
     assert rep.warnings == ["linear_solver_options.low_rank is given but has no effect: linear_solver is not 'own_lu'"]
+
+
+# --------------------------------------------------------------------- process defaults
+@pytest.fixture
+def no_defaults():
+    opt.reset_default_options()
+    yield
+    opt.reset_default_options()
+
+
+def test_set_get_reset(no_defaults):
+    assert opt.get_default_options() == {}
+    opt.set_default_options(linear_solver="own_lu", async_timers=True)
+    assert opt.get_default_options() == {"linear_solver": "own_lu", "async_timers": True}
+    opt.reset_default_options("async_timers")
+    assert opt.get_default_options() == {"linear_solver": "own_lu"}
+    opt.reset_default_options()
+    assert opt.get_default_options() == {}
+    with pytest.raises(ValueError, match="unknown default options"):
+        opt.reset_default_options("linear_solver_option")
+
+
+def test_own_lu_defaults_merge_field_by_field(no_defaults):
+    opt.set_default_options(linear_solver_options=opt.OwnLuOptions(top=True, low_rank=True))
+    opt.set_default_options(linear_solver_options={"low_rank": False, "pivot_eps": 1e-9})
+    got = opt.get_default_options()["linear_solver_options"]
+    assert got.given() == {"top": True, "low_rank": False, "pivot_eps": 1e-9}
+    got.top = False                                   # a copy: the defaults do not move
+    assert opt.get_default_options()["linear_solver_options"].top is True
+    assert opt.process_default_values() == {"own_lu.top": True, "own_lu.low_rank": False, "own_lu.pivot_eps": 1e-9}
+
+
+@pytest.mark.parametrize("kw, err", [({"linear_solver": "klu"}, ValueError), ({"async_timers": "yes"}, TypeError),
+                                     ({"linear_solver_options": {"low_rank_max_rows": 99}}, ValueError)])
+def test_defaults_are_checked_when_set(no_defaults, kw, err):
+    with pytest.raises(err):
+        opt.set_default_options(**kw)
+    assert opt.get_default_options() == {}
+
+
+def test_context_manager_restores_even_on_error(no_defaults):
+    opt.set_default_options(linear_solver_options=opt.OwnLuOptions(top=True))
+    with opt.options(async_timers=True, linear_solver_options={"low_rank": True}):
+        assert opt.process_default_values() == {"async_timers": True, "own_lu.top": True, "own_lu.low_rank": True}
+    assert opt.process_default_values() == {"own_lu.top": True}
+    with pytest.raises(RuntimeError):
+        with opt.options(linear_solver="own_lu"):
+            raise RuntimeError("boom")
+    assert opt.get_default_options().keys() == {"linear_solver_options"}
+
+
+@pytest.mark.parametrize("arg, pd, env, want", [
+    (None, None, None, (False, "default", [])),
+    (None, None, "1", (True, "env_var", [])),
+    (None, True, None, (True, "process_default", [])),
+    (None, False, "1", (False, "process_default", ["env_var GPUSIM2GRID_OWN_LU_TOP=1"])),
+    (True, False, None, (True, "argument", ["process_default False"])),
+    (False, True, "1", (False, "argument", ["process_default True", "env_var GPUSIM2GRID_OWN_LU_TOP=1"])),
+])
+def test_precedence_over_every_origin(arg, pd, env, want):
+    r = opt.resolve("own_lu.top", {} if env is None else {"GPUSIM2GRID_OWN_LU_TOP": env},
+                    argument=arg, process_default=pd)
+    assert (r.value, r.origin, r.overridden) == want
+
+
+def test_resolved_config_takes_the_process_defaults(no_defaults):
+    opt.set_default_options(linear_solver_options={"top": True, "top_large_until": 50})
+    env = {"GPUSIM2GRID_TOP_LU_NB": "100", "GPUSIM2GRID_TOP_LU_M_LARGE": "64"}
+    cfg = opt.resolve_own_lu_config(opt.OwnLuOptions(top=False), env, opt.process_default_values())
+    assert (cfg.top, cfg.top_large_until, cfg.top_block_large) == (0, 50, 64)   # argument, default, variable
+
+
+def test_report_process_default_origin(no_defaults):
+    opt.set_default_options(linear_solver_options={"low_rank": True})
+    env = {"GPUSIM2GRID_OWN_LU_LOWRANK": "0"}
+    ls = opt.resolve("linear_solver", {}, process_default="own_lu")
+    rep = build_report(RunContext(ls, _applied(valid=False), process_defaults=opt.process_default_values()),
+                       environ=env)
+    assert rep["linear_solver"].origin == "process_default"
+    lr = rep["own_lu.low_rank"]
+    assert (lr.value, lr.origin, lr.overridden) == ("True", "process_default", ["env_var GPUSIM2GRID_OWN_LU_LOWRANK=0"])
