@@ -138,7 +138,8 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
     int n_handles,
     const std::string& handle_launch,
     LinearSolver linear_solver,
-    int n_active)
+    int n_active,
+    const OwnLuConfig& own_lu_config)
 {
     if (dim <= 0 || batch_size <= 0 || n_refactorize < 0 || n_groups <= 0 || n_handles <= 0)
         throw std::runtime_error(
@@ -231,7 +232,7 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
                       thrust::raw_pointer_cast(d_outer.data()),
                       thrust::raw_pointer_cast(d_inner.data()),
                       vals, rhs, x,
-                      cs, reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm, linear_solver);
+                      cs, reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm, linear_solver, &own_lu_config);
     solver.set_values(vals);
     solver.prepare_factorization();   // non-uniform modes: the deferred ANALYSIS
     cs.synchronize();
@@ -322,7 +323,7 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
                               thrust::raw_pointer_cast(d_inner.data()),
                               vals + h * B * m, rhs + h * B * n, x + h * B * n,
                               st[h], reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm,
-                              linear_solver);
+                              linear_solver, &own_lu_config);
             hs[h]->set_values(vals + h * B * m);
             hs[h]->prepare_factorization();
             hs[h]->factor();
@@ -466,7 +467,8 @@ __global__ static void tile_values_kernel(cuda_real_type* __restrict__ dst,
 TailCalibration calibrate_tail_groups(
     const AcPfNrState& base, int batch_size, int group_size, int n_repeat,
     ReorderingAlg reordering_alg, MatchingAlg matching_alg,
-    PivotEpsilonAlg pivot_epsilon_alg, int ir_n_steps, LinearSolver linear_solver)
+    PivotEpsilonAlg pivot_epsilon_alg, int ir_n_steps, LinearSolver linear_solver,
+    const OwnLuConfig& own_lu_config)
 {
     const std::vector<int>* perm = linear_solver == LinearSolver::OwnLu
         ? &base.own_lu_perm(reordering_alg) : base.user_perm(reordering_alg);
@@ -505,7 +507,7 @@ TailCalibration calibrate_tail_groups(
                           thrust::raw_pointer_cast(d_rhs.data()),
                           thrust::raw_pointer_cast(d_x.data()),
                           cs, reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm,
-                          linear_solver);
+                          linear_solver, &own_lu_config);
         thrust::fill(thrust::cuda::par.on(static_cast<cudaStream_t>(cs)), d_rhs.begin(), d_rhs.end(), cuda_real_type(1));
         solver.factor();
         solver.solve();

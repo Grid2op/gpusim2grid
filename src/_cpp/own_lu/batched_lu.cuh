@@ -52,7 +52,7 @@
 
 namespace own_lu {
 
-// The default relative pivot clamp (GPUSIM2GRID_OWN_LU_EPS overrides it):
+// The default relative pivot clamp (OwnLuConfig::pivot_eps overrides it):
 // 1e-12 in FP64; FP32 cannot resolve that (a clamped pivot then gives garbage
 // factors and refinement diverges), so 1e-5 there.
 constexpr double default_pivot_eps()
@@ -60,15 +60,10 @@ constexpr double default_pivot_eps()
     return sizeof(cuda_real_type) == 4 ? 1e-5 : 1e-12;
 }
 
-// What refine() refines: by default only the matrices whose last factorization clamped a pivot -- the
-// others' factors are those of their own matrix, a refinement step changes their solution by rounding
-// only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of 0.354 s for 17
-// clamped pivots in ~21 000 factorizations). GPUSIM2GRID_OWN_LU_IR=all: every matrix, as before.
-inline bool own_lu_refine_all()
-{
-    const char* e = std::getenv("GPUSIM2GRID_OWN_LU_IR");
-    return e != nullptr && std::string(e) == "all";
-}
+// What refine() refines (OwnLuConfig::refine_all): by default only the matrices whose last factorization
+// clamped a pivot -- the others' factors are those of their own matrix, a refinement step changes their
+// solution by rounding only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of
+// 0.354 s for 17 clamped pivots in ~21 000 factorizations); 'all': every matrix, as before.
 
 class BatchedLu {
 public:
@@ -84,7 +79,7 @@ public:
     // b, x: [B × n] slot-major. x may alias b (but then b is gone: no refine()).
     void solve(const cuda_real_type* b, cuda_real_type* x);
     // x += LU^-1 (b - A x), `steps` times, for the matrices whose factorization
-    // clamped a pivot (own_lu_refine_all(): every matrix); the others' x is left
+    // clamped a pivot (OwnLuConfig::refine_all: every matrix); the others' x is left
     // as solve() gave it. A = values on (indptr, indices), device CSR of the
     // plan's pattern. Needs b intact: x must not alias b (std::invalid_argument
     // when steps > 0).
@@ -116,7 +111,7 @@ public:
     long long contributions() const { return contributions_; }
     bool initialized() const { return B_ > 0; }
 
-    // The options init() takes (linear_solver_options; a field not given: its variable)
+    // The options init() takes (linear_solver_options, resolved by the Python side)
     void set_config(const OwnLuConfig& c) { cfg_ = c; }
 
     // What this solver uses (the run options report, run_options.hpp)
@@ -126,14 +121,14 @@ public:
         a.pivot_eps = eps_;
         a.refine_all = refine_all_;
         a.fuse = fuse_on_;
-        a.plan_cache = cfg_.plan_cache >= 0 ? cfg_.plan_cache != 0 : plan_cache_enabled();
+        a.plan_cache = cfg_.plan_cache != 0;
     }
 
 private:
     // solve() on the matrices `mask` selects (clamp counts > 0; nullptr: all)
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask);
     bool refine_all_ = false;
-    bool fuse_on_ = false;   // init(): narrow solve levels fused (GPUSIM2GRID_OWN_LU_FUSE, device support)
+    bool fuse_on_ = false;   // init(): narrow solve levels fused (OwnLuConfig::fuse and device support)
     OwnLuConfig cfg_;
     struct Launch { int offset, count, k; bool is_u; };
     // a triangular solve's steps: one launch, or a run of consecutive narrow levels (each fitting one

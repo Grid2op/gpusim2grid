@@ -179,10 +179,10 @@ def test_top_lu_writes_the_entries_without_a_value_or_a_contribution(monkeypatch
     block-diagonal matrix of 200 such blocks, GPUSIM2GRID_TOP_LU_M=1 leaving every pivot to the level
     kernels (a trailing block needs two pivots), after a factorization of the same size whose U(0, 1)
     are not zero: the factors' buffer of the second solver is the first one's, freed (a stale 1 there
-    gave x_0 = b_0 - x_1: a relative residual of 1)."""
-    monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
-    monkeypatch.setenv("GPUSIM2GRID_TOP_LU_M", "1")
-    monkeypatch.delenv("GPUSIM2GRID_OWN_LU_LOWRANK", raising=False)
+    gave x_0 = b_0 - x_1: a relative residual of 1). The raw benchmark reads no variable: own LU top
+    and the block cap come in its config."""
+    cfg = _cpp.OwnLuConfig()
+    cfg.top, cfg.top_block = 1, 1
     nblk = 200
     n = 2 * nblk
 
@@ -197,7 +197,8 @@ def test_top_lu_writes_the_entries_without_a_value_or_a_contribution(monkeypatch
             indptr.append(len(indices))
         return n, indptr, indices, data
 
-    kw = dict(n_refactorize=1, reordering_alg=_cpp.ReorderingAlg.NoReordering, linear_solver=_cpp.LinearSolver.OwnLu)
+    kw = dict(n_refactorize=1, reordering_alg=_cpp.ReorderingAlg.NoReordering, linear_solver=_cpp.LinearSolver.OwnLu,
+              own_lu_config=cfg)
     full = _cpp.benchmark_cudss_batch_raw(*blocks(1.), 64, **kw)
     assert full.n_nonfinite_slots == 0 and full.max_rel_residual < residual_atol
     lower = _cpp.benchmark_cudss_batch_raw(*blocks(None), 64, **kw)
@@ -682,7 +683,7 @@ def test_dump_j_names_values_by_their_precision(case118, linear_solver, monkeypa
 @requires_gpu
 def test_fused_solve_levels_give_the_same_residual(case118, residual_atol, monkeypatch):
     """the triangular solves' narrow levels run fused (one kernel per run of levels, a block barrier
-    between them; GPUSIM2GRID_OWN_LU_FUSE=0: one launch per level): every value computed as the
+    between them; OwnLuConfig.fuse = 0: one launch per level): every value computed as the
     level kernels do, so the raw benchmark's residual is the same to the bit. The solutions
     themselves, and that the levels did fuse, are compared in tests/cpp/own_lu/test_fused_solve.cu
     (the raw benchmark returns no solution)"""
@@ -692,9 +693,11 @@ def test_fused_solve_levels_give_the_same_residual(case118, residual_atol, monke
     n = len(indptr) - 1
     res = {}
     for fuse in ("0", "1"):
-        monkeypatch.setenv("GPUSIM2GRID_OWN_LU_FUSE", fuse)
+        cfg = _cpp.OwnLuConfig()
+        cfg.fuse = int(fuse)
         r = _cpp.benchmark_cudss_batch_raw(n, indptr.tolist(), indices.tolist(), data.astype(float).tolist(), 40,
-                                           n_refactorize=1, ir_n_steps=1, linear_solver=_cpp.LinearSolver.OwnLu)
+                                           n_refactorize=1, ir_n_steps=1, linear_solver=_cpp.LinearSolver.OwnLu,
+                                           own_lu_config=cfg)
         res[fuse] = r.max_rel_residual
     assert 0. < res["0"] < residual_atol
     assert res["1"] == res["0"]

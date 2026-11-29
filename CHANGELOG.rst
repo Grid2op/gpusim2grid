@@ -8,6 +8,10 @@ Change Log
   for unknown or ineffective ``GPUSIM2GRID_*`` variables.
 - [ADDED] ``linear_solver_options=OwnLuOptions(...)`` (or a dict) on the batch facades and ``BatchPowerFlow``: own LU
   top, its low-rank first steps, the pivot clamp... as arguments; a given field wins over its ``GPUSIM2GRID_*`` variable.
+- [IMPROVED] The own LU variables and ``GPUSIM2GRID_ASYNC_TIMERS`` are resolved by Python at every run: a change
+  between runs takes effect (PDL, plan cache and the timers were read once per process), the C++ reads none.
+- [BREAKING] Those variables are checked: ``GPUSIM2GRID_OWN_LU_LOWRANK_K=abc`` or ``=99`` raises instead of being
+  ``atoi``'d and clamped, and a flag set to ``false`` is off (it was on). ``benchmark_cudss_batch_raw`` takes ``own_lu_config``.
 - [IMPROVED] ``linear_solver`` defaults to ``None`` (still ``'cudss'``) on the facades, so the report can tell an
   explicit choice from the default.
 - [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not

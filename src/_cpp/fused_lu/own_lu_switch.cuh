@@ -26,12 +26,12 @@ namespace top_lu {
 
 class OwnLuSwitch {
 public:
-    // The options init() takes (linear_solver_options; a field not given: its variable)
+    // The options init() takes (linear_solver_options, resolved by the Python side)
     void set_config(const OwnLuConfig& c) { cfg_ = c; }
 
     void init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps)
     {
-        top_on_ = own_lu_cfg::pick(cfg_.top, "GPUSIM2GRID_OWN_LU_TOP", 0, own_lu_cfg::flag) != 0;
+        top_on_ = cfg_.top != 0;
         top_.set_config(cfg_);
         own_.set_config(cfg_);
         n_ent_ = plan.n_ent;

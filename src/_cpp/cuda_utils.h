@@ -14,6 +14,7 @@
 #include <cstdlib>            // std::getenv
 #include <stdexcept>          // std::runtime_error
 #include <string>             // std::string
+#include <atomic>             // CudaTimer::async_timers_state
 
 // generic cuda / cudss
 #include <cuda_runtime.h>
@@ -754,12 +755,25 @@ struct CudaTimer {
         return {static_cast<double>(_stop.elapsed_since(_start)), wall_ms};
     }
 
+    // Process-wide (every timer of every session). Set by set_async_timers() -- the Python
+    // side resolves the async_timers option (process default, else GPUSIM2GRID_ASYNC_TIMERS,
+    // else off) and sets it before every batch run -- and, until the first set, read from the
+    // variable once (a solve that never goes through a batch engine, e.g. a base case).
+    static std::atomic<int>& async_timers_state() {
+        static std::atomic<int> state{-1};   // -1: not set yet
+        return state;
+    }
+    static void set_async_timers(bool on) { async_timers_state().store(on ? 1 : 0); }
     static bool async_timers() {
-        static const bool on = [] {
+        int s = async_timers_state().load(std::memory_order_relaxed);
+        if (s < 0) {
             const char* e = std::getenv("GPUSIM2GRID_ASYNC_TIMERS");
-            return e != nullptr && e[0] != '\0' && e[0] != '0';
-        }();
-        return on;
+            const int v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+            int expected = -1;
+            async_timers_state().compare_exchange_strong(expected, v);
+            s = async_timers_state().load();
+        }
+        return s != 0;
     }
 };
 

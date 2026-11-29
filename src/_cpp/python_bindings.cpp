@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "linear_solver.hpp"
+#include "async_timers.hpp"
 #include "timing_utils.hpp"
 #include "acpf_nr.hpp"
 #include "contingency_analysis_helper.hpp"   // Contingency, Triplet
@@ -2126,7 +2127,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
              return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
                                           s.tail_group_size_, n_repeat, s.reordering_alg_,
                                           s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_);
+                                          s.linear_solver_, s.own_lu_config_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
@@ -2525,7 +2526,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
              return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
                                           s.tail_group_size_, n_repeat, s.reordering_alg_,
                                           s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_);
+                                          s.linear_solver_, s.own_lu_config_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
@@ -3047,7 +3048,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
              return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
                                           s.tail_group_size_, n_repeat, s.reordering_alg_,
                                           s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_);
+                                          s.linear_solver_, s.own_lu_config_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
@@ -4153,6 +4154,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
         pybind11::arg("handle_launch") = "serial",
         pybind11::arg("linear_solver") = LinearSolver::Cudss,
         pybind11::arg("n_active") = 0,
+        pybind11::arg("own_lu_config") = OwnLuConfig{},
         "Time gpusim2grid's CudssBatchSolver (the NR driver's own cuDSS path, "
         "same batch-mode env variables and config knobs) on an arbitrary CSR "
         "matrix replicated batch_size times: ANALYSIS, FACTORIZATION, then "
@@ -4168,6 +4170,12 @@ PYBIND11_MODULE(_gpusim2grid, m)
         "n_active > 0 (own LU): the active-prefix check (active_max_rel_residual, "
         "n_inactive_touched, inactive_max_rel_residual).");
 
+    m.def("set_async_timers", &set_async_timers, pybind11::arg("on"),
+          "Process-wide: the per-phase timers stop waiting for the GPU (their gpu_ms reads 0). The batch "
+          "facades set it before every run from the async_timers option (process default, else "
+          "GPUSIM2GRID_ASYNC_TIMERS); see docs/dev_notes/run_options.md.");
+    m.def("get_async_timers", &get_async_timers,
+          "Whether the per-phase timers run without waiting for the GPU (set_async_timers).");
     m.def("warmup", &warmup,
         pybind11::call_guard<pybind11::gil_scoped_release>(),
         pybind11::arg("device") = -1,

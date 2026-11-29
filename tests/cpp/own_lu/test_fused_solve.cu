@@ -4,7 +4,7 @@
 
 // own_lu::BatchedLu's fused triangular solve (lu_solve_run: a run of narrow levels in one 1024-thread
 // kernel): it can always be launched at that size, and gives the bits of the per-level kernels
-// (GPUSIM2GRID_OWN_LU_FUSE=0) -- on a chain of single-row levels and on an arrow matrix, whose
+// (OwnLuConfig::fuse = 0) -- on a chain of single-row levels and on an arrow matrix, whose
 // dense last row is shared over several warps (the split path). Needs a GPU.
 
 #include <cmath>
@@ -73,14 +73,14 @@ struct Solved {
 
 Solved solve(const Csr& a, int B, bool fuse)
 {
-    if (fuse) unsetenv("GPUSIM2GRID_OWN_LU_FUSE");
-    else setenv("GPUSIM2GRID_OWN_LU_FUSE", "0", 1);
     std::vector<int> order(static_cast<size_t>(a.n));
     for (int i = 0; i < a.n; ++i) order[static_cast<size_t>(i)] = i;
     const own_lu::LuPlan plan = own_lu::build_lu_plan(a.n, a.indptr, a.indices, order);
     BatchedLu lu;
+    OwnLuConfig cfg;
+    cfg.fuse = fuse ? 1 : 0;
+    lu.set_config(cfg);
     lu.init(plan, B, nullptr);
-    unsetenv("GPUSIM2GRID_OWN_LU_FUSE");
     const std::vector<T> hv = values(a, B);
     std::vector<T> hb(static_cast<size_t>(B) * a.n);
     for (size_t k = 0; k < hb.size(); ++k) hb[k] = T(1.0 + 0.1 * static_cast<double>(k % 13));

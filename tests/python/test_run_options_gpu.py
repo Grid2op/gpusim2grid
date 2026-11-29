@@ -226,3 +226,54 @@ def test_invalid_field_is_refused_at_the_next_run(case118, clean_env):
     ca.linear_solver_options.low_rank_max_rows = 40
     with pytest.raises(ValueError, match=r"low_rank_max_rows must be \[1, 16\]"):
         ca.compute(batch_size=64)
+
+
+# ------------------------------------------------------------- one resolver (item 2)
+def test_variables_changed_between_runs_take_effect(case118, clean_env):
+    """The C++ reads none of the solver variables: each run resolves them afresh, the
+    formerly read-once ones (PDL, plan cache, async timers) included."""
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
+    clean_env.delenv("GPUSIM2GRID_TOP_LU_PDL", raising=False)
+    clean_env.delenv("GPUSIM2GRID_ASYNC_TIMERS", raising=False)
+    ca = _n1(case118, "own_lu")
+    ca.compute(batch_size=64)
+    if not _top_built(ca):
+        pytest.skip("own LU top not compiled in")
+    rep = ca.effective_options()
+    assert rep["own_lu.pdl"].applied == "True" and rep["async_timers"].applied == "False"
+    clean_env.setenv("GPUSIM2GRID_TOP_LU_PDL", "0")
+    clean_env.setenv("GPUSIM2GRID_ASYNC_TIMERS", "1")
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE", "0")
+    try:
+        ca.compute(batch_size=64)
+        rep = ca.effective_options()
+        assert (rep["own_lu.pdl"].origin, rep["own_lu.pdl"].applied) == ("env_var", "False")
+        assert rep["own_lu.plan_cache"].applied == "False"
+        assert rep["async_timers"].applied == "True"
+        clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "0")
+        ca.compute(batch_size=64)
+        assert ca.effective_options()["own_lu.top"].applied == "False"
+    finally:
+        clean_env.delenv("GPUSIM2GRID_ASYNC_TIMERS")
+        clean_env.delenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE")
+        _cpp.set_async_timers(False)
+
+
+def test_malformed_variable_is_refused_at_run(case118, clean_env):
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_K", "abc")
+    ca = _n1(case118, "own_lu")
+    with pytest.raises(ValueError, match="GPUSIM2GRID_OWN_LU_LOWRANK_K='abc': expected an integer"):
+        ca.compute(batch_size=64)
+
+
+def test_raw_benchmark_takes_a_config(case118, residual_atol):
+    """A solver built without a session reads no variable: the raw benchmark takes the config."""
+    from gpusim2grid import AcPfGPU
+    pf = AcPfGPU(case118, precision=PREC)
+    indptr, indices, data = (np.asarray(a) for a in pf._s.get_J())
+    n = len(indptr) - 1
+    cfg = _cpp.OwnLuConfig()
+    cfg.pivot_eps = 1e-10
+    r = _cpp.benchmark_cudss_batch_raw(n, indptr.tolist(), indices.tolist(), data.astype(float).tolist(), 8,
+                                       n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu, own_lu_config=cfg)
+    assert r.n_nonfinite_slots == 0 and r.max_rel_residual < residual_atol

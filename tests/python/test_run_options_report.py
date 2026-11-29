@@ -3,8 +3,9 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 """The run options report, host side (docs/dev_notes/run_options.md): the registry of
-``gpusim2grid._options`` against the sources and the doc, its parsers against the C++
-rules they mirror, the origins, and the report built from a fake solver read-back. No GPU:
+``gpusim2grid._options`` against the sources and the doc, its parsers (strict for the
+options it resolves, mirroring the C++ rules for the diagnostics the C++ still reads), the
+origins, the resolved config, and the report built from a fake solver read-back. No GPU:
 these run on the GPU-less CI legs too (the GPU side is test_run_options_gpu.py)."""
 
 import pathlib
@@ -61,7 +62,8 @@ def test_atof(s, v):
     assert opt._c_atof(s) == v
 
 
-def test_flags_follow_the_cpp_tests():
+def test_diagnostic_flags_follow_the_cpp_tests():
+    """The diagnostics and check modes are still read by the C++: their parsers are its rules."""
     # e && *e && *e != '0'   (note: "false" is on -- the C++ only looks at the first character)
     assert [opt._flag(s) for s in ("", "0", "00", "1", "yes", "false")] == [False, False, False, True, True, True]
     # !(e && e[0] == '0')   (set to "" stays on)
@@ -69,14 +71,58 @@ def test_flags_follow_the_cpp_tests():
     # cudss_env_flag
     assert [opt._cudss_flag(s) for s in ("", "0", "false", "False", "FALSE", "1", "no")] == \
         [False, False, False, False, False, True, True]
-    assert opt._refine("all") == "all" and opt._refine("ALL") == "clamped" and opt._refine("") == "clamped"
 
 
-def test_clamped_ints():
-    k = opt.spec("own_lu.low_rank_max_rows").parse
-    assert (k("0"), k("12"), k("99"), k("abc")) == (1, 12, 16, 1)
-    kf = opt.spec("own_lu.low_rank_max_rhs_rows").parse
-    assert (kf("-1"), kf("0"), kf("20")) == (0, 0, 16)
+@pytest.mark.parametrize("env, raw, value", [
+    ("GPUSIM2GRID_OWN_LU_TOP", "1", True), ("GPUSIM2GRID_OWN_LU_TOP", "Yes", True),
+    ("GPUSIM2GRID_OWN_LU_TOP", " off ", False),
+    ("GPUSIM2GRID_OWN_LU_TOP", "false", False),          # the C++'s first-character test made it True
+    ("GPUSIM2GRID_OWN_LU_LOWRANK_K", "6", 6), ("GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "0.5", 0.5),
+    ("GPUSIM2GRID_OWN_LU_IR", "ALL", "all"), ("GPUSIM2GRID_OWN_LU_EPS", "1e-9", 1e-9),
+    ("GPUSIM2GRID_ASYNC_TIMERS", "on", True),
+])
+def test_strict_parsing(env, raw, value):
+    name = next(s.name for s in opt.REGISTRY if s.env == env)
+    r = opt.resolve(name, {env: raw})
+    assert (r.value, r.origin) == (value, "env_var")
+
+
+@pytest.mark.parametrize("env, raw, match", [
+    ("GPUSIM2GRID_OWN_LU_LOWRANK_K", "abc", "expected an integer"),
+    ("GPUSIM2GRID_OWN_LU_LOWRANK_K", "12abc", "expected an integer"),   # atoi read 12
+    ("GPUSIM2GRID_OWN_LU_LOWRANK_K", "0", r"must be \[1, 16\]"),     # atoi then clamp made it 1
+    ("GPUSIM2GRID_OWN_LU_LOWRANK_K", "99", r"must be \[1, 16\]"),
+    ("GPUSIM2GRID_OWN_LU_TOP", "maybe", "expected 1/0"),
+    ("GPUSIM2GRID_OWN_LU_IR", "some", "'clamped' or 'all'"),
+    ("GPUSIM2GRID_OWN_LU_EPS", "-1", ">= 0.0"),
+    ("GPUSIM2GRID_ASYNC_TIMERS", "2", "expected 1/0"),
+])
+def test_malformed_value_names_the_variable(env, raw, match):
+    name = next(s.name for s in opt.REGISTRY if s.env == env)
+    with pytest.raises(ValueError, match=f"{env}={raw!r}: .*{match}"):
+        opt.resolve(name, {env: raw})
+
+
+def test_empty_value_counts_as_not_set():
+    r = opt.resolve("own_lu.pdl", {"GPUSIM2GRID_TOP_LU_PDL": ""})
+    assert (r.value, r.origin) == (True, "default")
+
+
+def test_registry_defaults_are_the_cpp_ones():
+    """What a solver built without a session (raw benchmark, C++ test) uses is what the
+    report calls the default."""
+    from gpusim2grid import _gpusim2grid as cpp
+    import math
+    cfg = cpp.OwnLuConfig()
+    for name, check in opt._OWN_LU_CHECKS.items():
+        d = opt.spec(f"own_lu.{name}").default_value()
+        if name == "refine":
+            assert cfg.refine_all == (1 if d == "all" else 0)
+        elif name == "pivot_eps":
+            assert math.isnan(cfg.pivot_eps)        # NaN = the build's default
+            assert d == (1e-5 if cpp.is_fp32 else 1e-12)
+        else:
+            assert getattr(cfg, name) == d, name
 
 
 # -------------------------------------------------------------------------- origins
@@ -250,14 +296,24 @@ def test_own_lu_options_are_checked(kw, err, match):
         opt.check_own_lu_options(opt.OwnLuOptions(**kw))
 
 
-def test_own_lu_config_sets_only_the_given_fields():
-    cfg = opt.own_lu_config(opt.OwnLuOptions(top=True, refine="all", low_rank_max_mb=10, pivot_eps=1e-9))
-    assert (cfg.top, cfg.refine_all, cfg.low_rank_max_mb, cfg.pivot_eps) == (1, 1, 10.0, 1e-9)
-    assert (cfg.low_rank, cfg.top_block, cfg.fuse) == (-1, -1, -1)       # not given: the variables decide
-    assert opt.own_lu_config(opt.OwnLuOptions(refine="clamped", fuse=False)).refine_all == 0
-    empty = opt.own_lu_config(None)
-    import math
-    assert empty.top == -1 and math.isnan(empty.pivot_eps)
+def test_resolved_config_is_complete():
+    env = {"GPUSIM2GRID_OWN_LU_LOWRANK": "1", "GPUSIM2GRID_OWN_LU_TOP": "1", "GPUSIM2GRID_TOP_LU_NB": "100"}
+    cfg = opt.resolve_own_lu_config(opt.OwnLuOptions(top=False, refine="all", low_rank_max_mb=10), env)
+    assert (cfg.top, cfg.low_rank, cfg.top_large_until) == (0, 1, 100)       # argument, variable, variable
+    assert (cfg.refine_all, cfg.low_rank_max_mb) == (1, 10.0)
+    assert (cfg.top_block_large, cfg.fuse, cfg.low_rank_max_rows) == (104, 1, 12)   # defaults
+    assert cfg.pivot_eps == opt.spec("own_lu.pivot_eps").default_value()    # resolved, never NaN
+    with pytest.raises(ValueError, match="GPUSIM2GRID_TOP_LU_NB='x'"):
+        opt.resolve_own_lu_config(None, {"GPUSIM2GRID_TOP_LU_NB": "x"})
+
+
+def test_report_shows_a_malformed_variable_without_raising():
+    env = {"GPUSIM2GRID_OWN_LU_LOWRANK_K": "abc"}
+    rep = build_report(RunContext(Resolved("own_lu", "argument"), _applied(valid=False)), environ=env)
+    k = rep["own_lu.low_rank_max_rows"]
+    assert (k.value, k.origin) == ("invalid", "env_var")
+    assert "expected an integer" in k.note
+    assert any("a run refuses it" in w for w in rep.warnings)
 
 
 def test_report_argument_wins_over_the_variable():

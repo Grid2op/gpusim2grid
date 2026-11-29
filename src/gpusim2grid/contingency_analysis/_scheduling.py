@@ -12,6 +12,7 @@ session; ``SchedulingFacadeMixin`` expects ``self._inner``, the engine). See
 docs/dev_notes/continuous_batching.md.
 """
 
+import os
 import warnings
 from enum import IntEnum
 
@@ -243,13 +244,17 @@ class SchedulingEngineMixin:
         self._linear_solver_options = coerce_own_lu_options(value)
 
     def _push_run_options(self):
-        """Right before a run: the session takes the current linear_solver_options (a
-        field changed since it was assigned included)."""
-        from .._options import check_own_lu_options, own_lu_config
+        """Right before a run: every solver option resolved once (argument, then the
+        environment as it is now, then the default) into the complete config the session
+        takes -- a field changed since it was assigned included --, and the timers' mode
+        set. ValueError on a malformed variable or an out-of-range field."""
+        from .._gpusim2grid import set_async_timers
+        from .._options import check_own_lu_options, resolve, resolve_own_lu_config
         opts = self._linear_solver_options
         if opts is not None:
             check_own_lu_options(opts)
-        self._s.own_lu_config = own_lu_config(opts)
+        self._s.own_lu_config = resolve_own_lu_config(opts)
+        set_async_timers(bool(resolve("async_timers", os.environ).value))
 
     # ------------------------------------------------------------ run options report
     _linear_solver_origin = "default"
@@ -259,9 +264,11 @@ class SchedulingEngineMixin:
     def _options_context(self):
         from .._options import Resolved, RunContext, own_lu_arguments
         ls = Resolved(self.linear_solver, self._linear_solver_origin)
+        from .._gpusim2grid import get_async_timers
         return RunContext(ls, applied=self._s.get_linear_solver_applied(),
                           reordering_alg=self._s.reordering_alg.name,
-                          arguments=own_lu_arguments(self._linear_solver_options))
+                          arguments=own_lu_arguments(self._linear_solver_options),
+                          async_timers=get_async_timers())
 
     def _record_run_options(self):
         """Right after a run: the report of what it used, kept here and stored in that
@@ -309,6 +316,7 @@ class SchedulingEngineMixin:
         (bisected; ``t_group_ms`` is the one-group prefix). The tail also runs
         the Newton kernels on fewer slots, so ``max_groups`` is conservative.
         Allocates ``batch_size`` systems and their factors while it runs."""
+        self._push_run_options()     # the own LU's options, as a run would take them
         return self._s.calibrate_tail_max_groups(
             int(n_repeat), -1 if batch_size is None else int(batch_size))
 

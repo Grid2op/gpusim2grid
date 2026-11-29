@@ -10,6 +10,15 @@ value, where it came from, what the solver actually applied, and warnings for a 
 variable that is unknown (a typo) or has no effect on that run. The same rows are in that run's
 `timings.to_dict()["options"]`. See `docs/dev_notes/run_options.md`.
 
+**How they are read.** The `linear_solver="own_lu"` choices and `GPUSIM2GRID_ASYNC_TIMERS` are
+read by the Python side at every run of a batch facade, so a change between two runs of one
+process takes effect; the C++ reads none of them (a solver built without a facade -- the raw
+benchmark, a C++ test -- takes an `OwnLuConfig` and ignores them). Their values are checked: a
+flag takes `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off` (any case), a number must be one
+and within the range given, and anything else makes the run raise a `ValueError` naming the
+variable. An empty value counts as not set. The diagnostics and check modes below are still
+read by the C++ when the solver is built, with the looser rules their Values column gives.
+
 ## Build time
 
 Read by `pip install` (the in-tree build backend and CMake), not at runtime. Details in

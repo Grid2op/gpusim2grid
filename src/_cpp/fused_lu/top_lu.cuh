@@ -41,7 +41,7 @@
 #include "../run_options.hpp"
 #include "../own_lu_config.hpp"
 #include "../own_lu/lu_plan.hpp"
-#include "../own_lu/batched_lu.cuh"   // own_lu_refine_all
+#include "../own_lu/batched_lu.cuh"   // default_pivot_eps
 
 namespace top_lu {
 
@@ -88,7 +88,7 @@ public:
     // report, run_options.hpp)
     void fill_applied(LinearSolverApplied& a) const;
 
-    // The options init() takes (linear_solver_options; a field not given: its variable)
+    // The options init() takes (linear_solver_options, resolved by the Python side)
     void set_config(const OwnLuConfig& c) { cfg_ = c; }
 
 private:
@@ -106,7 +106,7 @@ private:
     // solve() on the matrices `mask` selects (clamp counts > 0; nullptr: all): refine()'s, as own_lu's
     // with_lowrank: the main solve (the low-rank lanes too); false: a refinement's correction (factorized lanes)
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, bool with_lowrank);
-    bool refine_all_ = false;   // own_lu::own_lu_refine_all()
+    bool refine_all_ = false;   // OwnLuConfig::refine_all
     int batch_clamp_total() const;   // d_clamped_[0], host-synchronizing
 
     int n_ = 0, nnz_ = 0, n_ent_ = 0, B_ = 0, nb_ = 0;

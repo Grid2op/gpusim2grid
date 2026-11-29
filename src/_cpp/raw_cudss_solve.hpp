@@ -12,6 +12,7 @@
 #include "matching_alg.hpp"
 #include "pivot_epsilon_alg.hpp"
 #include "linear_solver.hpp"
+#include "own_lu_config.hpp"
 
 // Solve J*dx = rhs with gpusim2grid's own cuDSS wrapper (analyze -> factorize
 // -> solve, CudssContext/CudssDescriptor from cuda_utils.h), completely
@@ -118,7 +119,8 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
     int n_handles = 1,
     const std::string& handle_launch = "serial",
     LinearSolver linear_solver = LinearSolver::Cudss,
-    int n_active = 0);
+    int n_active = 0,
+    const OwnLuConfig& own_lu_config = OwnLuConfig{});
 
 // Result of calibrate_tail_groups(): what one Newton round's linear solve
 // costs on the full batch and on one group of the continuous tail.
@@ -149,6 +151,7 @@ TailCalibration calibrate_tail_groups(
     const AcPfNrState& base, int batch_size, int group_size, int n_repeat,
     ReorderingAlg reordering_alg, MatchingAlg matching_alg,
     PivotEpsilonAlg pivot_epsilon_alg, int ir_n_steps,
-    LinearSolver linear_solver = LinearSolver::Cudss);
+    LinearSolver linear_solver = LinearSolver::Cudss,
+    const OwnLuConfig& own_lu_config = OwnLuConfig{});
 
 #endif  // RAW_CUDSS_SOLVE_H

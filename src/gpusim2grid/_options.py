@@ -14,9 +14,15 @@ for ``GPUSIM2GRID_*`` variables that are unknown (typos) or have no effect on th
 
 Origins, from the strongest: ``"argument"`` (a constructor argument or attribute),
 ``"process_default"`` (set for the whole process), ``"env_var"`` (the ``GPUSIM2GRID_*``
-variable), ``"default"`` (gpusim2grid's built-in value). At this step the C++ still reads
-its variables itself: the parsers below mirror its rules (``atoi``, the flag tests), and
-the ``applied`` column shows any disagreement.
+variable), ``"default"`` (gpusim2grid's built-in value).
+
+This module is the one resolver of the solver options (``own_lu.*``) and of
+``async_timers``: the engines hand the session a complete ``OwnLuConfig`` and set the timers'
+mode before every run, and the C++ reads none of these variables. Their values are parsed
+strictly (:func:`_strict_bool`, the ranges of :data:`_OWN_LU_CHECKS`): a malformed one is a
+``ValueError`` naming the variable, and an empty one counts as not set. The diagnostics and
+check modes are still read by the C++ itself: their parsers mirror its rules (``atoi``, the
+flag tests), and they are only reported.
 
 Host only: imports nothing compiled at module level, so the registry and the report are
 tested without a GPU.
@@ -81,25 +87,51 @@ def _cudss_flag(s: str) -> bool:
     return s not in ("", "0", "false", "False", "FALSE")
 
 
-def _clamped_int(lo: Optional[int], hi: Optional[int]) -> Callable[[str], int]:
-    def parse(s: str) -> int:
-        v = _c_atoi(s)
-        if lo is not None:
-            v = max(v, lo)
-        if hi is not None:
-            v = min(v, hi)
-        return v
-    return parse
-
-
-def _refine(s: str) -> str:
-    """``GPUSIM2GRID_OWN_LU_IR``: exactly "all" refines every matrix, anything else the
-    clamped ones."""
-    return "all" if s == "all" else "clamped"
-
-
 def _path(s: str) -> str:
     return s
+
+
+_TRUE = ("1", "true", "yes", "on")
+_FALSE = ("0", "false", "no", "off")
+
+
+def _strict_bool(s: str) -> bool:
+    """A flag the Python side resolves: 1/0, true/false, yes/no, on/off (any case)."""
+    v = s.strip().lower()
+    if v in _TRUE:
+        return True
+    if v in _FALSE:
+        return False
+    raise ValueError("expected 1/0, true/false, yes/no or on/off")
+
+
+def _own_lu_env(field_name: str) -> Callable[[str], Any]:
+    """The strict parser of an ``own_lu.<field>`` variable: its OwnLuOptions field's type,
+    then the same range check as the argument (:func:`check_own_lu_options`)."""
+    def parse(s: str):
+        kind = _OWN_LU_CHECKS[field_name][0]
+        v = s.strip()
+        if kind == "bool":
+            value = _strict_bool(v)
+        elif kind == "choice":
+            value = v.lower()
+        elif kind == "int":
+            try:
+                value = int(v)
+            except ValueError:
+                raise ValueError("expected an integer") from None
+        else:
+            try:
+                value = float(v)
+            except ValueError:
+                raise ValueError("expected a number") from None
+        try:
+            check_own_lu_options(OwnLuOptions(**{field_name: value}))
+        except (TypeError, ValueError) as e:
+            msg = str(e)   # "linear_solver_options.<field> must ...": keep what follows the field
+            raise ValueError("must " + msg.split(" must ", 1)[1] if " must " in msg else msg) from None
+        return value
+    return parse
 
 
 def _pivot_eps_default() -> float:
@@ -131,39 +163,39 @@ REGISTRY: tuple[OptionSpec, ...] = (
     # --- linear solver
     _spec("linear_solver", None, "solver", "cudss", None,
           "who factorizes and solves the batch Jacobians"),
-    _spec("own_lu.top", "GPUSIM2GRID_OWN_LU_TOP", "solver", False, _flag,
+    _spec("own_lu.top", "GPUSIM2GRID_OWN_LU_TOP", "solver", False, _own_lu_env("top"),
           "own LU top: the last elimination levels factored in shared memory (prototype)"),
-    _spec("own_lu.top_block", "GPUSIM2GRID_TOP_LU_M", "solver", 0, _c_atoi,
+    _spec("own_lu.top_block", "GPUSIM2GRID_TOP_LU_M", "solver", 0, _own_lu_env("top_block"),
           "largest trailing block, 0 = as large as shared memory holds"),
-    _spec("own_lu.top_block_large", "GPUSIM2GRID_TOP_LU_M_LARGE", "solver", 104, _c_atoi,
+    _spec("own_lu.top_block_large", "GPUSIM2GRID_TOP_LU_M_LARGE", "solver", 104, _own_lu_env("top_block_large"),
           "trailing block above top_large_until active matrices"),
-    _spec("own_lu.top_large_until", "GPUSIM2GRID_TOP_LU_NB", "solver", 768, _c_atoi,
+    _spec("own_lu.top_large_until", "GPUSIM2GRID_TOP_LU_NB", "solver", 768, _own_lu_env("top_large_until"),
           "up to this many active matrices the large trailing block"),
-    _spec("own_lu.top_fuse_until", "GPUSIM2GRID_TOP_LU_FUSE_NB", "solver", 0, _c_atoi,
+    _spec("own_lu.top_fuse_until", "GPUSIM2GRID_TOP_LU_FUSE_NB", "solver", 0, _own_lu_env("top_fuse_until"),
           "narrow solve levels fused up to this many active matrices"),
-    _spec("own_lu.pdl", "GPUSIM2GRID_TOP_LU_PDL", "solver", True, _flag_default_on,
-          "programmatic dependent launch (read once per process)"),
-    _spec("own_lu.low_rank", "GPUSIM2GRID_OWN_LU_LOWRANK", "solver", False, _flag,
+    _spec("own_lu.pdl", "GPUSIM2GRID_TOP_LU_PDL", "solver", True, _own_lu_env("pdl"),
+          "programmatic dependent launch"),
+    _spec("own_lu.low_rank", "GPUSIM2GRID_OWN_LU_LOWRANK", "solver", False, _own_lu_env("low_rank"),
           "a row's first Newton iteration by a low-rank update (prototype, FP64, needs own_lu.top)"),
-    _spec("own_lu.low_rank_max_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "solver", 12, _clamped_int(1, 16),
+    _spec("own_lu.low_rank_max_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "solver", 12, _own_lu_env("low_rank_max_rows"),
           "most rows a matrix may differ from the reference by"),
-    _spec("own_lu.low_rank_max_rhs_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_KF", "solver", 8, _clamped_int(0, 16),
+    _spec("own_lu.low_rank_max_rhs_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_KF", "solver", 8, _own_lu_env("low_rank_max_rhs_rows"),
           "up to this many right-hand-side rows off the reference's, no solve"),
-    _spec("own_lu.low_rank_min_matrices", "GPUSIM2GRID_OWN_LU_LOWRANK_MIN", "solver", 32, _clamped_int(1, None),
+    _spec("own_lu.low_rank_min_matrices", "GPUSIM2GRID_OWN_LU_LOWRANK_MIN", "solver", 32, _own_lu_env("low_rank_min_matrices"),
           "fewest matrices that must fit for the path to be taken"),
-    _spec("own_lu.low_rank_max_mb", "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "solver", 4096.0, _c_atof,
+    _spec("own_lu.low_rank_max_mb", "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "solver", 4096.0, _own_lu_env("low_rank_max_mb"),
           "the path stays off when the reference's inverse is larger"),
-    _spec("own_lu.pivot_eps", "GPUSIM2GRID_OWN_LU_EPS", "solver", _pivot_eps_default, _c_atof,
+    _spec("own_lu.pivot_eps", "GPUSIM2GRID_OWN_LU_EPS", "solver", _pivot_eps_default, _own_lu_env("pivot_eps"),
           "relative pivot clamp"),
-    _spec("own_lu.refine", "GPUSIM2GRID_OWN_LU_IR", "solver", "clamped", _refine,
+    _spec("own_lu.refine", "GPUSIM2GRID_OWN_LU_IR", "solver", "clamped", _own_lu_env("refine"),
           "what ir_n_steps refines: 'clamped' or 'all' matrices"),
-    _spec("own_lu.fuse", "GPUSIM2GRID_OWN_LU_FUSE", "solver", True, _flag_default_on,
+    _spec("own_lu.fuse", "GPUSIM2GRID_OWN_LU_FUSE", "solver", True, _own_lu_env("fuse"),
           "BatchedLu: narrow solve levels fused"),
-    _spec("own_lu.plan_cache", "GPUSIM2GRID_OWN_LU_PLAN_CACHE", "solver", True, _flag_default_on,
-          "symbolic plans kept process-wide (read once per process)"),
+    _spec("own_lu.plan_cache", "GPUSIM2GRID_OWN_LU_PLAN_CACHE", "solver", True, _own_lu_env("plan_cache"),
+          "symbolic plans kept process-wide"),
     # --- timing
-    _spec("async_timers", "GPUSIM2GRID_ASYNC_TIMERS", "timing", False, _flag,
-          "the per-phase timers stop waiting for the GPU (read once per process)"),
+    _spec("async_timers", "GPUSIM2GRID_ASYNC_TIMERS", "timing", False, lambda s: _strict_bool(s),
+          "the per-phase timers stop waiting for the GPU (process-wide)"),
     # --- diagnostics
     _spec("diag.count_pivots", "GPUSIM2GRID_COUNT_PIVOTS", "diagnostic", False, _cudss_flag,
           "pivots perturbed / clamped counted into timings.cudss_npivots_*"),
@@ -322,24 +354,6 @@ def check_own_lu_options(opts: OwnLuOptions) -> None:
                 raise ValueError(f"{where} must be {rng}, not {value!r}")
 
 
-def own_lu_config(opts: Optional[OwnLuOptions]):
-    """The ``_gpusim2grid.OwnLuConfig`` a session takes: the given fields set, the others
-    left 'not given' (their variables decide, in the solver)."""
-    from ._gpusim2grid import OwnLuConfig
-    cfg = OwnLuConfig()
-    for name, value in (opts.given().items() if opts is not None else ()):
-        kind = _OWN_LU_CHECKS[name][0]
-        if name == "refine":
-            cfg.refine_all = 1 if value == "all" else 0
-        elif kind == "bool":
-            setattr(cfg, name, int(bool(value)))
-        elif kind == "int":
-            setattr(cfg, name, int(value))
-        else:
-            setattr(cfg, name, float(value))
-    return cfg
-
-
 def own_lu_arguments(opts: Optional[OwnLuOptions]) -> dict:
     """{registry name: value} of the given fields: the report's "argument" origins."""
     if opts is None:
@@ -368,13 +382,44 @@ def resolve(name: str, environ: Mapping[str, str], argument: Any = None,
         candidates.append(("process_default", process_default, None))
     if s.env and s.env in environ:
         raw = environ[s.env]
-        candidates.append(("env_var", s.parse(raw) if s.parse else raw, f"{s.env}={raw}"))
+        python_resolved = s.group in ("solver", "timing")
+        if not (python_resolved and raw.strip() == ""):      # empty: not set
+            try:
+                value = s.parse(raw) if s.parse else raw
+            except ValueError as e:
+                raise ValueError(f"{s.env}={raw!r}: {e}") from None
+            candidates.append(("env_var", value, f"{s.env}={raw}"))
     if not candidates:
         return Resolved(s.default_value(), "default")
     origin, value, _ = candidates[0]
     overridden = [(f"env_var {label}" if o == "env_var" else f"{o} {_fmt(v)}")
                   for o, v, label in candidates[1:]]
     return Resolved(value, origin, overridden)
+
+
+def resolve_own_lu_config(opts: Optional[OwnLuOptions], environ: Optional[Mapping[str, str]] = None,
+                          process_defaults: Optional[Mapping[str, Any]] = None):
+    """The complete ``_gpusim2grid.OwnLuConfig`` a run hands its session: every field
+    resolved, argument > process default > variable > default. ValueError on a malformed
+    variable (naming it) or an out-of-range value."""
+    from ._gpusim2grid import OwnLuConfig
+    environ = os.environ if environ is None else environ
+    process_defaults = process_defaults or {}
+    args = own_lu_arguments(opts)
+    cfg = OwnLuConfig()
+    for name in _OWN_LU_CHECKS:
+        key = f"own_lu.{name}"
+        r = resolve(key, environ, args.get(key), process_defaults.get(key))
+        kind = _OWN_LU_CHECKS[name][0]
+        if name == "refine":
+            cfg.refine_all = 1 if r.value == "all" else 0
+        elif kind == "bool":
+            setattr(cfg, name, int(bool(r.value)))
+        elif kind == "int":
+            setattr(cfg, name, int(r.value))
+        else:
+            setattr(cfg, name, float(r.value))
+    return cfg
 
 
 # ------------------------------------------------------------------------------- report
@@ -485,6 +530,7 @@ class RunContext:
     reordering_alg: Optional[str] = None   # the ReorderingAlg enum's name
     arguments: Mapping[str, Any] = field(default_factory=dict)
     process_defaults: Mapping[str, Any] = field(default_factory=dict)
+    async_timers: Optional[bool] = None    # what the timers run with (get_async_timers), None: unknown
 
 
 def _applied_text(name: str, ap) -> tuple[str, str]:
@@ -563,11 +609,16 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
     """The report of a run (or of the next one, ``ctx.applied`` None or not valid)."""
     environ = os.environ if environ is None else environ
     resolved: dict[str, Resolved] = {"linear_solver": ctx.linear_solver}
+    invalid: dict[str, str] = {}
     for s in REGISTRY:
         if s.group == "build" or s.name == "linear_solver":
             continue
-        resolved[s.name] = resolve(s.name, environ, ctx.arguments.get(s.name),
-                                   ctx.process_defaults.get(s.name))
+        try:
+            resolved[s.name] = resolve(s.name, environ, ctx.arguments.get(s.name),
+                                       ctx.process_defaults.get(s.name))
+        except ValueError as e:      # a malformed variable: the next run refuses it
+            resolved[s.name] = Resolved(s.default_value(), "env_var")
+            invalid[s.name] = str(e)
     values = {k: r.value for k, r in resolved.items()}
     ap = ctx.applied if (ctx.applied is not None and getattr(ctx.applied, "valid", False)) else None
 
@@ -579,6 +630,11 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
         if s.group in ("diagnostic", "check") and r.origin == "default":
             continue
         e = OptionEntry(s.name, _fmt(r.value), r.origin, s.env or "", "-", "", list(r.overridden))
+        if s.name in invalid:
+            e.value, e.note = "invalid", invalid[s.name]
+            warnings.append(f"{invalid[s.name]} (a run refuses it)")
+            entries.append(e)
+            continue
         if s.group == "solver":
             if ap is not None:
                 e.applied, e.note = _applied_text(s.name, ap)
@@ -586,6 +642,8 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                     e.note = "applied differs from the requested value"
             elif ctx.applied is not None:
                 e.note = "not run yet"
+        if s.group == "timing" and ctx.async_timers is not None:
+            e.applied = _fmt(bool(ctx.async_timers))
         if s.group == "check":
             e.note = e.note or "developer check mode"
         if r.origin != "default":

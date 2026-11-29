@@ -82,13 +82,11 @@ LuPlan build_lu_plan(int n, const std::vector<int>& indptr, const std::vector<in
 // build_lu_plan through a small process-wide cache: the plan is a function of (n, pattern, order)
 // alone, and a new session on the same Jacobian pattern (a repeated N-1 on one grid) would rebuild
 // the same one (~12 ms on PtFige). Matched on the full inputs, not a hash; the last few kept.
-// GPUSIM2GRID_OWN_LU_PLAN_CACHE=0: no cache.
-bool plan_cache_enabled();   // that variable, read once per process
 // use_cache false: built afresh (OwnLuOptions.plan_cache).
 std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
                                                    const std::vector<int>& indices,
                                                    const std::vector<int>& order,
-                                                   bool use_cache = plan_cache_enabled());
+                                                   bool use_cache = true);
 
 }  // namespace own_lu
 

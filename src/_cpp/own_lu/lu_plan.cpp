@@ -326,15 +326,6 @@ LuPlan build_lu_plan(int n, const std::vector<int>& indptr, const std::vector<in
     return P;
 }
 
-bool plan_cache_enabled()
-{
-    static const bool on = [] {
-        const char* e = std::getenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
-
 std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
                                                    const std::vector<int>& indices,
                                                    const std::vector<int>& order,

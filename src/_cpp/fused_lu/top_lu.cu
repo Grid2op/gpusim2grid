@@ -1116,12 +1116,6 @@ inline int split_for(int static_k, int count, int mc, int nb)
 
 // Every launch of TopLu, with programmatic dependent launch (GPUSIM2GRID_TOP_LU_PDL=0: off): the launch of a
 // kernel overlaps its predecessor's drain, the kernel waiting in TOP_PDL_WAIT for its results
-inline bool top_pdl_on()
-{
-    static const bool on = [] { const char* e = std::getenv("GPUSIM2GRID_TOP_LU_PDL"); return !(e && e[0] == '0'); }();
-    return on;
-}
-
 template <typename... KArgs, typename... Args>
 inline void pdl_launch(bool on, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
 {
@@ -1147,16 +1141,12 @@ struct TopTemplateKey {
     std::vector<int> order, rp, ci, a_ent;
     std::string env;
 };
-// the trailing block's parameters init_symbolic will use (OwnLuConfig, else the variables): part of the
+// the trailing block's parameters init_symbolic will use (OwnLuConfig): part of the
 // symbolic cache's key
 std::string top_params_string(const OwnLuConfig& c)
 {
-    using own_lu_cfg::pick;
-    using own_lu_cfg::atoi_;
-    return std::to_string(pick(c.top_block, "GPUSIM2GRID_TOP_LU_M", -1, atoi_)) + '|'
-         + std::to_string(pick(c.top_block_large, "GPUSIM2GRID_TOP_LU_M_LARGE", 104, atoi_)) + '|'
-         + std::to_string(pick(c.top_large_until, "GPUSIM2GRID_TOP_LU_NB", 768, atoi_)) + '|'
-         + std::to_string(pick(c.top_fuse_until, "GPUSIM2GRID_TOP_LU_FUSE_NB", 0, atoi_));
+    return std::to_string(c.top_block) + '|' + std::to_string(c.top_block_large) + '|'
+         + std::to_string(c.top_large_until) + '|' + std::to_string(c.top_fuse_until);
 }
 }  // namespace
 
@@ -1164,13 +1154,9 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
                  int split_chain, int split_items)
 {
     if (batch <= 0) throw std::invalid_argument("[top_lu::TopLu::init] batch must be > 0");
-    static const bool cache_env = [] {
-        const char* e = std::getenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE");
-        return !(e && e[0] == '0');
-    }();
-    const bool cache_on = cfg_.plan_cache >= 0 ? cfg_.plan_cache != 0 : cache_env;
+    const bool cache_on = cfg_.plan_cache != 0;
     plan_cache_used_ = cache_on;
-    pdl_ = cfg_.pdl >= 0 ? cfg_.pdl != 0 : top_pdl_on();
+    pdl_ = cfg_.pdl != 0;
     if (!cache_on) {
         init_symbolic(plan, max_top, split_chain, split_items);
     } else {
@@ -1205,14 +1191,14 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
     }
     eps_ = eps;
     stream_ = stream;
-    refine_all_ = cfg_.refine_all >= 0 ? cfg_.refine_all != 0 : own_lu::own_lu_refine_all();
+    refine_all_ = cfg_.refine_all != 0;
     alloc_batch(batch);
     // the low-rank first steps (GPUSIM2GRID_OWN_LU_LOWRANK=1): FP64 only, J row-major, A_ref^-1 within its budget
     lr_on_ = lr_ready_ = lr_failed_ = lr_inv_ready_ = lr_f_ready_ = false;
     lr_n_fact_ = lr_seen_ = lr_taken_ = 0;
     ref_.reset();
     auto env_on = [](const char* name) { const char* e = std::getenv(name); return e != nullptr && *e != '\0' && *e != '0'; };
-    lr_requested_ = !is_ref_ && (cfg_.low_rank >= 0 ? cfg_.low_rank != 0 : env_on("GPUSIM2GRID_OWN_LU_LOWRANK"));
+    lr_requested_ = !is_ref_ && cfg_.low_rank != 0;
     // why the path stays off, for the run options report (the first reason that applies)
     lr_reason_ = !lr_requested_                                 ? "not requested"
                : sizeof(cuda_real_type) != 8                    ? "FP32 build (FP64 only)"
@@ -1220,11 +1206,10 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
                : d_jptr_.size() != static_cast<size_t>(n_) + 1 ? "J not available row-major"
                : "";
     if (lr_requested_ && lr_reason_.empty()) {
-        using own_lu_cfg::pick;
-        const double max_mb = pick(cfg_.low_rank_max_mb, "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", 4096.);
+        const double max_mb = cfg_.low_rank_max_mb;
         lr_max_mb_ = max_mb;
-        lr_K_ = std::min(std::max(pick(cfg_.low_rank_max_rows, "GPUSIM2GRID_OWN_LU_LOWRANK_K", lr_K_, own_lu_cfg::atoi_), 1), kLrMaxK);
-        lr_min_ = std::max(pick(cfg_.low_rank_min_matrices, "GPUSIM2GRID_OWN_LU_LOWRANK_MIN", lr_min_, own_lu_cfg::atoi_), 1);
+        lr_K_ = std::min(std::max(cfg_.low_rank_max_rows, 1), kLrMaxK);
+        lr_min_ = std::max(cfg_.low_rank_min_matrices, 1);
         lr_stats_ = env_on("GPUSIM2GRID_OWN_LU_LOWRANK_STATS");
         const double inv_mb = static_cast<double>(n_) * n_ * sizeof(cuda_real_type) / 1048576.;
         if (inv_mb > max_mb) {
@@ -1249,8 +1234,7 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
             d_slot_mask_.assign(B_, 0);
             d_lr_S_.alloc(B_ * K * K);
             d_lr_y_.alloc(B_ * K);
-            lr_Kf_ = std::min(std::max(own_lu_cfg::pick(cfg_.low_rank_max_rhs_rows, "GPUSIM2GRID_OWN_LU_LOWRANK_KF", lr_Kf_,
-                                                        own_lu_cfg::atoi_), 0), kLrMaxKf);
+            lr_Kf_ = std::min(std::max(cfg_.low_rank_max_rhs_rows, 0), kLrMaxKf);
             const size_t Kf = static_cast<size_t>(lr_Kf_);
             d_lr_cntf_.assign(B_ + 1, 0);
             d_lr_frows_.assign(B_ * std::max<size_t>(Kf, 1), 0);
@@ -1555,12 +1539,10 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
         n_lev_ = H;
     }
 
-    using own_lu_cfg::pick;
-    using own_lu_cfg::atoi_;
-    max_top = pick(cfg_.top_block, "GPUSIM2GRID_TOP_LU_M", max_top, atoi_);
-    const int cap_large = pick(cfg_.top_block_large, "GPUSIM2GRID_TOP_LU_M_LARGE", 104, atoi_);
-    top_nb_ = pick(cfg_.top_large_until, "GPUSIM2GRID_TOP_LU_NB", top_nb_, atoi_);
-    fuse_nb_ = pick(cfg_.top_fuse_until, "GPUSIM2GRID_TOP_LU_FUSE_NB", fuse_nb_, atoi_);
+    if (max_top == 0) max_top = cfg_.top_block;   // an explicit argument wins (0: the config's)
+    const int cap_large = cfg_.top_block_large;
+    top_nb_ = cfg_.top_large_until;
+    fuse_nb_ = cfg_.top_fuse_until;
     max_top_used_ = max_top;
     cap_large_used_ = cap_large;
     auto build_top = [&](Top& t, int cap) {
