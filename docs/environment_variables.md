@@ -67,3 +67,13 @@ Read by `pip install` (the in-tree build backend and CMake), not at runtime. Det
 | `GPUSIM2GRID_DUMP_J` | a directory | none (nothing written) | Every batch solver writes its J skeleton, its orderings (the user permutation, and cuDSS's own after ANALYSIS) and the J values of its first factorizations there, as raw little-endian files (`h<k>_*.i32` / `.f64`, `.f32` on an FP32 build, plus `h<k>_meta.txt`). See [the batched LU note](dev_notes/batched_lu_and_constrained_ordering.md). |
 | `GPUSIM2GRID_DUMP_J_MAX` | an integer `≥ 0` | `8` | How many factorizations `GPUSIM2GRID_DUMP_J` writes per solver. |
 | `GPUSIM2GRID_ND_NO_POSTMOVE` | `0`, `1` | `0` | `1`, `reordering_alg="ls2g_constrained_nd"`: cuDSS's own order handed back unchanged. `0`: post-moved by lightsim2grid's ordering constraints. |
+| `GPUSIM2GRID_COUNT_PIVOTS` | unset, or set (anything but empty, `0`, `false`) | unset | Set: after every factorization of a batch solver, the pivots it perturbed are counted into `timings.cudss_npivots_total` / `_max` / `_reads` (`-1` when unset): cuDSS's `CUDSS_DATA_NPIVOTS`, or with `linear_solver="own_lu"` the pivots it clamped. One host sync per factorization. Read when a driver's solvers are built. |
+
+## cuDSS batch mode (experimental)
+
+Read when a batch solver is built. Both are refused with `linear_solver="own_lu"` and with `scheduling="continuous"`, and are mutually exclusive. The first solver built in each mode prints it on stderr.
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `GPUSIM2GRID_USE_BLOCKDIAG` | unset, or set (anything but empty, `0`, `false`) | unset | Set: a chunk is solved as one block-diagonal matrix (one cuDSS system of `batch` blocks) instead of cuDSS's uniform batch. |
+| `GPUSIM2GRID_USE_BATCH_MODE` | unset, or set (anything but empty, `0`, `false`) | unset | Set: cuDSS's non-uniform batch (one system per matrix, each with its own pointers) instead of its uniform batch. |
