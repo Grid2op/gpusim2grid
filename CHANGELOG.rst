@@ -16,6 +16,10 @@ Change Log
   ``atoi``'d and clamped, and a flag set to ``false`` is off (it was on). ``benchmark_cudss_batch_raw`` takes ``own_lu_config``.
 - [IMPROVED] ``linear_solver`` defaults to ``None`` (still ``'cudss'``) on the facades, so the report can tell an
   explicit choice from the default.
+- [ADDED] ``diagnostic_data()`` and ``timings.diagnostics``: the solvers' launch structure and the low-rank path's
+  counts every run; ``diagnostics=Diagnostics(...)`` for the costly ones (pivot counts, profiles, J dump).
+- [BREAKING] Nothing is printed on stderr any more (``OC_PROFILE``, the own LU lines): it is in ``diagnostic_data()``.
+  ``GPUSIM2GRID_*_STATS`` do nothing; the diagnostic variables are parsed strictly, like the solver ones.
 - [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not
   factorized, its step is one reference factorization corrected by the Woodbury identity (its J is the base
   case's but for a few rows). Results to rounding. PtFige N-1: 0.292 -> 0.255 s.

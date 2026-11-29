@@ -40,12 +40,12 @@ when a variable read by the sources is missing from the doc.
 |---|---|---|
 | **Solver choices**: they change speed, sometimes results to rounding | `OWN_LU_TOP`, `OWN_LU_LOWRANK`, `_K`, `_KF`, `_MIN`, `_MAX_MB`, `OWN_LU_EPS`, `OWN_LU_IR`, `OWN_LU_FUSE`, `OWN_LU_PLAN_CACHE`, `TOP_LU_M`, `_M_LARGE`, `_NB`, `_FUSE_NB`, `_PDL` | `OwnLuOptions`, a constructor argument / attribute of the batch facades |
 | **Timing mode** (process-wide by nature: every timer of every session) | `ASYNC_TIMERS` | a process-wide option (`set_default_options`), no per-session argument |
-| **Diagnostics**: they print or write files | `OWN_LU_STATS`, `TOP_LU_STATS`, `OWN_LU_LOWRANK_STATS`, `_CHECK`, `OC_PROFILE`, `DUMP_J`, `DUMP_J_MAX`, `COUNT_PIVOTS` | stay environment variables in this branch; reported |
+| **Diagnostics**: they print or write files | `OWN_LU_STATS`, `TOP_LU_STATS`, `OWN_LU_LOWRANK_STATS`, `_CHECK`, `OC_PROFILE`, `DUMP_J`, `DUMP_J_MAX`, `COUNT_PIVOTS` | data in the timings; the costly ones a `Diagnostics` argument (see "Diagnostics as data", added later in this branch) |
 | **Developer check modes / experiments** | `OUTER_DEVICE_CHECK_TEMPLATE`, `OUTER_CHECK_RL_PLAN`, `ND_NO_POSTMOVE`, `USE_BLOCKDIAG`, `USE_BATCH_MODE` | stay environment variables; reported |
 | **Build / import** | `GPUSIM2GRID_CUDA`, `GPUSIM2GRID_CUDSS_FROM_PYPI`, `CUDA_REAL_*`, `SKIP_BUILD_CHECKS` | stay environment variables (normal for a pip build); not reported |
 
 Turning the diagnostics into counters on `BatchTimings` (as `cudss_npivots_*` already are)
-is a good follow-up, but it is not in this branch.
+was first left for later; it was then added to this branch (section "Diagnostics as data").
 
 ## The design
 
@@ -185,6 +185,51 @@ only: the timers are process-wide, so a per-session argument would lie. It is pu
 - `benchmark_cudss_batch_raw` takes `own_lu_config=`: a solver built without a session reads
   no variable, so the raw benchmark and the C++ tests pass the config.
 
+## Diagnostics as data
+
+Added after the six commits below, in the same branch (2026-11-29). The `*_STATS` variables
+and `OC_PROFILE` printed on stderr -- the outer-loop profile only when the model was destroyed,
+summed over its whole life --, so a benchmark could not keep what it measured next to its
+timings, and a notebook could not read it at all.
+
+**What is measured, where it goes.** A `DiagnosticEntry` is `{source, name, value, count,
+unit}` (`src/_cpp/diagnostics.hpp`). After every run the engine calls the session's
+`collect_diagnostics()`, which takes the entries of the driver's batch solvers (forward, the
+continuous tail's handle, the adjoint: source prefix `forward/`, `tail/`, `adjoint/`) and of
+the outer-loop model (`outer/host`, `outer/device`) into `BatchTimings::diagnostics` and
+`to_dict()["diagnostics"]`; the facades give it as a `DiagnosticsReport`
+(`diagnostic_data()`: `report[source, name]`, `to_dict()`, a table). Taking resets the
+counters and timers, so the numbers are the run's (the adjoint's: those of the backward
+passes since the previous run); what describes a solver's structure is given again every
+run.
+
+| Source | Entries | Cost |
+|---|---|---|
+| `*/own_lu` | dimension, matrices, levels, LU entries; per phase (factor / forward / backward) its launches, items, launches of <= 8 / 32 / 128 items, split, fusable, fusable runs; launches per solve | none (computed at init) |
+| `*/top_lu` | trailing block size and first level, plan levels, launches per factorization / solve; outside the block: launches, items, narrow launches, longest chain per phase | none |
+| `*/low_rank` | factorizations and matrices classified, kept by the samples, candidates (and by modified rows), solved on the reference's factors / by columns | none (the classification downloads them anyway) |
+| `*/low_rank` `phase: ...` | wall time and calls of each phase | `profile`: a stream sync per phase |
+| `*/low_rank` `check: ...` | worst residual of the factorized and of the low-rank lanes, how many above 1e-8 | `low_rank_check`: one more pass over J per solve |
+| `outer/host` | wall time and calls of the model's parts, counts of what it did (what `OC_PROFILE` printed) | `profile`: a clock read per scope |
+| `outer/device` | rows loaded through the host model, pool widths; with `profile` the parts of those loads and why they went through the host | `profile` for the times |
+| `*/dump_j` | J values dumped per solver | `dump_j` (files) |
+
+**What needs a switch.** Only what costs something: `Diagnostics(count_pivots, profile,
+low_rank_check, dump_j, dump_j_max)` (`gpusim2grid/_options.py`), resolved like
+`OwnLuOptions` -- argument (`diagnostics=` on the facades and `BatchPowerFlow.from_lsgrid`,
+mutable, a kept object), process default (`set_default_options(diagnostics=...)`), the
+variable (`COUNT_PIVOTS`, `OC_PROFILE`, `OWN_LU_LOWRANK_CHECK`, `DUMP_J`, `DUMP_J_MAX`, now
+parsed strictly), default -- into a complete `DiagnosticsConfig` handed to the session
+(`diagnostics_config`, part of `BatchDriverConfig`: a change builds a new driver) and from
+there to every batch solver and the outer-loop model (`OuterHook::set_diagnostics`). The C++
+reads none of these variables any more; `diag.*` rows appear in `effective_options()` with
+their origin when set.
+
+**Retired.** `OWN_LU_STATS`, `TOP_LU_STATS` and `OWN_LU_LOWRANK_STATS` do nothing now (their
+counts are always measured, the low-rank phase times are `profile`): known variables, the report
+warns when one is set and says what replaced it. Nothing is printed on stderr any more, the
+"own LU top: trailing block" line every init printed included (its numbers are `*/top_lu`).
+
 ## Commit plan
 
 In this order, at least one commit each, each with its tests:
@@ -219,6 +264,5 @@ In this order, at least one commit each, each with its tests:
 
 - Making the good settings automatic (own LU top and low-rank on by default once they are no
   longer prototypes, or a preset such as `presets.large_n1()`).
-- Diagnostics as counters instead of stderr prints.
 - The check modes and the cuDSS batch modes as options: they are for developers and stay
   environment variables, but they appear in the report.

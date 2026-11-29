@@ -209,6 +209,27 @@ the same rows are in that run's ``timings.to_dict()["options"]``.
 
 .. autofunction:: gpusim2grid.reset_default_options
 
+What a run measured about itself is data too: ``diagnostic_data()`` on the same objects (and
+``timings.diagnostics`` / ``timings.to_dict()["diagnostics"]``) gives the batch solvers' launch
+structure and the own LU top's low-rank counts on every run. What costs something is asked for
+with ``diagnostics=Diagnostics(...)`` (or a dict; mutable, a process default too): the pivot
+counts, the wall times of the outer-loop models' parts and of the low-rank phases, the
+low-rank residual check, a dump of the Jacobians. Nothing is printed.
+
+.. code-block:: python
+
+    ca = ContingencyAnalysisGPU(grid, outer_loops=True, diagnostics={"profile": True})
+    ca.compute(batch_size=4096)
+    d = ca.diagnostic_data()
+    print(d)                                         # one table per source
+    d["outer/host", "check ReactiveLimits"]          # ms over the run
+    d.to_dict()                                      # {source: {name: value}}
+
+.. autoclass:: gpusim2grid.Diagnostics
+
+.. autoclass:: gpusim2grid.DiagnosticsReport
+   :members: get, select, sources, to_dict, to_list, from_timings
+
 Outer loops
 ~~~~~~~~~~~
 
