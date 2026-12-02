@@ -436,7 +436,7 @@ void ContingencyAnalysisSession::run()
     const bool continuous = (scheduling_ == BatchScheduling::Continuous);
     if (continuous)   // before any allocation / cuDSS ANALYSIS
         check_continuous_scheduling(strategy_type_, nb_iter_, nb_iter_per_round_, tol_);
-    check_tail_settings(tail_max_groups_, tail_group_size_);
+    check_tail_config(tail_config_);
     if (outer_) {
         auto refuse = [](const std::string& what) {
             throw std::runtime_error("ContingencyAnalysisSession: the outer loops do not support " + what + " yet");
@@ -827,8 +827,7 @@ void ContingencyAnalysisSession::run()
     solver_->nb_iter_           = nb_iter_;
     solver_->nb_iter_per_round_ = nb_iter_per_round_;
     solver_->tol_               = tol_;
-    solver_->tail_max_groups_   = tail_max_groups_;
-    solver_->tail_group_size_   = tail_group_size_;
+    solver_->tail_              = tail_config_;
 
     // compute_limit_violations: the fused per-chunk kernel needs branch
     // admittances + limits on device BEFORE solve() runs its chunk loop
@@ -2194,4 +2193,9 @@ std::vector<DiagnosticEntry> ContingencyAnalysisSession::collect_diagnostics()
 LinearSolverApplied ContingencyAnalysisSession::get_linear_solver_applied() const
 {
     return solver_ ? solver_->linear_solver_applied() : LinearSolverApplied{};
+}
+
+TailApplied ContingencyAnalysisSession::get_tail_applied() const
+{
+    return solver_ ? solver_->tail_applied() : TailApplied{};
 }

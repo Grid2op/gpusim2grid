@@ -65,6 +65,7 @@
 #include "gen_pv_release_check_data.hpp"          // GenPvReleasePlanData
 #include "physical_checks_data.hpp"               // PhysicalSetupKey
 #include "row_status.hpp"                         // BatchScheduling, RowStatus
+#include "tail_config.hpp"                        // TailConfig, TailPlan, TailApplied
 #include "slot_schedule.cuh"                      // SlotLoadView, SlotTableView, PinnedBuffer
 #include "../outer/outer_hook.hpp"                // outer::OuterHook
 #include "../outer/device_outer_model.hpp"        // outer::DeviceOuterHook
@@ -154,18 +155,6 @@ inline void check_continuous_scheduling(ContingencySolverType strategy,
         throw std::invalid_argument("scheduling='continuous': tol must be a positive finite number");
 }
 
-// -----------------------------------------------------------------------------
-// check_tail_settings -- the continuous tail's knobs (BatchPfDriver::
-// tail_max_groups_ / tail_group_size_): tail_max_groups >= 0 (0 = off),
-// tail_group_size >= 1. Throws std::invalid_argument (ValueError in Python).
-// -----------------------------------------------------------------------------
-inline void check_tail_settings(int tail_max_groups, int tail_group_size)
-{
-    if (tail_max_groups < 0)
-        throw std::invalid_argument("tail_max_groups must be >= 0 (0 turns the tail off)");
-    if (tail_group_size < 1)
-        throw std::invalid_argument("tail_group_size must be >= 1");
-}
 
 // -----------------------------------------------------------------------------
 // check_outer_loops_scheduling -- what the outer loops need of the schedule, by
@@ -606,25 +595,22 @@ struct BatchPfDriver {
                  PolicyRefactorEveryN> policy_;
 
     // -------------------------------------------------------------------------
-    // The tail of a continuous run (docs/dev_notes/outer_loops_performance.md,
-    // step 3). Once the queue is empty and the live rows fit in
-    // tail_max_groups_ groups of tail_group_size_ slots, they are moved into
-    // the first slots (_compact_tail) and the rounds run on those groups only:
-    // the Newton kernels and a prefix SpMV over n_groups * G slots, the linear
-    // solve on one more cuDSS handle analysed for G matrices, cycled over the
-    // groups (TailSolve). cuDSS 0.8.0's uniform batch costs over an order of
-    // magnitude more from 16 matrices on, so G <= 15 and the full S-slot solve
-    // only pays while many rows are live. The own LU (linear_solver OwnLu)
-    // builds no second solver: its forward solver runs on the first
-    // n_groups * G matrices (active prefix), G only sets how finely the live
-    // rows are compacted. tail_max_groups_ = 0: off. Only with
-    // PolicyRefactorEvery (the others keep factors across iterations). Public
-    // and set per run like nb_iter_per_round_ (the sessions patch them); the
-    // handle and the prefix SpMV are built on the first tail round that needs
-    // them and kept for the driver's life.
+    // The tail of a continuous run (contingency/tail_config.hpp; docs/dev_notes/
+    // outer_loops_performance.md, step 3). Once the queue is empty, the live
+    // rows are moved into the first slots (_compact_tail) and the rounds run
+    // on those slots only: the Newton kernels, a prefix SpMV and the linear
+    // solve -- with cuDSS on one more handle analysed for group_size matrices,
+    // cycled over the groups (TailSolve); with the own LU on its forward
+    // solver's active prefix, one call (no second solver). Each solver has its
+    // own settings (TailConfig::cudss / ::own_lu), make_tail_plan resolves the
+    // one of the run's solver and tail_slots the slot counts. Only with
+    // PolicyRefactorEvery. Public and set per run like nb_iter_per_round_
+    // (the sessions patch it); the handle and the prefix SpMV are built on the
+    // first tail round that needs them and kept for the driver's life.
+    // tail_applied_: what the last run did (the run options report).
     // -------------------------------------------------------------------------
-    int tail_max_groups_ = 16;
-    int tail_group_size_ = 15;
+    TailConfig  tail_;
+    TailApplied tail_applied_;
     std::unique_ptr<CudssBatchSolver> tail_solver_;   // analysed for tail_solver_G_ matrices (cuDSS only)
     int                               tail_solver_G_ = 0;
     std::unique_ptr<CuSpMV>           spmv_tail_;     // over the first spmv_tail_n_ slots
@@ -809,6 +795,8 @@ struct BatchPfDriver {
 
     // What the forward batch solver does (the run options report's "applied" column)
     LinearSolverApplied linear_solver_applied() const { return linear_solver_.applied(); }
+    // What the last run did with its continuous tail (valid = false before the first run)
+    const TailApplied& tail_applied() const { return tail_applied_; }
     // The run's diagnostics of the batch solvers (diagnostics.hpp): the forward's, the
     // continuous tail's handle, the adjoint's; their counters reset once taken
     void take_diagnostics(std::vector<DiagnosticEntry>& out)
@@ -1125,14 +1113,15 @@ private:
     // The NR buffers of the current slot table (masks re-bound by the source).
     NrIterBuffers _bound_nr_buffers(const SlotTableView& T);
     void _solve_continuous(BatchTimings& t);
-    // The tail (tail_max_groups_): the block-diagonal SpMV over the first
-    // n_slots slots into `sp` (its handle kept, its descriptors replaced); the
-    // live rows of slots >= n_live moved into the phantom slots below n_live
-    // (every per-slot buffer, the source's, the outer model's, the host
-    // `iters`); the G-matrix handle, built on first use.
+    // The tail (tail_): the block-diagonal SpMV over the first n_slots slots
+    // into `sp` (its handle kept, its descriptors replaced); the live rows of
+    // slots >= n_live moved into the phantom slots below n_live (every
+    // per-slot buffer, the source's, the outer model's, the host `iters`); the
+    // linear solve over the first n_slots slots (cuDSS: the group_size-matrix
+    // handle, built on first use; own LU: the forward's active prefix).
     void _build_spmv(CuSpMV& sp, int n_slots);
     void _compact_tail(int n_live, int n_cur, std::vector<int>& iters, BatchTimings& t);
-    TailSolve _tail_solve(int n_groups);
+    TailSolve _tail_solve(const TailPlan& plan, int n_slots);
     // Host copy of the source's active -> original row map (empty = identity).
     std::vector<int> h_a2o_;
     int _orig_row(int a) const { return h_a2o_.empty() ? a : h_a2o_[static_cast<size_t>(a)]; }

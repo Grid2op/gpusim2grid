@@ -230,6 +230,25 @@ counts are always measured, the low-rank phase times are `profile`): known varia
 warns when one is set and says what replaced it. Nothing is printed on stderr any more, the
 "own LU top: trailing block" line every init printed included (its numbers are `*/top_lu`).
 
+## The continuous tail (added 2026-12-02)
+
+`tail_max_groups` / `tail_group_size` meant one thing with cuDSS (a second handle of G
+matrices, cycled over at most that many groups) and another with the own LU (the forward
+solver's prefix, G only the compaction step), with cuDSS's defaults applied to both and no
+sign of whether the tail ran. They are replaced by one option class per linear solver,
+`CudssTailOptions(enabled, group_size, nb_groups)` and `OwnLuTailOptions(enabled,
+decrease_start_free_slots, decrease_step_size)` (`cudss_tail=` / `own_lu_tail=`), both kept,
+the run's solver picking its own. Registry group `tail`: arguments and process defaults, no
+variable. Resolved into one `TailConfig` (`contingency/tail_config.hpp`), which is not part of
+`BatchDriverConfig` (no new driver). `TailApplied` gives the report its `applied` column:
+whether the tail started, on how many slots, or why not.
+
+Defaults: cuDSS groups of 15 once half the batch is free (`nb_groups = floor((slots / 2) / 15)`,
+fixed, deterministic: a calibration at run time was rejected, timings are noisy and a run must
+not depend on them; `calibrate_tail_cudss()` stays a tool the caller assigns from). Own LU:
+from the first free slot, one slot at a time (the slot counts `S - f - j k`, then 1, counted
+from the start). The cost of re-compacting every round at step 1 is still to be measured.
+
 ## Commit plan
 
 In this order, at least one commit each, each with its tests:

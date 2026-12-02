@@ -198,6 +198,27 @@ the same rows are in that run's ``timings.to_dict()["options"]``.
 
 .. autoclass:: gpusim2grid.OwnLuOptions
 
+The continuous tail (``scheduling='continuous'``: once the queue is empty, the batch shrinks
+to the live rows) has one setting per linear solver, since what the linear solve can take
+decides the slot counts: ``cudss_tail=CudssTailOptions(...)`` (whole groups of ``group_size``
+slots on a second cuDSS handle; by default groups of 15 once half the batch is free) and
+``own_lu_tail=OwnLuTailOptions(...)`` (any count: ``S - f``, ``S - f - k``, ... then 1; by
+default from the first free slot, one slot at a time). Both are kept, the run's solver picks
+its own; ``None`` or a field left None is the default, a process default is taken too.
+``calibrate_tail_cudss()`` measures a cuDSS ``nb_groups`` for a grid on a GPU (never done by a
+run). ``effective_options()`` says whether the tail started, on how many slots, or why not.
+
+.. code-block:: python
+
+    ca = ContingencyAnalysisGPU(grid, scheduling="continuous",
+                                cudss_tail={"nb_groups": 4},          # 4 groups of 15
+                                own_lu_tail={"decrease_step_size": 8})
+    ca.cudss_tail.group_size = 10                                     # next run
+
+.. autoclass:: gpusim2grid.CudssTailOptions
+
+.. autoclass:: gpusim2grid.OwnLuTailOptions
+
 .. autoclass:: gpusim2grid.OptionsReport
    :members: to_list, from_timings
 

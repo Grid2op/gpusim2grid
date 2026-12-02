@@ -81,7 +81,7 @@ def test_rows_tripping_a_load_on_transformer_voltage_control(init_from_n: bool):
             keep_outer_trace=True,
             outer_loops_backend=backend,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 1
+        ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies(ctgs)
         ca.compute(batch_size=4)
         return ca

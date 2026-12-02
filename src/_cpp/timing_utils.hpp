@@ -418,7 +418,7 @@ struct BatchTimings {
     // outer loops: the host model's own setup of the run and of every slot
     // (OuterHook::begin, _oc_setup, OuterHook::load on each (re)load), wall.
     TimingEntry t_oc_load;
-    // continuous batching, the tail (tail_max_groups): the moves of the live
+    // continuous batching, the tail (TailConfig): the moves of the live
     // rows into the first slots (host bookkeeping, H->D of the move list, the
     // row copies, OuterHook::move) and the prefix SpMV / G-matrix cuDSS
     // handle set up on the way, wall.
@@ -455,8 +455,9 @@ struct BatchTimings {
     int    nb_iter_per_round = 0;   // k
     int    n_rounds          = 0;   // rounds of k iterations
     double occupancy         = 0.;  // useful row-iterations / slot-iterations run (S per round, n_cur in the tail)
-    // the tail: rounds run on the compacted live rows with the G-matrix cuDSS
-    // handle (tail_max_groups), and the slot moves that compaction made
+    // the tail (TailConfig): rounds run on the compacted live rows (cuDSS: the
+    // group_size-matrix handle; own LU: the active prefix), and the slot moves
+    // that compaction made
     int    n_tail_rounds     = 0;
     int    n_slot_moves      = 0;
     // the live rows summed over the rounds, before the tail and in it (phantom slots not

@@ -122,36 +122,32 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
     int n_active = 0,
     const OwnLuConfig& own_lu_config = OwnLuConfig{});
 
-// Result of calibrate_tail_groups(): what one Newton round's linear solve
-// costs on the full batch and on one group of the continuous tail.
+// Result of calibrate_tail_cudss(): what one Newton round's linear solve
+// costs with cuDSS on the full batch and on one group of the continuous tail.
 struct TailCalibration {
     int    batch_size = 0, group_size = 0, n_repeat = 0;
     double t_full_ms  = 0.;   // mean wall ms of REFACTORIZATION + SOLVE, batch_size matrices
     double t_group_ms = 0.;   // the same, group_size matrices
-    int    max_groups = 0;    // cuDSS: floor(t_full_ms / t_group_ms); own LU: the largest k with
-                              // k·group_size < batch_size whose prefix is faster than t_full_ms;
-                              // 0 when group_size >= batch_size
+    int    nb_groups  = 0;    // floor(t_full_ms / t_group_ms); 0 when group_size >= batch_size
 };
 
 struct AcPfNrState;
 
-// The value of tail_max_groups the continuous schedule's own first round
-// could measure (docs/dev_notes/outer_loops_performance.md, step 3): the base
-// case's J tiled batch_size times, factorized once, then n_repeat
-// REFACTORIZATION + SOLVE on a uniform handle of batch_size matrices and on
-// one of group_size matrices, each stream-synchronized; the tail's groups pay
-// as long as ceil(n_live / G) * t_group < t_full, i.e. up to max_groups
-// groups. The own LU's tail runs on an active prefix of the forward's solver
-// rather than a second handle: k groups are one call on k·G matrices, far
-// cheaper than k · t_group, so its max_groups is bisected on the prefix time
-// itself (one solver, t_group = the G-matrix prefix). The tail also
-// runs the Newton kernels on fewer slots, so the value is conservative. Allocates batch_size systems (values,
-// right-hand sides, solutions) and their factors for the duration of the call.
-TailCalibration calibrate_tail_groups(
+// A value of CudssTailConfig::nb_groups measured for a grid on a GPU (docs/
+// dev_notes/outer_loops_performance.md, step 3): the base case's J tiled
+// batch_size times, factorized once, then n_repeat REFACTORIZATION + SOLVE on
+// a cuDSS uniform handle of batch_size matrices and on one of group_size
+// matrices, each stream-synchronized; the tail's groups pay as long as
+// ceil(n_live / G) * t_group < t_full, i.e. up to nb_groups groups. cuDSS
+// only: the own LU's tail is one call on any prefix, its settings
+// (OwnLuTailConfig) need no measurement. The tail also runs the Newton kernels
+// on fewer slots, so the value is conservative. Never run by a solve (timings
+// are noisy, a run must not depend on them): the caller assigns the value.
+// Allocates batch_size systems (values, right-hand sides, solutions) and their
+// factors for the duration of the call.
+TailCalibration calibrate_tail_cudss(
     const AcPfNrState& base, int batch_size, int group_size, int n_repeat,
     ReorderingAlg reordering_alg, MatchingAlg matching_alg,
-    PivotEpsilonAlg pivot_epsilon_alg, int ir_n_steps,
-    LinearSolver linear_solver = LinearSolver::Cudss,
-    const OwnLuConfig& own_lu_config = OwnLuConfig{});
+    PivotEpsilonAlg pivot_epsilon_alg, int ir_n_steps);
 
 #endif  // RAW_CUDSS_SOLVE_H

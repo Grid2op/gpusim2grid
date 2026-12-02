@@ -158,8 +158,8 @@ def main() -> None:
         ca = ContingencyAnalysisGPU(
             grid, nb_iter=args.nb_iter, handle_disconnected_grid=True, compute_limit_violations=True, **kw
         )
-        if args.settings == "perf":
-            ca.tail_max_groups, ca.tail_group_size = args.batch, 1
+        # perf: the own LU's continuous tail is on by default (own_lu_tail: the batch shrinks
+        # from the first free slot, one slot at a time)
         ca.violation_threshold = args.threshold
         ca.add_contingencies_by_branch_id([[b] for b in branches])
     t_setup = time.perf_counter() - t0

@@ -50,7 +50,7 @@ def _run(grid: Any, backend: str, actions: list[Action], warm: bool = True, trac
         keep_outer_trace=trace,
         outer_loops_backend=backend,
     )
-    ca.tail_max_groups, ca.tail_group_size = 4, 1
+    ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
     ca.add_contingencies_by_branch_id(CONTINGENCIES)
     ca.set_actions(actions)
     ca.add_strategies([(c, [a]) for c in range(len(CONTINGENCIES)) for a in range(len(actions))])

@@ -13,6 +13,7 @@
 #include "scenario_sweep_session.hpp"        // ScenarioSweepSession
 #include "contingency/physical_checks_data.hpp"  // PhysicalChecksConfig, BusQPlanData, *ViolationsResult
 #include "contingency/row_status.hpp"           // BatchScheduling, RowStatus
+#include "contingency/tail_config.hpp"          // TailConfig, TailPlan, TailApplied
 #include "dlpack_export.hpp"                 // export_v_base_dlpack etc.
 #include "own_lu/lu_order.hpp"               // own_lu::check_config
 #include "raw_cudss_solve.hpp"               // solve_cudss_raw
@@ -32,6 +33,7 @@
 #include <pybind11/stl.h>
 #include <pybind11/complex.h>
 #include <pybind11/eigen.h>
+#include <pybind11/operators.h>
 
 #include <optional>
 #include <tuple>
@@ -1099,8 +1101,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "Continuous scheduling: useful row-iterations / slot-iterations run (all S slots "
                       "per round, the compacted ones in the tail)")
         .def_readonly("n_tail_rounds", &BatchTimings::n_tail_rounds,
-                      "Continuous scheduling: rounds run on the compacted live rows with the "
-                      "small cuDSS handle (tail_max_groups)")
+                      "Continuous scheduling: rounds run on the compacted live rows (the tail: "
+                      "cudss_tail / own_lu_tail)")
         .def_readonly("n_main_row_rounds", &BatchTimings::n_main_row_rounds,
                       "Continuous scheduling: live rows summed over the rounds before the tail")
         .def_property_readonly("round_records", [](const BatchTimings& t) {
@@ -2153,29 +2155,26 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_readwrite("nb_iter_per_round", &ContingencyAnalysisSession::nb_iter_per_round_,
                    "Continuous scheduling: NR iterations between two convergence checks "
                    "(takes effect on the next run())")
-    .def_readwrite("tail_max_groups", &ContingencyAnalysisSession::tail_max_groups_,
-                   "Continuous scheduling: once the queue is empty and the live rows fit in "
-                   "this many groups of tail_group_size slots, the rounds run on those groups "
-                   "only, their linear solve on a cuDSS handle of tail_group_size matrices "
-                   "cycled over them (0 = off; calibrate_tail_max_groups() measures a value). "
-                   "Takes effect on the next run()")
-    .def_readwrite("tail_group_size", &ContingencyAnalysisSession::tail_group_size_,
-                   "Continuous scheduling: matrices of the tail's cuDSS handle (default 15: "
-                   "cuDSS 0.8.0's uniform batch costs over an order of magnitude more from 16 "
-                   "on). Takes effect on the next run()")
-    .def("calibrate_tail_max_groups",
-         [](const ContingencyAnalysisSession& s, int n_repeat, int batch_size) {
-             return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
-                                          s.tail_group_size_, n_repeat, s.reordering_alg_,
-                                          s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_, s.own_lu_config_);
+    .def_readwrite("tail_config", &ContingencyAnalysisSession::tail_config_,
+                   "TailConfig: the continuous tail's settings, cuDSS's and the own LU's (the run "
+                   "uses its linear solver's). Takes effect on the next run(), no new driver")
+    .def("get_tail_applied", &ContingencyAnalysisSession::get_tail_applied,
+         "TailApplied: what the live driver's last run did with its continuous tail "
+         "(valid = False before the first run)")
+    .def("calibrate_tail_cudss",
+         [](ContingencyAnalysisSession& s, int n_repeat, int batch_size, int group_size) {
+             return calibrate_tail_cudss(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
+                                         group_size > 0 ? group_size : s.tail_config_.cudss.group_size,
+                                         n_repeat, s.reordering_alg_, s.matching_alg_,
+                                         s.pivot_epsilon_alg_, s.ir_n_steps_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
-         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
-         "Measure a tail_max_groups for this session: REFACTORIZATION + SOLVE of the base "
-         "case's J on a cuDSS handle of batch_size matrices (-1: the session's) and on one "
-         "of tail_group_size matrices, n_repeat times each (TailCalibration). Does not set "
-         "anything. Allocates batch_size systems and their factors while it runs.")
+         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1, pybind11::arg("group_size") = -1,
+         "Measure a cudss_tail nb_groups for this session: REFACTORIZATION + SOLVE of the "
+         "base case's J with cuDSS on a handle of batch_size matrices (-1: the session's) "
+         "and on one of group_size matrices (-1: tail_config.cudss.group_size), n_repeat "
+         "times each (TailCalibration). Sets nothing. Allocates batch_size systems and "
+         "their factors while it runs.")
     .def_readwrite("tol", &ContingencyAnalysisSession::tol_,
                    "A row has converged when ||F||inf < tol: decides when it leaves "
                    "(continuous) and its RowStatus (both schedules). Takes effect on the next run()")
@@ -2557,29 +2556,26 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_readwrite("nb_iter_per_round", &InjectionSweepSession::nb_iter_per_round_,
                    "Continuous scheduling: NR iterations between two convergence checks "
                    "(takes effect on the next run())")
-    .def_readwrite("tail_max_groups", &InjectionSweepSession::tail_max_groups_,
-                   "Continuous scheduling: once the queue is empty and the live rows fit in "
-                   "this many groups of tail_group_size slots, the rounds run on those groups "
-                   "only, their linear solve on a cuDSS handle of tail_group_size matrices "
-                   "cycled over them (0 = off; calibrate_tail_max_groups() measures a value). "
-                   "Takes effect on the next run()")
-    .def_readwrite("tail_group_size", &InjectionSweepSession::tail_group_size_,
-                   "Continuous scheduling: matrices of the tail's cuDSS handle (default 15: "
-                   "cuDSS 0.8.0's uniform batch costs over an order of magnitude more from 16 "
-                   "on). Takes effect on the next run()")
-    .def("calibrate_tail_max_groups",
-         [](const InjectionSweepSession& s, int n_repeat, int batch_size) {
-             return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
-                                          s.tail_group_size_, n_repeat, s.reordering_alg_,
-                                          s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_, s.own_lu_config_);
+    .def_readwrite("tail_config", &InjectionSweepSession::tail_config_,
+                   "TailConfig: the continuous tail's settings, cuDSS's and the own LU's (the run "
+                   "uses its linear solver's). Takes effect on the next run(), no new driver")
+    .def("get_tail_applied", &InjectionSweepSession::get_tail_applied,
+         "TailApplied: what the live driver's last run did with its continuous tail "
+         "(valid = False before the first run)")
+    .def("calibrate_tail_cudss",
+         [](InjectionSweepSession& s, int n_repeat, int batch_size, int group_size) {
+             return calibrate_tail_cudss(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
+                                         group_size > 0 ? group_size : s.tail_config_.cudss.group_size,
+                                         n_repeat, s.reordering_alg_, s.matching_alg_,
+                                         s.pivot_epsilon_alg_, s.ir_n_steps_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
-         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
-         "Measure a tail_max_groups for this session: REFACTORIZATION + SOLVE of the base "
-         "case's J on a cuDSS handle of batch_size matrices (-1: the session's) and on one "
-         "of tail_group_size matrices, n_repeat times each (TailCalibration). Does not set "
-         "anything. Allocates batch_size systems and their factors while it runs.")
+         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1, pybind11::arg("group_size") = -1,
+         "Measure a cudss_tail nb_groups for this session: REFACTORIZATION + SOLVE of the "
+         "base case's J with cuDSS on a handle of batch_size matrices (-1: the session's) "
+         "and on one of group_size matrices (-1: tail_config.cudss.group_size), n_repeat "
+         "times each (TailCalibration). Sets nothing. Allocates batch_size systems and "
+         "their factors while it runs.")
     .def_readwrite("tol", &InjectionSweepSession::tol_,
                    "A row has converged when ||F||inf < tol: decides when it leaves "
                    "(continuous) and its RowStatus (both schedules). Takes effect on the next run()")
@@ -3084,29 +3080,26 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_readwrite("nb_iter_per_round", &ScenarioSweepSession::nb_iter_per_round_,
                    "Continuous scheduling: NR iterations between two convergence checks "
                    "(takes effect on the next run())")
-    .def_readwrite("tail_max_groups", &ScenarioSweepSession::tail_max_groups_,
-                   "Continuous scheduling: once the queue is empty and the live rows fit in "
-                   "this many groups of tail_group_size slots, the rounds run on those groups "
-                   "only, their linear solve on a cuDSS handle of tail_group_size matrices "
-                   "cycled over them (0 = off; calibrate_tail_max_groups() measures a value). "
-                   "Takes effect on the next run()")
-    .def_readwrite("tail_group_size", &ScenarioSweepSession::tail_group_size_,
-                   "Continuous scheduling: matrices of the tail's cuDSS handle (default 15: "
-                   "cuDSS 0.8.0's uniform batch costs over an order of magnitude more from 16 "
-                   "on). Takes effect on the next run()")
-    .def("calibrate_tail_max_groups",
-         [](const ScenarioSweepSession& s, int n_repeat, int batch_size) {
-             return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
-                                          s.tail_group_size_, n_repeat, s.reordering_alg_,
-                                          s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_, s.own_lu_config_);
+    .def_readwrite("tail_config", &ScenarioSweepSession::tail_config_,
+                   "TailConfig: the continuous tail's settings, cuDSS's and the own LU's (the run "
+                   "uses its linear solver's). Takes effect on the next run(), no new driver")
+    .def("get_tail_applied", &ScenarioSweepSession::get_tail_applied,
+         "TailApplied: what the live driver's last run did with its continuous tail "
+         "(valid = False before the first run)")
+    .def("calibrate_tail_cudss",
+         [](ScenarioSweepSession& s, int n_repeat, int batch_size, int group_size) {
+             return calibrate_tail_cudss(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
+                                         group_size > 0 ? group_size : s.tail_config_.cudss.group_size,
+                                         n_repeat, s.reordering_alg_, s.matching_alg_,
+                                         s.pivot_epsilon_alg_, s.ir_n_steps_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
-         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
-         "Measure a tail_max_groups for this session: REFACTORIZATION + SOLVE of the base "
-         "case's J on a cuDSS handle of batch_size matrices (-1: the session's) and on one "
-         "of tail_group_size matrices, n_repeat times each (TailCalibration). Does not set "
-         "anything. Allocates batch_size systems and their factors while it runs.")
+         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1, pybind11::arg("group_size") = -1,
+         "Measure a cudss_tail nb_groups for this session: REFACTORIZATION + SOLVE of the "
+         "base case's J with cuDSS on a handle of batch_size matrices (-1: the session's) "
+         "and on one of group_size matrices (-1: tail_config.cudss.group_size), n_repeat "
+         "times each (TailCalibration). Sets nothing. Allocates batch_size systems and "
+         "their factors while it runs.")
     .def_readwrite("tol", &ScenarioSweepSession::tol_,
                    "A row has converged when ||F||inf < tol: decides when it leaves "
                    "(continuous) and its RowStatus (both schedules). Takes effect on the next run()")
@@ -4163,9 +4156,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "values were doubled meanwhile; -1 = not run)");
 
     pybind11::class_<TailCalibration>(m, "TailCalibration",
-        "calibrate_tail_max_groups() output: mean wall ms of one REFACTORIZATION + SOLVE on "
-        "the full batch and on one group of the continuous tail, and the tail_max_groups "
-        "they imply.")
+        "calibrate_tail_cudss() output: mean wall ms of one cuDSS REFACTORIZATION + SOLVE on "
+        "the full batch and on one group of the continuous tail, and the cudss_tail "
+        "nb_groups they imply.")
         .def_readonly("batch_size", &TailCalibration::batch_size)
         .def_readonly("group_size", &TailCalibration::group_size)
         .def_readonly("n_repeat", &TailCalibration::n_repeat)
@@ -4173,7 +4166,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "Mean wall ms of REFACTORIZATION + SOLVE on batch_size matrices")
         .def_readonly("t_group_ms", &TailCalibration::t_group_ms,
                       "Mean wall ms of REFACTORIZATION + SOLVE on group_size matrices")
-        .def_readonly("max_groups", &TailCalibration::max_groups,
+        .def_readonly("nb_groups", &TailCalibration::nb_groups,
                       "floor(t_full_ms / t_group_ms): the tail's groups pay up to this many "
                       "(0 when group_size >= batch_size)")
         .def("__repr__", [](const TailCalibration& c) {
@@ -4181,8 +4174,70 @@ PYBIND11_MODULE(_gpusim2grid, m)
                 + ", group_size=" + std::to_string(c.group_size)
                 + ", t_full_ms=" + std::to_string(c.t_full_ms)
                 + ", t_group_ms=" + std::to_string(c.t_group_ms)
-                + ", max_groups=" + std::to_string(c.max_groups) + ")";
+                + ", nb_groups=" + std::to_string(c.nb_groups) + ")";
         });
+
+    pybind11::class_<CudssTailConfig>(m, "CudssTailConfig",
+        "The continuous tail with cuDSS (contingency/tail_config.hpp): whole groups of "
+        "group_size matrices on one more cuDSS handle, at most nb_groups of them "
+        "(-1: floor((slots / 2) / group_size), the tail starts once half the batch is free).")
+        .def(pybind11::init<>())
+        .def_readwrite("enabled", &CudssTailConfig::enabled)
+        .def_readwrite("group_size", &CudssTailConfig::group_size)
+        .def_readwrite("nb_groups", &CudssTailConfig::nb_groups)
+        .def(pybind11::self == pybind11::self);
+    pybind11::class_<OwnLuTailConfig>(m, "OwnLuTailConfig",
+        "The continuous tail with the own LU (contingency/tail_config.hpp): the batch starts "
+        "decreasing once decrease_start_free_slots slots are free, then by "
+        "decrease_step_size slots at a time (S - f, S - f - k, ..., then 1).")
+        .def(pybind11::init<>())
+        .def_readwrite("enabled", &OwnLuTailConfig::enabled)
+        .def_readwrite("decrease_start_free_slots", &OwnLuTailConfig::decrease_start_free_slots)
+        .def_readwrite("decrease_step_size", &OwnLuTailConfig::decrease_step_size)
+        .def(pybind11::self == pybind11::self);
+    pybind11::class_<TailConfig>(m, "TailConfig",
+        "Both linear solvers' tail settings; a run uses its solver's (built by the facades "
+        "from cudss_tail / own_lu_tail).")
+        .def(pybind11::init<>())
+        .def_readwrite("cudss", &TailConfig::cudss)
+        .def_readwrite("own_lu", &TailConfig::own_lu)
+        .def(pybind11::self == pybind11::self);
+    pybind11::class_<TailPlan>(m, "TailPlan",
+        "make_tail_plan() output: what a continuous run of n_slots slots does with its tail.")
+        .def_readonly("on", &TailPlan::on)
+        .def_readonly("prefix", &TailPlan::prefix)
+        .def_readonly("n_slots", &TailPlan::n_slots)
+        .def_readonly("first", &TailPlan::first)
+        .def_readonly("step", &TailPlan::step)
+        .def_readonly("nb_groups", &TailPlan::nb_groups)
+        .def_readonly("reason", &TailPlan::reason);
+    m.def("check_tail_config", &check_tail_config, pybind11::arg("config"),
+          "Raise ValueError naming the first out-of-range field of a TailConfig.");
+    m.def("default_cudss_tail_nb_groups", &default_cudss_tail_nb_groups,
+          pybind11::arg("n_slots"), pybind11::arg("group_size"),
+          "floor((n_slots / 2) / group_size): cudss_tail's default nb_groups.");
+    m.def("make_tail_plan", &make_tail_plan, pybind11::arg("config"), pybind11::arg("own_lu"),
+          pybind11::arg("refactor_every"), pybind11::arg("n_slots"),
+          "The tail a continuous run of n_slots slots runs (host only, what the driver uses).");
+    m.def("tail_slots", &tail_slots, pybind11::arg("plan"), pybind11::arg("n_cur"), pybind11::arg("n_live"),
+          "The slot count a round runs on with n_live live rows and an empty queue, the rounds "
+          "running on n_cur slots now (0 = unchanged). Host only, what the driver uses.");
+    pybind11::class_<TailApplied>(m, "TailApplied",
+        "What a session's last run did with its continuous tail (valid = False before the "
+        "first run): the 'applied' column of the run options report.")
+        .def_readonly("valid", &TailApplied::valid)
+        .def_readonly("solver", &TailApplied::solver)
+        .def_readonly("on", &TailApplied::on)
+        .def_readonly("reason", &TailApplied::reason)
+        .def_readonly("n_slots", &TailApplied::n_slots)
+        .def_readonly("group_size", &TailApplied::group_size)
+        .def_readonly("nb_groups", &TailApplied::nb_groups)
+        .def_readonly("decrease_start_free_slots", &TailApplied::decrease_start_free_slots)
+        .def_readonly("decrease_step_size", &TailApplied::decrease_step_size)
+        .def_readonly("entered_slots", &TailApplied::entered_slots)
+        .def_readonly("entered_live", &TailApplied::entered_live)
+        .def_readonly("last_slots", &TailApplied::last_slots)
+        .def_readonly("rounds", &TailApplied::rounds);
 
     m.def("check_own_lu_config", &own_lu::check_config,
         pybind11::arg("reordering_alg"), pybind11::arg("matching_alg"),

@@ -223,7 +223,7 @@ def test_contingency_analysis_with_the_tail(grid: Any):
             linear_solver="own_lu",
             outer_loops_backend=backend,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 2
+        ca.own_lu_tail = {"decrease_step_size": 2}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=8)
         return ca
@@ -554,7 +554,7 @@ def test_contingency_analysis_dist_newton(init_from_n: bool):
             keep_outer_trace=True,
             outer_loops_backend=backend,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 1
+        ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=6)
         return ca
@@ -590,7 +590,7 @@ def test_decision_trace(grid: Any, dist: bool):
             keep_outer_trace=True,
             outer_loops_backend=backend,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 1
+        ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=6)
         return ca
@@ -647,7 +647,7 @@ def test_shunt_voltage_control(init_from_n: bool):
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 1
+        ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=6)
         return ca
@@ -684,7 +684,7 @@ def test_phase_control(mode: str, init_from_n: bool):
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 1
+        ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=6)
         ca.compute_flows()
@@ -736,7 +736,7 @@ def test_transformer_voltage_control(grid_kw: dict[str, Any], init_from_n: bool)
             keep_outer_trace=True,
             outer_loops_backend=backend,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 1
+        ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=6)
         ca.compute_flows()

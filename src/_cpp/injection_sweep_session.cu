@@ -210,7 +210,7 @@ void InjectionSweepSession::run()
     const bool continuous = (scheduling_ == BatchScheduling::Continuous);
     if (continuous)   // before any allocation / cuDSS ANALYSIS
         check_continuous_scheduling(strategy_type_, nb_iter_, nb_iter_per_round_, tol_);
-    check_tail_settings(tail_max_groups_, tail_group_size_);
+    check_tail_config(tail_config_);
     if (outer_) {
         auto refuse = [](const std::string& what) {
             throw std::runtime_error("InjectionSweepSession: the outer loops do not support " + what + " yet");
@@ -314,8 +314,7 @@ void InjectionSweepSession::run()
     solver_->nb_iter_           = nb_iter_;
     solver_->nb_iter_per_round_ = nb_iter_per_round_;
     solver_->tol_               = tol_;
-    solver_->tail_max_groups_   = tail_max_groups_;
-    solver_->tail_group_size_   = tail_group_size_;
+    solver_->tail_              = tail_config_;
 
     // Post-solve physical checks (compute_physical_violations / compute_hvdc_p_
     // violations); an injection sweep never disconnects a generator (nullptr mask).
@@ -660,4 +659,9 @@ std::vector<DiagnosticEntry> InjectionSweepSession::collect_diagnostics()
 LinearSolverApplied InjectionSweepSession::get_linear_solver_applied() const
 {
     return solver_ ? solver_->linear_solver_applied() : LinearSolverApplied{};
+}
+
+TailApplied InjectionSweepSession::get_tail_applied() const
+{
+    return solver_ ? solver_->tail_applied() : TailApplied{};
 }

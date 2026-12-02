@@ -46,10 +46,11 @@ from typing import Any, Callable, Mapping, Optional
 ORIGINS = ("argument", "process_default", "env_var", "default")
 
 # Groups: what an option is for (docs/dev_notes/run_options.md, "Who needs which variable").
-# The report always lists the "solver" and "timing" options; it lists a "diagnostic" or
-# "check" option only when something set it. "build" variables are known (no "unknown
-# variable" warning) but never reported: they act at pip install / import time.
-GROUPS = ("solver", "timing", "diagnostic", "check", "build")
+# The report always lists the "solver", "tail" and "timing" options; it lists a "diagnostic"
+# or "check" option only when something set it. "build" variables are known (no "unknown
+# variable" warning) but never reported: they act at pip install / import time. The "tail"
+# options (the continuous tail, CudssTailOptions / OwnLuTailOptions) have no variable.
+GROUPS = ("solver", "tail", "timing", "diagnostic", "check", "build")
 
 
 # ------------------------------------------------- parsers of the check modes (the C++ rules)
@@ -184,6 +185,20 @@ REGISTRY: tuple[OptionSpec, ...] = (
           "BatchedLu: narrow solve levels fused"),
     _spec("own_lu.plan_cache", "GPUSIM2GRID_OWN_LU_PLAN_CACHE", "solver", True, _own_lu_env("plan_cache"),
           "symbolic plans kept process-wide"),
+    # --- the continuous tail (no variable: arguments and process defaults only)
+    _spec("cudss_tail.enabled", None, "tail", True, None,
+          "cuDSS: the continuous tail on"),
+    _spec("cudss_tail.group_size", None, "tail", 15, None,
+          "cuDSS: matrices of the tail's handle, the slots it shrinks by"),
+    _spec("cudss_tail.nb_groups", None, "tail", None, None,
+          "cuDSS: the tail starts once the live rows fit in this many groups "
+          "(None: floor((slots / 2) / group_size), half the batch free)"),
+    _spec("own_lu_tail.enabled", None, "tail", True, None,
+          "own LU: the continuous tail on"),
+    _spec("own_lu_tail.decrease_start_free_slots", None, "tail", 1, None,
+          "own LU: the batch starts decreasing once this many slots are free"),
+    _spec("own_lu_tail.decrease_step_size", None, "tail", 1, None,
+          "own LU: then by this many slots at a time"),
     # --- timing
     _spec("async_timers", "GPUSIM2GRID_ASYNC_TIMERS", "timing", False, lambda s: _strict_bool(s),
           "the per-phase timers stop waiting for the GPU (process-wide)"),
@@ -466,16 +481,173 @@ def resolve_diagnostics_config(diag: Optional[Diagnostics], environ: Optional[Ma
     return cfg
 
 
+# --------------------------------------------------- the continuous tail (arguments)
+@dataclass
+class CudssTailOptions:
+    """The continuous tail with ``linear_solver='cudss'``, handed to the batch facades as
+    ``cudss_tail=`` (or assigned to that attribute; a ``dict`` with these keys is accepted
+    too). With ``scheduling='continuous'``, once the queue is empty the batch shrinks to
+    the live rows by **whole groups of** ``group_size`` slots: every later round runs on
+    those slots only, its linear solve on one more cuDSS handle of ``group_size`` matrices
+    cycled over the groups. A field left None takes its default (shown in brackets); there
+    is no environment variable. Mutable: read at every run, no new driver.
+
+    - ``enabled`` (bool) [True].
+    - ``group_size`` (int >= 1) [15]: matrices of the tail's handle, and the slots the batch
+      shrinks by. cuDSS 0.8.0's uniform batch costs over an order of magnitude more from
+      16 matrices on.
+    - ``nb_groups`` (int >= 0) [None: ``floor((slots / 2) / group_size)``]: the tail starts
+      once the live rows fit in this many groups (``slots`` = the batch's, ``min(batch_size,
+      rows)``). The default starts it once half the batch is free; below ``2 * group_size``
+      slots it is 0: no tail. :meth:`calibrate_tail_cudss` measures a value for a grid on a
+      GPU (never done automatically: a run must not depend on timings).
+
+    Only with ``strategy='direct_refactor_every'``. A moved row's result is its own up to
+    rounding. :meth:`effective_options` shows what a run did (``applied``)."""
+    enabled: Optional[bool] = None
+    group_size: Optional[int] = None
+    nb_groups: Optional[int] = None
+
+    def given(self) -> dict:
+        """The fields set here (not None)."""
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
+                if getattr(self, f.name) is not None}
+
+
+@dataclass
+class OwnLuTailOptions:
+    """The continuous tail with ``linear_solver='own_lu'`` (own LU top included), handed to
+    the batch facades as ``own_lu_tail=`` (or assigned to that attribute; a ``dict`` with
+    these keys is accepted too). With ``scheduling='continuous'``, once the queue is empty
+    the batch shrinks to the live rows and every later round runs on those slots only, its
+    linear solve one call on the forward solver's first matrices (no second solver, any
+    count). The slot counts it runs on are counted from the start: ``S - f``, ``S - f - k``,
+    ``S - f - 2k``, ... while positive, then 1 (``S`` the batch's slots, ``f =
+    decrease_start_free_slots``, ``k = decrease_step_size``); a round runs on the smallest
+    of them that holds the live rows (``S = 100, f = 1, k = 6``: 99, 93, ..., 9, 3, 1). A
+    field left None takes its default (shown in brackets); there is no environment
+    variable. Mutable: read at every run, no new driver.
+
+    - ``enabled`` (bool) [True].
+    - ``decrease_start_free_slots`` (int >= 1) [1]: the batch starts decreasing once this
+      many of its slots are free (a slot only stays free once the queue is empty). 1: as
+      soon as the batch is not full.
+    - ``decrease_step_size`` (int >= 1) [1]: then it decreases by this many slots at a time
+      (each decrease moves the live rows of the slots it drops).
+
+    Only with ``strategy='direct_refactor_every'``. A moved row's result is its own up to
+    rounding. :meth:`effective_options` shows what a run did (``applied``)."""
+    enabled: Optional[bool] = None
+    decrease_start_free_slots: Optional[int] = None
+    decrease_step_size: Optional[int] = None
+
+    def given(self) -> dict:
+        """The fields set here (not None)."""
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
+                if getattr(self, f.name) is not None}
+
+
+# class -> (argument name, registry prefix, {field: (kind, lower bound)})
+_TAIL_KINDS = {
+    CudssTailOptions: ("cudss_tail", {"enabled": ("bool",), "group_size": ("int", 1), "nb_groups": ("int", 0)}),
+    OwnLuTailOptions: ("own_lu_tail", {"enabled": ("bool",), "decrease_start_free_slots": ("int", 1),
+                                       "decrease_step_size": ("int", 1)}),
+}
+
+
+def check_tail_options(opts) -> None:
+    """ValueError / TypeError naming the field when a given value is out of its range."""
+    prefix, checks = _TAIL_KINDS[type(opts)]
+    for name, value in opts.given().items():
+        kind = checks[name]
+        where = f"{prefix}.{name}"
+        if kind[0] == "bool":
+            if not isinstance(value, (bool, numbers.Integral)) or value not in (0, 1):
+                raise TypeError(f"{where} must be a bool, not {value!r}")
+        else:
+            if not isinstance(value, numbers.Integral) or isinstance(value, bool):
+                raise TypeError(f"{where} must be an int, not {value!r}")
+            if value < kind[1]:
+                raise ValueError(f"{where} must be >= {kind[1]}, not {value!r}")
+
+
+def _coerce_tail(cls, value):
+    prefix, _ = _TAIL_KINDS[cls]
+    if value is None:
+        value = cls()
+    elif isinstance(value, Mapping):
+        names = [f.name for f in dataclasses.fields(cls)]
+        unknown = set(value) - set(names)
+        if unknown:
+            raise ValueError(f"unknown {prefix} options {sorted(unknown)}; {cls.__name__} takes {names}")
+        value = cls(**value)
+    elif not isinstance(value, cls):
+        raise TypeError(f"{prefix} must be a {cls.__name__}, a dict or None, not {type(value).__name__}")
+    check_tail_options(value)
+    return value
+
+
+def coerce_cudss_tail(value) -> CudssTailOptions:
+    """None -> an empty CudssTailOptions (every default); a dict -> CudssTailOptions(**dict);
+    a CudssTailOptions is kept as it is (the same object: changing a field later takes
+    effect). Checked."""
+    return _coerce_tail(CudssTailOptions, value)
+
+
+def coerce_own_lu_tail(value) -> OwnLuTailOptions:
+    """None -> an empty OwnLuTailOptions (every default); a dict -> OwnLuTailOptions(**dict);
+    an OwnLuTailOptions is kept as it is. Checked."""
+    return _coerce_tail(OwnLuTailOptions, value)
+
+
+def tail_arguments(*opts) -> dict:
+    """{registry name: value} of the given fields of CudssTailOptions / OwnLuTailOptions
+    (None skipped): the report's "argument" origins."""
+    out = {}
+    for o in opts:
+        if o is None:
+            continue
+        prefix, checks = _TAIL_KINDS[type(o)]
+        for k, v in o.given().items():
+            out[f"{prefix}.{k}"] = bool(v) if checks[k][0] == "bool" else int(v)
+    return out
+
+
+def resolve_tail_config(cudss_tail: Optional[CudssTailOptions], own_lu_tail: Optional[OwnLuTailOptions],
+                        process_defaults: Optional[Mapping[str, Any]] = None):
+    """The complete ``_gpusim2grid.TailConfig`` a run hands its session: both solvers'
+    settings, every field resolved (argument > process default > default; nb_groups None
+    -> -1, the C++'s "floor((slots / 2) / group_size)")."""
+    from ._gpusim2grid import TailConfig
+    process_defaults = process_defaults or {}
+    args = tail_arguments(cudss_tail, own_lu_tail)
+    cfg = TailConfig()
+    for cls, part in ((CudssTailOptions, cfg.cudss), (OwnLuTailOptions, cfg.own_lu)):
+        prefix, checks = _TAIL_KINDS[cls]
+        for name, kind in checks.items():
+            key = f"{prefix}.{name}"
+            r = resolve(key, {}, args.get(key), process_defaults.get(key))
+            if kind[0] == "bool":
+                setattr(part, name, int(bool(r.value)))
+            else:
+                setattr(part, name, -1 if r.value is None else int(r.value))
+    return cfg
+
+
 # ---------------------------------------------------------------------- process defaults
 _PD_LOCK = threading.Lock()
 _PD: dict = {}            # "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool,
-                          # "diagnostics" -> Diagnostics
-_PD_KEYS = ("linear_solver", "linear_solver_options", "async_timers", "diagnostics")
+                          # "diagnostics" -> Diagnostics, "cudss_tail" -> CudssTailOptions,
+                          # "own_lu_tail" -> OwnLuTailOptions
+_PD_KEYS = ("linear_solver", "linear_solver_options", "async_timers", "diagnostics", "cudss_tail", "own_lu_tail")
+_PD_DATACLASSES = (OwnLuOptions, Diagnostics, CudssTailOptions, OwnLuTailOptions)
 _LINEAR_SOLVERS = ("cudss", "own_lu")
 
 
-def _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics=None):
-    """The checked copies (OwnLuOptions, Diagnostics) of what set_default_options was given."""
+def _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics=None, cudss_tail=None,
+              own_lu_tail=None):
+    """The checked copies (OwnLuOptions, Diagnostics, CudssTailOptions, OwnLuTailOptions) of
+    what set_default_options was given."""
     if linear_solver is not None and linear_solver not in _LINEAR_SOLVERS:
         raise ValueError(f"linear_solver must be one of {list(_LINEAR_SOLVERS)}, not {linear_solver!r}")
     if async_timers is not None and not (isinstance(async_timers, (bool, numbers.Integral))
@@ -483,10 +655,13 @@ def _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics=No
         raise TypeError(f"async_timers must be a bool, not {async_timers!r}")
     own = None if linear_solver_options is None else dataclasses.replace(coerce_own_lu_options(linear_solver_options))
     diag = None if diagnostics is None else dataclasses.replace(coerce_diagnostics(diagnostics))
-    return own, diag
+    ct = None if cudss_tail is None else dataclasses.replace(coerce_cudss_tail(cudss_tail))
+    ot = None if own_lu_tail is None else dataclasses.replace(coerce_own_lu_tail(own_lu_tail))
+    return own, diag, ct, ot
 
 
-def set_default_options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None):
+def set_default_options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None,
+                        cudss_tail=None, own_lu_tail=None):
     """Process-wide defaults of the run options, for every batch facade of this process
     (``ContingencyAnalysisGPU``, ``InjectionSweepGPU``, ``ScenarioSweepGPU``,
     ``BatchPowerFlow``) whose own argument leaves the option unset. They win over the
@@ -503,10 +678,14 @@ def set_default_options(*, linear_solver=None, linear_solver_options=None, async
       by nature: there is no per-facade argument).
     - ``diagnostics``: a :class:`Diagnostics` (or dict); merged field by field like
       ``linear_solver_options``.
+    - ``cudss_tail`` / ``own_lu_tail``: a :class:`CudssTailOptions` /
+      :class:`OwnLuTailOptions` (or dict), the continuous tail of each linear solver;
+      merged field by field like ``linear_solver_options``.
 
     An argument left None changes nothing; :func:`reset_default_options` removes them,
     :func:`options` sets them for a ``with`` block only."""
-    own, diag = _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics)
+    own, diag, ct, ot = _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics,
+                                  cudss_tail, own_lu_tail)
     with _PD_LOCK:
         if linear_solver is not None:
             _PD["linear_solver"] = linear_solver
@@ -517,14 +696,19 @@ def set_default_options(*, linear_solver=None, linear_solver_options=None, async
             _PD["async_timers"] = bool(async_timers)
         if diag is not None:
             _PD["diagnostics"] = dataclasses.replace(_PD.get("diagnostics") or Diagnostics(), **diag.given())
+        if ct is not None:
+            _PD["cudss_tail"] = dataclasses.replace(_PD.get("cudss_tail") or CudssTailOptions(), **ct.given())
+        if ot is not None:
+            _PD["own_lu_tail"] = dataclasses.replace(_PD.get("own_lu_tail") or OwnLuTailOptions(), **ot.given())
 
 
 def get_default_options() -> dict:
     """The process defaults that are set (and nothing else), as given to
-    :func:`set_default_options` (``linear_solver_options`` and ``diagnostics`` copies)."""
+    :func:`set_default_options` (``linear_solver_options``, ``diagnostics`` and the tails
+    copies)."""
     with _PD_LOCK:
         out = dict(_PD)
-    for k in ("linear_solver_options", "diagnostics"):
+    for k in ("linear_solver_options", "diagnostics", "cudss_tail", "own_lu_tail"):
         if k in out:
             out[k] = dataclasses.replace(out[k])
     return out
@@ -532,7 +716,8 @@ def get_default_options() -> dict:
 
 def reset_default_options(*names):
     """Remove the named process defaults (``'linear_solver'``, ``'linear_solver_options'``,
-    ``'async_timers'``, ``'diagnostics'``), or all of them when none is named."""
+    ``'async_timers'``, ``'diagnostics'``, ``'cudss_tail'``, ``'own_lu_tail'``), or all of
+    them when none is named."""
     unknown = set(names) - set(_PD_KEYS)
     if unknown:
         raise ValueError(f"unknown default options {sorted(unknown)}; choose from {list(_PD_KEYS)}")
@@ -542,17 +727,19 @@ def reset_default_options(*names):
 
 
 @contextlib.contextmanager
-def options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None):
+def options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None,
+            cudss_tail=None, own_lu_tail=None):
     """``with gpusim2grid.options(...):`` -- :func:`set_default_options` for the block only:
     the defaults as they were are restored on exit, an exception included. Process-wide
     (not per thread)."""
-    _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics)
+    _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics, cudss_tail, own_lu_tail)
     with _PD_LOCK:
-        saved = {k: (dataclasses.replace(v) if isinstance(v, (OwnLuOptions, Diagnostics)) else v)
+        saved = {k: (dataclasses.replace(v) if isinstance(v, _PD_DATACLASSES) else v)
                  for k, v in _PD.items()}
     try:
         set_default_options(linear_solver=linear_solver, linear_solver_options=linear_solver_options,
-                            async_timers=async_timers, diagnostics=diagnostics)
+                            async_timers=async_timers, diagnostics=diagnostics,
+                            cudss_tail=cudss_tail, own_lu_tail=own_lu_tail)
         yield
     finally:
         with _PD_LOCK:
@@ -570,8 +757,10 @@ def process_default_values() -> dict:
             out["async_timers"] = _PD["async_timers"]
         own = _PD.get("linear_solver_options")
         diag = _PD.get("diagnostics")
+        ct, ot = _PD.get("cudss_tail"), _PD.get("own_lu_tail")
     out.update(own_lu_arguments(own))
     out.update(diagnostics_arguments(diag))
+    out.update(tail_arguments(ct, ot))
     return out
 
 
@@ -841,6 +1030,7 @@ class RunContext:
     arguments: Mapping[str, Any] = field(default_factory=dict)
     process_defaults: Mapping[str, Any] = field(default_factory=dict)
     async_timers: Optional[bool] = None    # what the timers run with (get_async_timers), None: unknown
+    tail_applied: Any = None        # _gpusim2grid.TailApplied, or None
 
 
 def _applied_text(name: str, ap) -> tuple[str, str]:
@@ -888,15 +1078,40 @@ def _applied_text(name: str, ap) -> tuple[str, str]:
     return "-", ""
 
 
+def _tail_applied_text(name: str, ta) -> tuple[str, str]:
+    """(applied, note) of one tail option, from TailApplied (valid)."""
+    prefix = name.split(".", 1)[0]
+    mine = "cudss" if prefix == "cudss_tail" else "own_lu"
+    if ta.solver != mine:
+        return "-", f"linear_solver is not '{mine}'"
+    if name.endswith(".enabled"):
+        if not ta.on:
+            return "False", ta.reason
+        if ta.entered_slots > 0:
+            return "True", (f"started with {ta.entered_live} live rows on {ta.entered_slots} of "
+                            f"{ta.n_slots} slots, down to {ta.last_slots}, {ta.rounds} rounds")
+        return "True", "never started: no slot was freed before the last rows left"
+    if not ta.on:
+        return "-", "tail off"
+    field_name = name.split(".", 1)[1]
+    return _fmt(int(getattr(ta, field_name))), ""
+
+
 def _no_effect(name: str, values: Mapping[str, Any], ctx: RunContext) -> Optional[str]:
     """Why a set option has no effect on this run (None: it may have one). Only for the
     dependencies the report can see."""
     own = values.get("linear_solver") == "own_lu"
     top = bool(values.get("own_lu.top"))
     lr = bool(values.get("own_lu.low_rank"))
-    if name.startswith("own_lu.") or name == "diag.low_rank_check":
+    if name.startswith("own_lu.") or name.startswith("own_lu_tail.") or name == "diag.low_rank_check":
         if not own:
             return "linear_solver is not 'own_lu'"
+    if name.startswith("cudss_tail.") and own:
+        return "linear_solver is not 'cudss'"
+    if name.startswith(("cudss_tail.", "own_lu_tail.")) and not name.endswith(".enabled"):
+        prefix = name.split(".", 1)[0]
+        if values.get(f"{prefix}.enabled") is False:
+            return f"{prefix}.enabled is False"
     if name == "own_lu.fuse" and top:
         return "BatchedLu only: own_lu.top is on"
     if (name.startswith("own_lu.top_") or name in ("own_lu.pdl", "own_lu.low_rank")) and not top:
@@ -928,6 +1143,7 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
             invalid[s.name] = str(e)
     values = {k: r.value for k, r in resolved.items()}
     ap = ctx.applied if (ctx.applied is not None and getattr(ctx.applied, "valid", False)) else None
+    ta = ctx.tail_applied if (ctx.tail_applied is not None and getattr(ctx.tail_applied, "valid", False)) else None
 
     entries, warnings = [], []
     for s in REGISTRY:
@@ -936,7 +1152,8 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
         r = resolved[s.name]
         if s.group in ("diagnostic", "check") and r.origin == "default":
             continue
-        e = OptionEntry(s.name, _fmt(r.value), r.origin, s.env or "", "-", "", list(r.overridden))
+        e = OptionEntry(s.name, "None" if (s.group == "tail" and r.value is None) else _fmt(r.value),
+                        r.origin, s.env or "", "-", "", list(r.overridden))
         if s.name in invalid:
             e.value, e.note = "invalid", invalid[s.name]
             warnings.append(f"{invalid[s.name]} (a run refuses it)")
@@ -948,6 +1165,11 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                 if (not e.note and e.applied not in ("-", e.value)):
                     e.note = "applied differs from the requested value"
             elif ctx.applied is not None:
+                e.note = "not run yet"
+        if s.group == "tail":
+            if ta is not None:
+                e.applied, e.note = _tail_applied_text(s.name, ta)
+            elif ctx.tail_applied is not None:
                 e.note = "not run yet"
         if s.group == "timing" and ctx.async_timers is not None:
             e.applied = _fmt(bool(ctx.async_timers))
@@ -965,6 +1187,8 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                                     f"effect: {why}")
                 elif r.origin == "argument" and s.name.startswith("diag."):
                     warnings.append(f"diagnostics.{s.name[len('diag.'):]} is given but has no effect: {why}")
+                elif r.origin == "argument" and s.group == "tail":
+                    warnings.append(f"{s.name} is given but has no effect: {why}")
         if r.origin == "env_var" and not e.note:
             e.note = f"{s.env}={environ[s.env]}"
         entries.append(e)

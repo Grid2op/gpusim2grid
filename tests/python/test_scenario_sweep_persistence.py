@@ -352,7 +352,7 @@ class TestContinuous:
         t2 = [[i + 5] for i in range(7)]
 
         def tail(sw):
-            sw.tail_max_groups, sw.tail_group_size = 2, 1
+            sw.cudss_tail = {"nb_groups": 2, "group_size": 1}
             return sw
 
         sw = tail(ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, **kw))

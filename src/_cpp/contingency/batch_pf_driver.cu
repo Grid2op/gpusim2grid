@@ -1359,6 +1359,11 @@ BatchTimings BatchPfDriver<BatchSource>::solve()
     if (continuous) {
         _solve_continuous(t);
     } else {
+        tail_applied_ = TailApplied{};
+        tail_applied_.valid   = true;
+        tail_applied_.solver  = linear_solver_.has_active_prefix() ? "own_lu" : "cudss";
+        tail_applied_.reason  = "scheduling='chunked'";
+        tail_applied_.n_slots = batch_size_;
         for (int chunk = 0; chunk < n_chunks_; ++chunk) {
             const int c_start      = chunk * batch_size_;
             const int actual_batch = std::min(batch_size_, n_active_ - c_start);
@@ -2653,7 +2658,7 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
 // _build_spmv — the block-diagonal Ybus·V SpMV over the first n_slots slots
 // into `sp`: its handle is created once (bound to cs), its descriptors are
 // replaced. A prefix of the block-diagonal skeleton is a valid CSR as is, so
-// the continuous tail's SpMV is this one over its n_groups * G slots.
+// the continuous tail's SpMV is this one over its first slots.
 // =============================================================================
 template <typename BatchSource>
 void BatchPfDriver<BatchSource>::_build_spmv(CuSpMV& sp, int n_slots)
@@ -2700,26 +2705,27 @@ void BatchPfDriver<BatchSource>::_build_spmv(CuSpMV& sp, int n_slots)
 }
 
 // =============================================================================
-// _tail_solve — the continuous tail's linear solve over n_groups groups: the
-// handle analysed for tail_group_size_ matrices (built on first use, rebuilt
-// when the group size changed), on the driver's own J / F / dx buffers and
-// with the forward's cuDSS configuration. The own LU builds nothing: the
-// forward's solver runs on its first n_groups * G matrices (TailSolve::prefix).
+// _tail_solve — the continuous tail's linear solve over its first n_slots
+// slots. cuDSS: n_slots / group_size groups on the handle analysed for
+// group_size matrices (built on first use, rebuilt when the group size
+// changed), on the driver's own J / F / dx buffers and with the forward's
+// cuDSS configuration. The own LU builds nothing: the forward's solver runs on
+// its first n_slots matrices (TailSolve::prefix, one "group" of n_slots).
 // =============================================================================
 template <typename BatchSource>
-TailSolve BatchPfDriver<BatchSource>::_tail_solve(int n_groups)
+TailSolve BatchPfDriver<BatchSource>::_tail_solve(const TailPlan& plan, int n_slots)
 {
-    const int G = tail_group_size_;
-    if (linear_solver_.has_active_prefix()) {
+    if (plan.prefix) {
         TailSolve ts;
         ts.solver   = &linear_solver_;
-        ts.G        = G;
-        ts.n_groups = n_groups;
+        ts.G        = 1;
+        ts.n_groups = n_slots;
         ts.dim_J    = base.dim_J;
         ts.nnz_J    = base.nnz_J;
         ts.prefix   = true;
         return ts;
     }
+    const int G = plan.step;
     if (!tail_solver_ || tail_solver_G_ != G) {
         tail_solver_.reset();
         tail_solver_ = std::make_unique<CudssBatchSolver>();
@@ -2737,7 +2743,7 @@ TailSolve BatchPfDriver<BatchSource>::_tail_solve(int n_groups)
     TailSolve ts;
     ts.solver   = tail_solver_.get();
     ts.G        = G;
-    ts.n_groups = n_groups;
+    ts.n_groups = n_slots / G;
     ts.dim_J    = base.dim_J;
     ts.nnz_J    = base.nnz_J;
     return ts;
@@ -2972,14 +2978,15 @@ void BatchPfDriver<BatchSource>::_oa_load(const SlotLoadView& L)
 // Rows are loaded in active order into the freed slots in increasing slot
 // order, so a row's trajectory depends on that row alone. A loaded row always
 // runs at least k iterations (it is first checked after its first round).
-// The tail (tail_max_groups_ > 0, PolicyRefactorEvery): once the queue is
-// empty and the live rows fit in tail_max_groups_ groups of G =
-// tail_group_size_ slots, they are moved into the first n_cur = G * groups
-// slots (_compact_tail) and every later round runs on those slots only (the
-// Newton kernels, the prefix SpMV, the residual pass, the evictions), its
-// linear solve on the G-matrix handle cycled over the groups (TailSolve) --
-// with the own LU, on the forward's solver restricted to its first n_cur
-// matrices. n_cur only shrinks: the live rows only leave. A moved row's
+// The tail (tail_, PolicyRefactorEvery; contingency/tail_config.hpp): once the
+// queue is empty and tail_slots gives a slot count n_cur below the current
+// one -- cuDSS: whole groups of group_size slots, at most nb_groups of them;
+// own LU: S - f, S - f - k, ... then 1 --, the live rows are moved into the
+// first n_cur slots (_compact_tail) and every later round runs on those slots
+// only (the Newton kernels, the prefix SpMV, the residual pass, the
+// evictions), its linear solve on the group_size-matrix handle cycled over the
+// groups (TailSolve) -- with the own LU, on the forward's solver restricted to
+// its first n_cur matrices. n_cur only shrinks: the live rows only leave. A moved row's
 // trajectory is its own up to rounding (another handle factorizes it; with
 // the own LU, ~1e-14 on case118 from the prefix SpMV).
 // =============================================================================
@@ -3007,10 +3014,22 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
     long long useful = 0;     // row-iterations spent on real rows
     long long run    = 0;     // slot-iterations run (n_cur per round)
 
-    // the tail: the slots the rounds run on (S, then G * groups), its solve
-    const int G = tail_group_size_;
-    const bool tail_ok = tail_max_groups_ > 0 && G >= 1 && G < S
-                         && std::holds_alternative<PolicyRefactorEvery>(policy_);
+    // the tail: the slots the rounds run on (S, then tail_slots' counts), its solve
+    const TailPlan tail_plan = make_tail_plan(tail_, linear_solver_.has_active_prefix(),
+                                              std::holds_alternative<PolicyRefactorEvery>(policy_), S);
+    tail_applied_ = TailApplied{};
+    tail_applied_.valid   = true;
+    tail_applied_.solver  = tail_plan.prefix ? "own_lu" : "cudss";
+    tail_applied_.on      = tail_plan.on;
+    tail_applied_.reason  = tail_plan.reason;
+    tail_applied_.n_slots = S;
+    if (tail_plan.prefix) {
+        tail_applied_.decrease_start_free_slots = tail_.own_lu.decrease_start_free_slots;
+        tail_applied_.decrease_step_size        = tail_.own_lu.decrease_step_size;
+    } else {
+        tail_applied_.group_size = tail_.cudss.group_size;
+        tail_applied_.nb_groups  = tail_plan.nb_groups;
+    }
     int       n_cur   = S;
     bool      in_tail = false;
     TailSolve tail;
@@ -3036,19 +3055,24 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
     RowFeed* feed = row_feed_;
     auto next_row = [&]() { return feed != nullptr ? feed->next() : (q < n_active_ ? q++ : -1); };
     auto more_rows = [&]() { return feed != nullptr ? feed->more() : q < n_active_; };
-    auto tail_groups = [&](int n_live) {
-        if (!tail_ok || more_rows() || n_live <= 0) return 0;
-        const int groups = (n_live + G - 1) / G;
-        return (groups > tail_max_groups_ || groups * G >= n_cur) ? 0 : groups;
+    // (the slot count to shrink to, 0 = no shrink)
+    auto tail_target = [&](int n_live) {
+        if (more_rows()) return 0;
+        return tail_slots(tail_plan, n_cur, n_live);
     };
     auto enter_tail = [&](int n_live) {
-        const int groups = tail_groups(n_live);
-        if (groups == 0) return;
+        const int n_new = tail_target(n_live);
+        if (n_new == 0) return;
         const auto t_c0 = std::chrono::steady_clock::now();
-        if (!in_tail) t_tail_start = t_c0;
-        _compact_tail(groups * G, n_cur, iters, t);
+        if (!in_tail) {
+            t_tail_start = t_c0;
+            tail_applied_.entered_slots = n_new;
+            tail_applied_.entered_live  = n_live;
+        }
+        tail_applied_.last_slots = n_new;
+        _compact_tail(n_new, n_cur, iters, t);
         set_clean(0, S, 0);   // rows moved: every slot's F is recomputed
-        n_cur = groups * G;
+        n_cur = n_new;
         if (!base.fused_F_ok) {   // the fused kernel takes its slot count as is
             if (!spmv_tail_) spmv_tail_ = std::make_unique<CuSpMV>();
             if (spmv_tail_n_ != n_cur) {
@@ -3057,7 +3081,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             }
             spmv_live_ = spmv_tail_.get();
         }
-        tail       = _tail_solve(groups);
+        tail       = _tail_solve(tail_plan, n_cur);
         in_tail    = true;
         t.t_tail_compact += TimingEntry{0., ms_since(t_c0)};
     };
@@ -3361,8 +3385,8 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             // and stops running the others: only an empty slot it leaves below n_keep
             // is iterated as it stands and needs the base case.
             if (n_live > 0) {
-                const int groups = tail_groups(n_live);
-                const int n_keep = groups > 0 ? groups * G : n_cur;
+                const int n_tail = tail_target(n_live);
+                const int n_keep = n_tail > 0 ? n_tail : n_cur;
                 int n_moved_in = 0;
                 for (int s = n_keep; s < n_cur; ++s) n_moved_in += h_slot_row()[s] >= 0;
                 for (int s = 0; s < n_cur; ++s) {
@@ -3499,6 +3523,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         const auto span_ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
         t.t_main_phase_wall_ms = span_ms(t_rounds_start, in_tail ? t_tail_start : t_rounds_end);
         t.t_tail_phase_wall_ms = in_tail ? span_ms(t_tail_start, t_rounds_end) : 0.;
+        tail_applied_.rounds   = static_cast<int>(t.n_tail_rounds);
     }
     spmv_live_ = nullptr;
 

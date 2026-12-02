@@ -222,6 +222,16 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         low-rank residual check, the J dump); a field not given falls back to
         its ``GPUSIM2GRID_*`` variable. See :attr:`diagnostics`; mutable, next
         run. :meth:`diagnostic_data` gives what each run measured.
+    cudss_tail : CudssTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='cudss'``: whole groups of
+        ``group_size`` slots (15), once the live rows fit in ``nb_groups``
+        groups (``floor((slots / 2) / group_size)``). See :attr:`cudss_tail`;
+        mutable, next run.
+    own_lu_tail : OwnLuTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='own_lu'``: the batch starts
+        decreasing once ``decrease_start_free_slots`` slots are free (1), then
+        by ``decrease_step_size`` slots (1). See :attr:`own_lu_tail`; mutable,
+        next run.
     debug_base_case : bool, default False
         Only meaningful with ``init_from_n_powerflow=True`` and a MultiSlack/
         VoltageControl extension active (bridge path). By default, that
@@ -407,7 +417,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
                  use_bridge=None, handle_disconnected_grid=False,
                  compute_limit_violations=False, reordering_alg=None,
                  matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver=None, linear_solver_options=None, diagnostics=None, debug_base_case=False,
+                 linear_solver=None, linear_solver_options=None, diagnostics=None,
+                 cudss_tail=None, own_lu_tail=None, debug_base_case=False,
                  scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                  use_distributed_slack=True,
                  compute_physical_violations=False, redistribute_slack=False,
@@ -624,6 +635,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         self._inner.linear_solver = linear_solver
         self._inner.linear_solver_options = linear_solver_options
         self._inner.diagnostics = diagnostics
+        self._inner.cudss_tail = cudss_tail
+        self._inner.own_lu_tail = own_lu_tail
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)
@@ -1427,8 +1440,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         dst.strategy = src.strategy
         dst.refactor_period = src.refactor_period
         dst.nb_iter_per_round = src.nb_iter_per_round
-        dst.tail_max_groups = src.tail_max_groups
-        dst.tail_group_size = src.tail_group_size
+        dst.cudss_tail = dataclasses.replace(src.cudss_tail)
+        dst.own_lu_tail = dataclasses.replace(src.own_lu_tail)
         dst.tol = src.tol
         dst.scheduling = src.scheduling
         dst.ir_n_steps = src.ir_n_steps

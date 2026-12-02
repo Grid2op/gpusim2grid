@@ -79,7 +79,7 @@ def _same_strategies(
             keep_outer_trace=trace,
             handle_disconnected_grid=handle_disconnected_grid,
         )
-        ca.tail_max_groups, ca.tail_group_size = 4, 1
+        ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id(contingencies)
         ca.set_actions(actions)
         ca.add_strategies(strategies)

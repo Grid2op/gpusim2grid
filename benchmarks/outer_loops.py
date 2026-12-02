@@ -63,13 +63,18 @@ def get_parser():
                         help="the rows resume from the 'n' solve's loops (init_from_n_powerflow)")
     parser.add_argument("--handle_disconnected_grid", action="store_true",
                         help="solve a contingency that islands buses on its main component")
-    parser.add_argument("--tail_max_groups", type=int, default=16,
-                        help="the continuous tail: at most this many groups of tail_group_size slots "
-                             "once the queue is empty (0 = off)")
-    parser.add_argument("--tail_group_size", type=int, default=15,
-                        help="matrices of the tail's cuDSS handle")
+    parser.add_argument("--no_tail", action="store_true", help="the continuous tail off (both linear solvers)")
+    parser.add_argument("--cudss_tail_group_size", type=int, default=None,
+                        help="cuDSS tail: matrices of its handle, the slots it shrinks by (default 15)")
+    parser.add_argument("--cudss_tail_nb_groups", type=int, default=None,
+                        help="cuDSS tail: starts once the live rows fit in this many groups "
+                             "(default floor((slots / 2) / group_size))")
+    parser.add_argument("--own_lu_tail_start_free_slots", type=int, default=None,
+                        help="own LU tail: starts once this many slots are free (default 1)")
+    parser.add_argument("--own_lu_tail_step_size", type=int, default=None,
+                        help="own LU tail: then shrinks by this many slots (default 1)")
     parser.add_argument("--calibrate_tail", action="store_true",
-                        help="print calibrate_tail_max_groups() for this grid and batch size")
+                        help="print calibrate_tail_cudss() for this grid and batch size")
     parser.add_argument("--skip_cpu", action="store_true", help="time the GPU only")
     parser.add_argument("--reordering_alg", default="default",
                         help="cuDSS reordering ('ls2g_constrained': lightsim2grid's constrained order, "
@@ -214,11 +219,15 @@ def main(args):
                                 max_iter_base=args.nb_iter,
                                 tol_base=max(args.tol_mva / grid.get_sn_mva(), 1e-8),
                                 reordering_alg=args.reordering_alg, linear_solver=args.linear_solver)
-    ca.tail_max_groups, ca.tail_group_size = args.tail_max_groups, args.tail_group_size
+    ca.cudss_tail = {"enabled": False if args.no_tail else None, "group_size": args.cudss_tail_group_size,
+                     "nb_groups": args.cudss_tail_nb_groups}
+    ca.own_lu_tail = {"enabled": False if args.no_tail else None,
+                      "decrease_start_free_slots": args.own_lu_tail_start_free_slots,
+                      "decrease_step_size": args.own_lu_tail_step_size}
     ca.add_contingencies_by_branch_id([[c] for c in ctgs])
     t_build = time.perf_counter() - t0
     if args.calibrate_tail:
-        print(f"tail calibration: {ca.calibrate_tail_max_groups(batch_size=min(args.batch_size, len(ctgs)))}")
+        print(f"tail calibration: {ca.calibrate_tail_cudss(batch_size=min(args.batch_size, len(ctgs)))}")
     t0 = time.perf_counter()
     ca.compute(batch_size=args.batch_size)
     t_gpu = time.perf_counter() - t0

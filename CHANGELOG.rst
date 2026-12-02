@@ -16,6 +16,19 @@ Change Log
   ``atoi``'d and clamped, and a flag set to ``false`` is off (it was on). ``benchmark_cudss_batch_raw`` takes ``own_lu_config``.
 - [IMPROVED] ``linear_solver`` defaults to ``None`` (still ``'cudss'``) on the facades, so the report can tell an
   explicit choice from the default.
+- [BREAKING] The continuous tail has one setting per linear solver: ``cudss_tail=CudssTailOptions(enabled,
+  group_size, nb_groups)`` and ``own_lu_tail=OwnLuTailOptions(enabled, decrease_start_free_slots, decrease_step_size)``
+  (or dicts, on the batch facades and ``BatchPowerFlow``). ``tail_max_groups`` / ``tail_group_size`` are gone:
+  ``ca.tail_max_groups, ca.tail_group_size = mg, G`` becomes ``ca.cudss_tail = {"nb_groups": mg, "group_size": G}``;
+  with ``linear_solver='own_lu'`` they mapped to nothing simple, use ``ca.own_lu_tail = {"decrease_step_size": G}``.
+- [BREAKING] cuDSS tail default: groups of 15 once half the batch is free (``nb_groups = floor((slots / 2) / 15)``,
+  none below 30 slots), was 16 groups whatever the batch.
+- [BREAKING] Own LU tail default: the batch shrinks from the first free slot, one slot at a time (was groups of 15,
+  from 240 live rows); ``decrease_start_free_slots`` / ``decrease_step_size`` count the slot counts from the start.
+- [BREAKING] ``calibrate_tail_max_groups()`` is ``calibrate_tail_cudss()``: cuDSS only (the own LU's tail needs no
+  measurement), its result's ``max_groups`` is ``nb_groups``. A run never calibrates.
+- [ADDED] ``effective_options()`` reports the tail: the settings of the run's solver, whether it started, on how many
+  slots, and why not (chunked, strategy, a batch too small...).
 - [ADDED] ``diagnostic_data()`` and ``timings.diagnostics``: the solvers' launch structure and the low-rank path's
   counts every run; ``diagnostics=Diagnostics(...)`` for the costly ones (pivot counts, profiles, J dump).
 - [BREAKING] Nothing is printed on stderr any more (``OC_PROFILE``, the own LU lines): it is in ``diagnostic_data()``.
