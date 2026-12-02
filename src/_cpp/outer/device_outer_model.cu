@@ -3033,7 +3033,8 @@ __global__ void share_lost_kernel(Dev d, const int* slots, const double* lost_p,
     const unsigned char* present = SLOT(ds_present, d.n_units);
     int n_present = 0;
     for (int k = lane; k < d.n_units; k += 32) n_present += present[k] ? 1 : 0;
-    n_present = __reduce_add_sync(0xffffffffu, n_present);
+    // (an xor-shuffle sum, on every lane: __reduce_add_sync needs sm_80, CI builds sm_75)
+    for (int o = 16; o > 0; o >>= 1) n_present += __shfl_xor_sync(0xffffffffu, n_present, o);
     if (n_present == 0 || !(fabs(counted) > d.ds_eps_mw)) return;
     // DistributedSlack's share by the warp (every lane the same counted), its bookkeeping on lane 0
     bool all_sat;
