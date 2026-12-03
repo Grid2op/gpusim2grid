@@ -107,7 +107,7 @@
 #include "../../own_lu_config.hpp"
 #include "../../diagnostics.hpp"
 #if defined(GPUSIM2GRID_HAVE_TOP_LU) && __has_include("../../fused_lu/own_lu_switch.cuh")
-#include "../../fused_lu/own_lu_switch.cuh"  // prototype: GPUSIM2GRID_OWN_LU_TOP=1 (untracked)
+#include "../../fused_lu/own_lu_switch.cuh"  // prototype: GPUSIM2GRID_OWN_LU_TOP=1
 #endif
 
 enum class CudssBatchMode { Uniform, BlockDiag, NonUniform, OwnLu };

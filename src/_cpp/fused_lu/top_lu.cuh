@@ -23,7 +23,7 @@
 //     in shared memory, a barrier per column.
 // On PtFige's J the trailing ~100 pivots each sit alone on their level: ~400 of
 // the ~766 dependent launches of a factorization + solve + refinement step.
-// Prototype (untracked): kernels copied from own_lu/batched_lu.cu.
+// Prototype: kernels copied from own_lu/batched_lu.cu.
 // =============================================================================
 
 #ifndef GPUSIM2GRID_FUSED_LU_TOP_LU_CUH
@@ -34,6 +34,7 @@
 #include <string>
 #include <utility>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -69,6 +70,7 @@ public:
     void init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps, int max_top = 0,
               int split_chain = 16, int split_items = 256);
     void factorize(const cuda_real_type* values);
+    bool has_low_rank_tables() const { return !d_lev_.empty(); }
     // x is written by the refine() that follows (always: CudssBatchSolver calls both, steps may be 0) or by
     // flush(): until then it holds the previous values
     void solve(const cuda_real_type* b, cuda_real_type* x);
@@ -112,11 +114,17 @@ private:
     // shared: the low-rank first steps), over `nb` lanes of the interleaved x
     struct Factors { const cuda_real_type* v; const cuda_real_type* tm; bool shared; int nb; };
     void run_solve(const Sched& s, bool forward, cuda_real_type* xi, const int* mask, const Factors& f);
-    // solve() on the matrices `mask` selects (clamp counts > 0; nullptr: all): refine()'s, as own_lu's
-    // with_lowrank: the main solve (the low-rank lanes too); false: a refinement's correction (factorized lanes)
-    void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, bool with_lowrank);
+    // solve() on the matrices `mask` selects (weak pivot counts > 0; nullptr: all): refine()'s, as own_lu's
+    // lr: the low-rank lanes of this solve
+    enum class LrLanes {
+        Main,       // the main solve: by columns where the right-hand side allows it, else on the reference's factors
+        Solved,     // a refinement's correction of every matrix: all on the reference's factors (a residual is no
+                    // right-hand side to compare with, or to take, the reference one)
+        None        // a refinement's correction of the factorized lanes alone
+    };
+    void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, LrLanes lr);
     bool refine_all_ = false;   // OwnLuConfig::refine_all
-    int batch_clamp_total() const;   // d_clamped_[0], host-synchronizing
+    int batch_weak_total() const;   // the batch's weak pivots, host-synchronizing
 
     int n_ = 0, nnz_ = 0, n_ent_ = 0, B_ = 0, nb_ = 0;
     double eps_ = 0.;
@@ -144,7 +152,8 @@ private:
         const cuda_real_type* data() const { return p; }
     };
     RawBuf d_ai_, d_bi_, d_ri_, d_xi_;
-    thrust::device_vector<unsigned long long> d_amax_;
+    using AmaxBits = std::conditional_t<sizeof(cuda_real_type) == 4, unsigned int, unsigned long long>;
+    thrust::device_vector<AmaxBits> d_amax_;   // max|A_b| per matrix, as the bits of a non-negative real
     SharedDev<int> d_src_, d_ra_ptr_, d_ra_p_, d_ra_col_;
     long long fact_gen_ = 0, solve_gen_ = -1;
     bool interleaved_ok_ = false, out_pending_ = false;
@@ -218,6 +227,7 @@ private:
     // classified, kept by the samples, candidates (and by modified rows), solved on the reference / by
     // columns --, its phase times (profile: name -> ms, calls) and the residual check
     long long dg_fact_ = 0, dg_matrices_ = 0, dg_kept_ = 0, dg_cand_ = 0, dg_solved_ref_ = 0, dg_by_cols_ = 0;
+    long long dg_no_rhs_ref_ = 0;   // lr_prepare_rhs found no finite reference right-hand side
     long long dg_hist_[17] = {};
     std::vector<std::pair<std::string, std::pair<double, long long>>> lr_phase_;   // in first-run order
     long long chk_calls_ = 0, chk_lanes_[2] = {0, 0}, chk_bad_[2] = {0, 0};
@@ -261,6 +271,7 @@ private:
     // same plan instead of rebuilt (~10 ms of host work + ~100 uploads on PtFige, at every driver
     // build): copy_symbolic_from copies every member init_symbolic sets, and nothing else.
     void init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_chain, int split_items);
+    void init_low_rank_symbolic(const own_lu::LuPlan& plan);   // after it, where the low-rank path is on
     void alloc_batch(int batch);
     void copy_symbolic_from(const TopLu& o);
     void set_smem_attributes() const;

@@ -24,7 +24,7 @@ from .contingency_analysis import (ContingencyAnalysisGPU, optimize_reference_sl
 from .injection_sweep import InjectionSweepGPU
 from .scenario_sweep import ScenarioSweepGPU
 from .acpf_nr import AcPfGPU
-from ._gpusim2grid import warmup
+from ._gpusim2grid import clear_solver_cache, warmup
 from ._outer_loops import OuterLoopsBackend, outer_device_census
 from ._options import (CudssTailOptions, Diagnostics, DiagnosticsReport, OptionsReport, OwnLuOptions,
                        OwnLuTailOptions, get_default_options, options, reset_default_options, set_default_options)
@@ -40,6 +40,7 @@ __all__ = [
     "ScenarioSweepGPU",
     "AcPfGPU",
     "warmup",
+    "clear_solver_cache",
     "OuterLoopsBackend",
     "outer_device_census",
     "OptionsReport",

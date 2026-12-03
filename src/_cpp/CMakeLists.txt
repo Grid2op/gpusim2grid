@@ -73,7 +73,7 @@ add_library(
     own_lu/batched_lu.cu
     ${_gpusim2grid_ls2g_sources})
 add_library(gpusim2grid::core ALIAS gpusim2grid_core)
-# prototype (untracked fused_lu/): own_lu with a dense trailing block, picked by GPUSIM2GRID_OWN_LU_TOP=1
+# prototype (fused_lu/): own_lu with a dense trailing block, picked by GPUSIM2GRID_OWN_LU_TOP=1
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/fused_lu/top_lu.cu)
     target_sources(gpusim2grid_core PRIVATE fused_lu/top_lu.cu)
     target_compile_definitions(gpusim2grid_core PUBLIC GPUSIM2GRID_HAVE_TOP_LU)  # PUBLIC: CudssBatchSolver's layout depends on it

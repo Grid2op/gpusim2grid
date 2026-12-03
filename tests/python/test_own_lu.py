@@ -151,8 +151,8 @@ def test_refinement_only_where_a_pivot_was_clamped(case118, monkeypatch, top, sc
     """ir_n_steps refines only the matrices whose factorization clamped a pivot (the saddle matrix
     above): the others' factors are those of their own matrix, a step changes their solution by
     rounding only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of
-    0.354 s). case118's N-1 clamps nothing, so ir_n_steps=1 is ir_n_steps=0 to the bit -- statuses,
-    iterations, V -- on both own LUs; GPUSIM2GRID_OWN_LU_IR=all refines every matrix as before, which
+    0.354 s). case118's N-1 clamps nothing, so ir_n_steps=1 gives ir_n_steps=0's statuses and
+    iterations, and its V to rounding (two sessions), on both own LUs; GPUSIM2GRID_OWN_LU_IR=all refines every matrix as before, which
     moves V by rounding only."""
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", top)
     monkeypatch.setenv("GPUSIM2GRID_COUNT_PIVOTS", "1")
@@ -166,8 +166,7 @@ def test_refinement_only_where_a_pivot_was_clamped(case118, monkeypatch, top, sc
         ca.compute(batch_size=64)
         assert ca.timings.cudss_npivots_total == 0          # nothing clamped, nothing to refine
         runs[name] = _outcome(ca, nbr)
-    for got, want in zip(runs["ir1"], runs["ir0"]):
-        np.testing.assert_array_equal(got, want)
+    _same_rows(runs["ir1"], runs["ir0"], parity_tol("lockstep"))   # two sessions: V to rounding
     np.testing.assert_array_equal(runs["all"][0], runs["ir0"][0])
     np.testing.assert_allclose(runs["all"][2], runs["ir0"][2], rtol=0, atol=parity_tol("state"))
 

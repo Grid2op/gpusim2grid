@@ -15,11 +15,11 @@
 #define GPUSIM2GRID_FUSED_LU_OWN_LU_SWITCH_CUH
 
 #include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 #include "../own_lu/batched_lu.cuh"
 #include "top_lu.cuh"
+#include "top_lu_process.hpp"
 
 namespace top_lu {
 

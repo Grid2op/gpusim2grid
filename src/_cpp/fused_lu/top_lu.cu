@@ -6,6 +6,7 @@
 // top_outside / top_factor / top_fwd / top_bwd are new.
 
 #include "top_lu.cuh"
+#include "top_lu_process.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include <array>
 #include <utility>
 #include <list>
+#include <map>
 #include <mutex>
 
 namespace top_lu {
@@ -53,8 +55,8 @@ constexpr int kThreads = 256;
 #define LU_TARGET(raw) ((raw) < 0 ? ~(raw) : (raw))
 #define LU_START(raw, v, t, B, b) ((raw) < 0 ? T(0) : (v)[(size_t)(t) * (B) + (b)])
 
-// Refinement on the matrices whose factorization clamped a pivot only (refine(); GPUSIM2GRID_OWN_LU_IR=all:
-// every matrix): the solve kernels take the per-matrix clamp counts as a mask and leave a matrix with none
+// Refinement on the matrices whose factorization met a weak pivot only (refine(); GPUSIM2GRID_OWN_LU_IR=all:
+// every matrix): the solve kernels take the per-matrix weak counts as a mask and leave a matrix with none
 // alone (nullptr: every matrix, the plain solve). `b` is always < nb where it is read.
 #define LU_MASKED(b) (mask != nullptr && mask[b] <= 0)
 
@@ -62,13 +64,22 @@ constexpr int kThreads = 256;
 // every lane (kSh: the low-rank first steps solve on one shared factorization)
 #define LU_VI(e) (kSh ? (size_t)(e) : (size_t)(e) * B + b)
 
+// The pivot s of matrix b of a batch of stride B: clamped to +-tol[b] and counted in clamped[b] (the
+// statistic), and counted in the weak block that follows (refine()'s mask) when it is below tol[B + b], the
+// cutoff under which it spoils the solution whether or not it is clamped. Both blocks: [-1] the total.
 template <class T>
-__device__ __forceinline__ T clamp_pivot(T s, T e, int* clamped, int b)
+__device__ __forceinline__ T clamp_pivot(T s, const T* tol, int* clamped, int b, int B)
 {
-    if (fabs(s) < e) {
-        atomicAdd(clamped + b, 1);
-        atomicAdd(clamped - 1, 1);   // the batch's total (d_clamped_[0])
-        return s < T(0) ? -e : e;
+    const T a = fabs(s);
+    if (a < tol[B + b]) {
+        int* weak = clamped + B + 1;
+        atomicAdd(weak + b, 1);
+        atomicAdd(weak - 1, 1);
+        if (a < tol[b]) {
+            atomicAdd(clamped + b, 1);
+            atomicAdd(clamped - 1, 1);
+            return s < T(0) ? -tol[b] : tol[b];
+        }
     }
     return s;
 }
@@ -95,7 +106,7 @@ __global__ void lu_left_u(const int* __restrict__ tgt, const int* __restrict__ s
         if (c < ce) s = fma(-v[(size_t)cl[c] * B + b], v[(size_t)cu[c] * B + b], s);
         s += s2;
     }
-    if (t == dg[it]) s = clamp_pivot(s, tol[b], clamped, b);
+    if (t == dg[it]) s = clamp_pivot(s, tol, clamped, b, B);
     v[(size_t)t * B + b] = s;
 }
 
@@ -275,7 +286,7 @@ __global__ void lu_left_split(const int* __restrict__ tgt, const int* __restrict
     const int t = LU_TARGET(tgt[it]), d = dg[it];
     T s = (src[it] < 0 ? T(0) : ai[(size_t)src[it] * B + b]) - sum;
     if (is_u) {
-        if (t == d) s = clamp_pivot(s, tol[b], clamped, b);
+        if (t == d) s = clamp_pivot(s, tol, clamped, b, B);
         v[(size_t)t * B + b] = s;
     } else {
         v[(size_t)t * B + b] = s / v[(size_t)d * B + b];
@@ -477,16 +488,10 @@ top_factor(const int m, const int n_top, const int* __restrict__ dq, const int* 
     if (b >= nb) return;
     T* tb = tm + (size_t)b * n_top;
     for (int q = tid; q < n_top; q += bd) D[q] = tb[q];
-    const T e = tol[b];
     __syncthreads();
     for (int k = 0; k < m; ++k) {
         if (tid == 0) {
-            T p = D[dq[k]];
-            if (fabs(p) < e) {
-                atomicAdd(clamped + b, 1);
-                atomicAdd(clamped - 1, 1);   // the batch's total (d_clamped_[0])
-                p = p < T(0) ? -e : e;
-            }
+            const T p = clamp_pivot(D[dq[k]], tol, clamped, b, B);
             pv[k] = p;
             inv[k] = T(1) / p;
         }
@@ -587,17 +592,29 @@ top_bwd(const int m, const int n_top, const int* __restrict__ trows, const int* 
 }
 
 
-// J -> its interleaved copy (A positions, matrix fastest) and max |A_b| (bits of a non-negative double: their
-// order is the values'), grid-striding over column tiles so that a block adds one atomic per matrix
+// The bits of a non-negative real, as an integer of its size: their order is the values'
+template <class T> struct RealBits;
+template <> struct RealBits<double> {
+    using type = unsigned long long;
+    __device__ static type of(double x) { return static_cast<type>(__double_as_longlong(x)); }
+    __device__ static double back(type u) { return __longlong_as_double(static_cast<long long>(u)); }
+};
+template <> struct RealBits<float> {
+    using type = unsigned int;
+    __device__ static type of(float x) { return __float_as_uint(x); }
+    __device__ static float back(type u) { return __uint_as_float(u); }
+};
+
+// J -> its interleaved copy (A positions, matrix fastest) and max |A_b| (its RealBits), grid-striding over column tiles so that a block adds one atomic per matrix
 template <class T>
 __global__ void lu_tr_in_vals(const T* __restrict__ src, const int ncols, const int B, const int nb, T* __restrict__ dst,
-                              unsigned long long* __restrict__ amax, const int* __restrict__ perm)
+                              typename RealBits<T>::type* __restrict__ amax, const int* __restrict__ perm)
 {
     TOP_PDL_WAIT();
     __shared__ T t[32][33];
-    __shared__ double mx[8][32];
+    __shared__ T mx[8][32];
     const int b0 = blockIdx.y * 32;
-    double m = 0.;
+    T m = T(0);
     for (int j0 = blockIdx.x * 32; j0 < ncols; j0 += gridDim.x * 32) {
         for (int r = threadIdx.y; r < 32; r += 8) {
             const int b = b0 + r, j = j0 + threadIdx.x;
@@ -609,7 +626,7 @@ __global__ void lu_tr_in_vals(const T* __restrict__ src, const int ncols, const 
             if (b < nb && j < ncols) {
                 const T x = t[threadIdx.x][r];
                 dst[(size_t)j * B + b] = x;
-                m = fmax(m, fabs(static_cast<double>(x)));
+                m = fmax(m, fabs(x));
             }
         }
         __syncthreads();
@@ -618,16 +635,20 @@ __global__ void lu_tr_in_vals(const T* __restrict__ src, const int ncols, const 
     __syncthreads();
     if (threadIdx.y == 0 && b0 + threadIdx.x < nb) {
         for (int r = 1; r < 8; ++r) m = fmax(m, mx[r][threadIdx.x]);
-        atomicMax(amax + b0 + threadIdx.x, static_cast<unsigned long long>(__double_as_longlong(m)));
+        atomicMax(amax + b0 + threadIdx.x, RealBits<T>::of(m));
     }
 }
 
 template <class T>
-__global__ void lu_tol_from_max(const unsigned long long* __restrict__ amax, const double eps, const int nb, T* __restrict__ tol)
+__global__ void lu_tol_from_max(const typename RealBits<T>::type* __restrict__ amax, const T eps, const T weak,
+                                const int B, const int nb, T* __restrict__ tol)
 {
     TOP_PDL_WAIT();
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b < nb) tol[b] = static_cast<T>(eps * __longlong_as_double(static_cast<long long>(amax[b])));
+    if (b >= nb) return;
+    const T m = RealBits<T>::back(amax[b]);
+    tol[b] = eps * m;
+    tol[B + b] = weak * m;
 }
 
 // b -> two interleaved copies (the right-hand side kept for the refinement, the one the solve overwrites)
@@ -722,6 +743,30 @@ __global__ void lr_majority(const T* __restrict__ a, const T* __restrict__ b, co
     ref[i] = (lr_same(x, y) || lr_same(x, c[i])) ? x : y;
 }
 
+// The reference right-hand side, from three rows: the value two of them share (the base case's, where at most one
+// row changed it), else the middle one of the three values, so that one bad row (NaN, infinite, absurd) never sets it.
+// bad: how many entries are not finite all the same (two bad rows).
+template <class T>
+__global__ void lr_rhs_reference(const T* __restrict__ a, const T* __restrict__ b, const T* __restrict__ c, const int n,
+                                 T* __restrict__ ref, int* __restrict__ bad)
+{
+    TOP_PDL_WAIT();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const T x = a[i], y = b[i], z = c[i];
+    T r;
+    if (lr_same(x, y) || lr_same(x, z)) r = x;
+    else if (lr_same(y, z)) r = y;
+    else {
+        // the NaNs last, as +infinity: the middle value is finite unless two of the three are not
+        const T inf = T(INFINITY);
+        const T u = isnan(x) ? inf : x, v = isnan(y) ? inf : y, w = isnan(z) ? inf : z;
+        r = fmax(fmin(u, v), fmin(fmax(u, v), w));
+    }
+    ref[i] = r;
+    if (!isfinite(r)) atomicAdd(bad, 1);
+}
+
 // kind[b] = 0 when at most K of the sampled positions (one per sampled row) of matrix b differ from the reference
 // (it may be a candidate: lr_diff looks at every row), else -1; cnt[b] = 0; tot: how many were kept
 template <class T>
@@ -740,16 +785,17 @@ __global__ void lr_sample(const T* __restrict__ values, const T* __restrict__ re
     if (d <= K) atomicAdd(tot, 1);
 }
 
-// The rows of matrix b that differ from the reference's (bitwise), for the matrices the samples kept: block = (256
-// rows, matrix); cnt[b] counts them, the first K go to rows (in no order: lr_capacitance sorts them)
+// The rows of matrix b that differ from the reference's (bitwise), for the matrices the samples kept: a block = 256
+// rows of one matrix, a matrix's blocks together; cnt[b] counts them, the first K go to rows (in no order: lr_capacitance sorts them)
 template <class T>
 __global__ void lr_diff(const T* __restrict__ values, const T* __restrict__ ref, const int* __restrict__ jptr, const int n,
                         const int nnz, const int K, const int* __restrict__ kind, int* __restrict__ cnt, int* __restrict__ rows)
 {
     TOP_PDL_WAIT();
-    const int b = blockIdx.y;
+    const int nr = (n + blockDim.x - 1) / blockDim.x;   // row blocks per matrix: one x dimension (y is capped at 65535)
+    const int b = blockIdx.x / nr;
     if (kind[b] < 0) return;
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = (blockIdx.x - b * nr) * blockDim.x + threadIdx.x;
     if (r >= n) return;
     const T* a = values + (size_t)b * nnz;
     bool d = false;
@@ -892,14 +938,15 @@ __global__ void lu_tr_out_lr(const T* __restrict__ src, const int* __restrict__ 
 
 constexpr int kLrMaxKf = 16;
 
-// The rows of a candidate's right-hand side that differ from the reference's (bitwise): block = (256 rows, candidate
-// lane c of matrix perm[c]); cntf[c] counts them, the first Kf go to frows (lr_coeff_cols sorts them)
+// The rows of a candidate's right-hand side that differ from the reference's (bitwise): a block = 256 rows of a
+// candidate (lane c, matrix perm[c]), a candidate's blocks together; cntf[c] counts them, the first Kf go to frows (lr_coeff_cols sorts them)
 template <class T>
 __global__ void lr_fdiff(const T* __restrict__ rhs, const T* __restrict__ fref, const int n, const int Kf,
                          const int* __restrict__ perm, int* __restrict__ cntf, int* __restrict__ frows)
 {
     TOP_PDL_WAIT();
-    const int c = blockIdx.y, r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nr = (n + blockDim.x - 1) / blockDim.x;   // row blocks per candidate, as lr_diff
+    const int c = blockIdx.x / nr, r = (blockIdx.x - c * nr) * blockDim.x + threadIdx.x;
     if (r >= n) return;
     if (!lr_same(rhs[(size_t)perm[c] * n + r], fref[r])) {
         const int i = atomicAdd(cntf + c, 1);
@@ -1061,19 +1108,19 @@ __global__ void lr_inv_bwd(const int* __restrict__ rows, const int n_items, cons
 // diagnostic (GPUSIM2GRID_OWN_LU_LOWRANK_STATS): out[2 b] = max_i |rhs - A x|, out[2 b + 1] = max_i |rhs|, one block per matrix
 template <class T>
 __global__ void lr_dbg_residual(const T* __restrict__ values, const int* __restrict__ indptr, const int* __restrict__ indices,
-                                const int n, const int nnz, const T* __restrict__ rhs, const T* __restrict__ x, double* __restrict__ out)
+                                const int n, const int nnz, const T* __restrict__ rhs, const T* __restrict__ x, T* __restrict__ out)
 {
     TOP_PDL_WAIT();
-    __shared__ double red[2][256];
+    __shared__ T red[2][256];
     const int b = blockIdx.x;
     const T* a = values + (size_t)b * nnz;
     const T* xb = x + (size_t)b * n;
-    double mr = 0., mb = 0.;
+    T mr = T(0), mb = T(0);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         T s = rhs[(size_t)b * n + i];
-        mb = fmax(mb, fabs((double)s));
+        mb = fmax(mb, fabs(s));
         for (int p = indptr[i]; p < indptr[i + 1]; ++p) s = fma(-a[p], xb[indices[p]], s);
-        const double r = fabs((double)s);
+        const T r = fabs(s);
         if (!(r <= mr)) mr = r;   // a NaN residual stays
     }
     red[0][threadIdx.x] = mr; red[1][threadIdx.x] = mb;
@@ -1087,15 +1134,14 @@ __global__ void lr_dbg_residual(const T* __restrict__ values, const int* __restr
     }
 }
 
-// mask by matrix of a refinement with a lane map: the factorized lanes' clamp counts (1 without them: every one),
-// 0 for the low-rank lanes
-__global__ void lr_slot_mask(const int* __restrict__ perm, const int* __restrict__ clamped, const int nreg, const int nb,
+// mask by matrix of a refinement of the factorized lanes, with a lane map: their weak counts, 0 for the low-rank lanes
+__global__ void lr_slot_mask(const int* __restrict__ perm, const int* __restrict__ weak, const int nreg, const int nb,
                              int* __restrict__ slot_mask)
 {
     TOP_PDL_WAIT();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nb) return;
-    slot_mask[perm[c]] = c < nreg ? (clamped != nullptr ? clamped[c] : 1) : 0;
+    slot_mask[perm[c]] = c < nreg ? weak[c] : 0;
 }
 
 // Warps per item when few matrices are active: the GPU is mostly idle, so a level whose items carry a real chain
@@ -1114,11 +1160,48 @@ inline int split_for(int static_k, int count, int mc, int nb)
 
 
 
-// Every launch of TopLu, with programmatic dependent launch (GPUSIM2GRID_TOP_LU_PDL=0: off): the launch of a
-// kernel overlaps its predecessor's drain, the kernel waiting in TOP_PDL_WAIT for its results
-template <typename... KArgs, typename... Args>
-inline void pdl_launch(bool on, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
+// What the compiled kernels do in TOP_PDL_WAIT: 1 they wait, 0 they do not (pdl_probe)
+__global__ void pdl_waits_kernel(int* out)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    *out = 1;
+#else
+    *out = 0;
+#endif
+}
+
+// Whether the kernels loaded on the current device contain the wait of TOP_PDL_WAIT, i.e. were compiled
+// for sm_90 or later: both versions, since a build for an older GPU reaches a newer one as PTX (compiled
+// without the wait) translated to the newer binary.
+inline bool kernels_wait_for_pdl()
+{
+    thread_local int known = -1;   // the device the answer is for
+    thread_local bool waits = false;
+    int device = 0;
+    OWN_LU_CHECK(cudaGetDevice(&device));
+    if (device != known) {
+        cudaFuncAttributes a{};
+        OWN_LU_CHECK(cudaFuncGetAttributes(&a, pdl_waits_kernel));
+        waits = std::min(a.ptxVersion, a.binaryVersion) >= 90;
+        known = device;
+    }
+    return waits;
+}
+
+// Whether a kernel may start before its predecessor has finished: only when asked (OwnLuOptions.pdl) and
+// when it waits for it.
+inline bool pdl_allowed(bool requested = true)
+{
+    return requested && kernels_wait_for_pdl();
+}
+
+// Every launch of TopLu, with programmatic dependent launch when `requested` (OwnLuOptions.pdl; off: plain
+// launches) and allowed: the launch of a kernel overlaps its predecessor's drain, the kernel waiting in
+// TOP_PDL_WAIT for its results
+template <typename... KArgs, typename... Args>
+inline void pdl_launch(bool requested, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
+{
+    const bool on = pdl_allowed(requested);
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -1148,7 +1231,33 @@ std::string top_params_string(const OwnLuConfig& c)
     return std::to_string(c.top_block) + '|' + std::to_string(c.top_block_large) + '|'
          + std::to_string(c.top_large_until) + '|' + std::to_string(c.top_fuse_until);
 }
+struct TopTemplateCache {
+    std::mutex mu;
+    std::list<std::pair<TopTemplateKey, TopLu*>> entries;   // most recent first
+};
+TopTemplateCache& template_cache()
+{
+    static TopTemplateCache c;
+    return c;
+}
 }  // namespace
+
+void clear_template_cache()
+{
+    TopTemplateCache& c = template_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    for (auto& e : c.entries) delete e.second;   // the arrays a live solver shares stay alive with it
+    c.entries.clear();
+}
+
+int low_rank_templates()
+{
+    TopTemplateCache& c = template_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    int n = 0;
+    for (const auto& e : c.entries) n += e.second->has_low_rank_tables();
+    return n;
+}
 
 void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps, int max_top,
                  int split_chain, int split_items)
@@ -1156,17 +1265,35 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
     if (batch <= 0) throw std::invalid_argument("[top_lu::TopLu::init] batch must be > 0");
     const bool cache_on = cfg_.plan_cache != 0;
     plan_cache_used_ = cache_on;
-    pdl_ = cfg_.pdl != 0;
+    pdl_ = pdl_allowed(cfg_.pdl != 0);   // the applied value: off where the kernels do not wait
+    // the low-rank first steps (OwnLuOptions.low_rank): FP64 only, A_ref^-1 within its budget, J row-major
+    // (checked once the symbolic part is there). lr_reason_: why the path stays off, for the run options
+    // report (the first reason that applies)
+    lr_requested_ = !is_ref_ && cfg_.low_rank != 0;
+    lr_max_mb_ = cfg_.low_rank_max_mb;
+    const double inv_mb = static_cast<double>(plan.n) * plan.n * sizeof(cuda_real_type) / 1048576.;
+    lr_reason_ = !lr_requested_              ? "not requested"
+               : sizeof(cuda_real_type) != 8 ? "FP32 build (FP64 only)"
+               : batch < 3                   ? "fewer than 3 matrices per factorization"
+               : "";
+    if (lr_reason_.empty() && inv_mb > lr_max_mb_) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "the reference's inverse (%.0f MB) exceeds low_rank_max_mb (%g)", inv_mb,
+                      lr_max_mb_);
+        lr_reason_ = buf;
+    }
+    const bool want_lr = lr_reason_.empty();
     if (!cache_on) {
         init_symbolic(plan, max_top, split_chain, split_items);
+        if (want_lr) init_low_rank_symbolic(plan);
     } else {
         TopTemplateKey key;
         key.n = plan.n; key.nnz = plan.nnz; key.n_ent = plan.n_ent;
         key.max_top = max_top; key.split_chain = split_chain; key.split_items = split_items;
         OWN_LU_CHECK(cudaGetDevice(&key.device));
         key.env = top_params_string(cfg_);
-        static std::mutex mu;
-        static std::list<std::pair<TopTemplateKey, TopLu*>> cache;   // most recent first
+        std::mutex& mu = template_cache().mu;
+        auto& cache = template_cache().entries;
         std::lock_guard<std::mutex> lock(mu);
         auto match = [&](const TopTemplateKey& k) {   // the cheap fields first, the vectors only then
             return k.n == key.n && k.nnz == key.nnz && k.n_ent == key.n_ent && k.max_top == key.max_top
@@ -1178,10 +1305,13 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
         while (it != cache.end() && !match(it->first)) ++it;
         if (it != cache.end()) {
             cache.splice(cache.begin(), cache, it);
+            TopLu& t = *cache.front().second;
+            if (want_lr && !t.has_low_rank_tables()) t.init_low_rank_symbolic(plan);   // kept without them
             copy_symbolic_from(*cache.front().second);
             set_smem_attributes();
         } else {
             init_symbolic(plan, max_top, split_chain, split_items);
+            if (want_lr) init_low_rank_symbolic(plan);
             key.order = plan.order; key.rp = plan.rp; key.ci = plan.ci; key.a_ent = plan.a_ent;
             TopLu* t = new TopLu();
             t->copy_symbolic_from(*this);
@@ -1193,55 +1323,38 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
     stream_ = stream;
     refine_all_ = cfg_.refine_all != 0;
     alloc_batch(batch);
-    // the low-rank first steps (GPUSIM2GRID_OWN_LU_LOWRANK=1): FP64 only, J row-major, A_ref^-1 within its budget
     lr_on_ = lr_ready_ = lr_failed_ = lr_inv_ready_ = lr_f_ready_ = false;
     lr_n_fact_ = lr_seen_ = lr_taken_ = 0;
     ref_.reset();
     lr_prof_ = diag_.profile != 0;
-    lr_requested_ = !is_ref_ && cfg_.low_rank != 0;
-    // why the path stays off, for the run options report (the first reason that applies)
-    lr_reason_ = !lr_requested_                                 ? "not requested"
-               : sizeof(cuda_real_type) != 8                    ? "FP32 build (FP64 only)"
-               : batch < 3                                      ? "fewer than 3 matrices per factorization"
-               : d_jptr_.size() != static_cast<size_t>(n_) + 1 ? "J not available row-major"
-               : "";
-    if (lr_requested_ && lr_reason_.empty()) {
-        const double max_mb = cfg_.low_rank_max_mb;
-        lr_max_mb_ = max_mb;
+    if (want_lr && d_jptr_.size() != static_cast<size_t>(n_) + 1) lr_reason_ = "J not available row-major";
+    if (want_lr && lr_reason_.empty()) {
         lr_K_ = std::min(std::max(cfg_.low_rank_max_rows, 1), kLrMaxK);
         lr_min_ = std::max(cfg_.low_rank_min_matrices, 1);
-        const double inv_mb = static_cast<double>(n_) * n_ * sizeof(cuda_real_type) / 1048576.;
-        if (inv_mb > max_mb) {
-            char buf[160];
-            std::snprintf(buf, sizeof(buf), "the reference's inverse (%.0f MB) exceeds low_rank_max_mb (%g)", inv_mb, max_mb);
-            lr_reason_ = buf;
-        }
-        if (inv_mb <= max_mb) {
-            lr_on_ = true;
-            ref_ = std::make_unique<TopLu>();
-            ref_->is_ref_ = true;
-            ref_->set_config(cfg_);
-            ref_->init(plan, 1, stream, eps, max_top, split_chain, split_items);
-            // the reference's trailing block: the one a large batch uses, whatever the candidates' number
-            ref_->force_cur_ = (batch > top_nb_ && tops_[1].m_ > 0) ? 1 : 0;
-            const size_t K = static_cast<size_t>(lr_K_);
-            d_kind_.assign(B_, -1);
-            d_lr_cnt_.assign(B_ + 1, 0);
-            d_lr_rows_.assign(B_ * K, 0);
-            d_lr_piv_.assign(B_ * K, 0);
-            d_perm_.assign(B_, 0);
-            d_slot_mask_.assign(B_, 0);
-            d_lr_S_.alloc(B_ * K * K);
-            d_lr_y_.alloc(B_ * K);
-            lr_Kf_ = std::min(std::max(cfg_.low_rank_max_rhs_rows, 0), kLrMaxKf);
-            const size_t Kf = static_cast<size_t>(lr_Kf_);
-            d_lr_cntf_.assign(B_ + 1, 0);
-            d_lr_frows_.assign(B_ * std::max<size_t>(Kf, 1), 0);
-            d_lr_ncol_.assign(B_, 0);
-            d_lr_cold_.assign(B_, 0);
-            d_lr_colrow_.assign(B_ * (K + Kf), 0);
-            d_lr_coef_.alloc(B_ * (K + Kf));
-        }
+        lr_on_ = true;
+        ref_ = std::make_unique<TopLu>();
+        ref_->is_ref_ = true;
+        ref_->set_config(cfg_);
+        ref_->init(plan, 1, stream, eps, max_top, split_chain, split_items);
+        // the reference's trailing block: the one a large batch uses, whatever the candidates' number
+        ref_->force_cur_ = (batch > top_nb_ && tops_[1].m_ > 0) ? 1 : 0;
+        const size_t K = static_cast<size_t>(lr_K_);
+        d_kind_.assign(B_, -1);
+        d_lr_cnt_.assign(B_ + 1, 0);
+        d_lr_rows_.assign(B_ * K, 0);
+        d_lr_piv_.assign(B_ * K, 0);
+        d_perm_.assign(B_, 0);
+        d_slot_mask_.assign(B_, 0);
+        d_lr_S_.alloc(B_ * K * K);
+        d_lr_y_.alloc(B_ * K);
+        lr_Kf_ = std::min(std::max(cfg_.low_rank_max_rhs_rows, 0), kLrMaxKf);
+        const size_t Kf = static_cast<size_t>(lr_Kf_);
+        d_lr_cntf_.assign(B_ + 1, 0);
+        d_lr_frows_.assign(B_ * std::max<size_t>(Kf, 1), 0);
+        d_lr_ncol_.assign(B_, 0);
+        d_lr_cold_.assign(B_, 0);
+        d_lr_colrow_.assign(B_ * (K + Kf), 0);
+        d_lr_coef_.alloc(B_ * (K + Kf));
     }
 }
 
@@ -1267,16 +1380,53 @@ void TopLu::copy_symbolic_from(const TopLu& o)
     last_b_ = nullptr; last_values_ = nullptr; last_x_ = nullptr;
 }
 
+namespace {
+// Whether the fused solve kernels can run at their block size on this device / build, as
+// own_lu::BatchedLu::fused_solve_supported checks its own.
+bool fused_solve_supported()
+{
+    using T = cuda_real_type;
+    for (const void* k : {reinterpret_cast<const void*>(&lu_solve_run<T, true>),
+                          reinterpret_cast<const void*>(&lu_solve_run<T, false>),
+                          reinterpret_cast<const void*>(&lu_solve_run<T, true, true>),
+                          reinterpret_cast<const void*>(&lu_solve_run<T, false, true>)}) {
+        cudaFuncAttributes a{};
+        if (cudaFuncGetAttributes(&a, k) != cudaSuccess || a.maxThreadsPerBlock < kRunThreads) {
+            cudaGetLastError();   // a failed query leaves no sticky error
+            return false;
+        }
+    }
+    return true;
+}
+
+// Raises a kernel's dynamic shared memory limit, never lowers it: the limit is the kernel's for the whole
+// process (per device), and a live solver of a larger grid still launches with its own, larger size.
+template <typename... KArgs>
+void raise_smem_limit(void (*kernel)(KArgs...), int bytes)
+{
+    if (bytes <= 0) return;
+    static std::mutex mu;
+    static std::map<std::pair<int, const void*>, int> limit;   // (device, kernel) -> bytes
+    std::lock_guard<std::mutex> lock(mu);
+    int device = 0;
+    OWN_LU_CHECK(cudaGetDevice(&device));
+    int& cur = limit[{device, reinterpret_cast<const void*>(kernel)}];
+    if (bytes <= cur) return;
+    OWN_LU_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    cur = bytes;
+}
+}  // namespace
+
 void TopLu::set_smem_attributes() const
 {
     using T = cuda_real_type;
     const int sf = std::max(tops_[0].sf, tops_[1].sf), sw = std::max(tops_[0].sw, tops_[1].sw),
               sb = std::max(tops_[0].sb, tops_[1].sb);
-    if (sf > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_factor<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, sf));
-    if (sw > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_fwd<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, sw));
-    if (sb > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_bwd<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, sb));
-    if (sw > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_fwd<T, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, sw));
-    if (sb > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_bwd<T, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, sb));
+    raise_smem_limit(top_factor<T>, sf);
+    raise_smem_limit(top_fwd<T>, sw);
+    raise_smem_limit(top_bwd<T>, sb);
+    raise_smem_limit(top_fwd<T, true>, sw);
+    raise_smem_limit(top_bwd<T, true>, sb);
 }
 
 void TopLu::alloc_batch(int batch)
@@ -1292,13 +1442,66 @@ void TopLu::alloc_batch(int batch)
     for (Top& t : tops_) t.d_tm_.assign(static_cast<size_t>(std::max(t.n_top_, 1)) * B_, T(0));
     d_bi_.alloc(static_cast<size_t>(n_) * B_);
     d_ri_.alloc(static_cast<size_t>(n_) * B_);
-    d_amax_.assign(B_, 0ULL);
+    d_amax_.assign(B_, AmaxBits(0));
     d_xi_.alloc(static_cast<size_t>(n_) * B_);
-    d_tol_.assign(B_, T(0));
-    d_clamped_.assign(B_ + 1, 0);   // [0]: the batch's clamp total (clamped[-1] in the kernels), then one per matrix
+    d_tol_.assign(2 * static_cast<size_t>(B_), T(0));   // the clamps, then the weak cutoffs
+    // clamped pivots then weak ones, each: the batch's total ([-1] in the kernels), then one count per matrix
+    d_clamped_.assign(2 * (static_cast<size_t>(B_) + 1), 0);
     d_r_.clear();
     d_d_.clear();
     OWN_LU_CHECK(cudaDeviceSynchronize());
+}
+
+// The tables of the low-rank first steps, a function of the plan alone (kept with the pattern's template): J's own
+// rows (matrices are compared row by row: a position's row and column from its factor entry, one sampled position per
+// sampled row; left empty when the positions are not row-major), an entry's transposed one, a pivot's level.
+void TopLu::init_low_rank_symbolic(const own_lu::LuPlan& plan)
+{
+    const int n = n_;
+    const std::vector<int>&rp = plan.rp, &dp = plan.dp, &ci = plan.ci;
+    std::vector<int> erow(n_ent_), level(n, 0);
+    for (int i = 0; i < n; ++i) {
+        int mx = -1;
+        for (int e = rp[i]; e < rp[i + 1]; ++e) erow[e] = i;
+        for (int e = rp[i]; e < dp[i]; ++e) mx = std::max(mx, level[ci[e]]);
+        level[i] = mx + 1;
+    }
+    std::vector<int> jptr(n + 1, 0), jcol(nnz_), samp;
+    bool row_major = true;
+    int prev = 0;
+    for (int p = 0; p < nnz_; ++p) {
+        const int e = plan.a_ent[p];
+        const int r = plan.order[erow[e]];
+        jcol[p] = plan.order[ci[e]];
+        if (r < prev) row_major = false;
+        prev = r;
+        ++jptr[r + 1];
+    }
+    for (int i = 0; i < n; ++i) jptr[i + 1] += jptr[i];
+    if (!row_major) jptr.assign(1, 0);
+    else {
+        const int ns = std::min(64, n);
+        for (int s2 = 0; s2 < ns; ++s2) {
+            const int p = jptr[static_cast<long long>(s2) * n / ns];
+            if (p < nnz_ && (samp.empty() || samp.back() != p)) samp.push_back(p);
+        }
+    }
+    std::vector<int> tpos(n_ent_);
+    for (int i = 0; i < n; ++i)
+        for (int e = rp[i]; e < rp[i + 1]; ++e) {   // (i, j) -> (j, i): the pattern is symmetric
+            const int j = ci[e];
+            const auto b = ci.begin() + rp[j], en = ci.begin() + rp[j + 1];
+            const auto it = std::lower_bound(b, en, i);
+            if (it == en || *it != i) throw std::logic_error("[top_lu] the factors' pattern is not symmetric");
+            tpos[e] = static_cast<int>(it - ci.begin());
+        }
+    n_samp_ = static_cast<int>(samp.size());
+    n_lev_ = n ? *std::max_element(level.begin(), level.end()) + 1 : 0;
+    d_jptr_.assign(jptr.begin(), jptr.end());
+    d_jcol_.assign(jcol.begin(), jcol.end());
+    d_samp_.assign(samp.begin(), samp.end());
+    d_tpos_.assign(tpos.begin(), tpos.end());
+    d_lev_.assign(level.begin(), level.end());
 }
 
 void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_chain, int split_items)
@@ -1495,53 +1698,11 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
         up(d_ra_col_, ra_col);
     }
 
-    // J's own rows (the low-rank first steps compare matrices row by row): a position's row and column from
-    // its factor entry; one sampled position per sampled row. Left empty when the positions are not row-major.
-    {
-        std::vector<int> jptr(n + 1, 0), jcol(nnz_), samp;
-        bool row_major = true;
-        int prev = 0;
-        for (int p = 0; p < nnz_; ++p) {
-            const int e = plan.a_ent[p];
-            const int r = plan.order[erow[e]];
-            jcol[p] = plan.order[ci[e]];
-            if (r < prev) row_major = false;
-            prev = r;
-            ++jptr[r + 1];
-        }
-        for (int i = 0; i < n; ++i) jptr[i + 1] += jptr[i];
-        if (!row_major) jptr.assign(1, 0);
-        else {
-            const int ns = std::min(64, n);
-            for (int s2 = 0; s2 < ns; ++s2) {
-                const int p = jptr[static_cast<long long>(s2) * n / ns];
-                if (p < nnz_ && (samp.empty() || samp.back() != p)) samp.push_back(p);
-            }
-        }
-        n_samp_ = static_cast<int>(samp.size());
-        up(d_jptr_, jptr);
-        up(d_jcol_, jcol);
-        up(d_samp_, samp);
-    }
-    {
-        std::vector<int> tpos(n_ent_);
-        for (int i = 0; i < n; ++i)
-            for (int e = rp[i]; e < rp[i + 1]; ++e) {   // (i, j) -> (j, i): the pattern is symmetric
-                const int j = ci[e];
-                const auto b = ci.begin() + rp[j], en = ci.begin() + rp[j + 1];
-                const auto it = std::lower_bound(b, en, i);
-                if (it == en || *it != i) throw std::logic_error("[top_lu] the factors' pattern is not symmetric");
-                tpos[e] = static_cast<int>(it - ci.begin());
-            }
-        up(d_tpos_, tpos);
-        up(d_lev_, level);
-        n_lev_ = H;
-    }
-
     if (max_top == 0) max_top = cfg_.top_block;   // an explicit argument wins (0: the config's)
     const int cap_large = cfg_.top_block_large;
     top_nb_ = cfg_.top_large_until;
     fuse_nb_ = cfg_.top_fuse_until;
+    if (fuse_nb_ > 0 && !fused_solve_supported()) fuse_nb_ = 0;   // one launch per level
     max_top_used_ = max_top;
     cap_large_used_ = cap_large;
     auto build_top = [&](Top& t, int cap) {
@@ -1802,6 +1963,7 @@ void TopLu::take_diagnostics(std::vector<DiagnosticEntry>& out, const std::strin
                 add_diag(out, l, "candidates with " + std::to_string(k) + " modified rows", static_cast<double>(dg_hist_[k]));
         add_diag(out, l, "candidates solved on the reference's factors", static_cast<double>(dg_solved_ref_));
         add_diag(out, l, "candidates solved by columns", static_cast<double>(dg_by_cols_));
+        add_diag(out, l, "solves without a finite reference right-hand side", static_cast<double>(dg_no_rhs_ref_));
         for (const auto& kv : lr_phase_) add_diag(out, l, "phase: " + kv.first, kv.second.first, kv.second.second, "ms");
         if (chk_calls_ > 0) {
             add_diag(out, l, "check: worst residual, factorized lanes", chk_worst_[0], chk_calls_);
@@ -1810,7 +1972,7 @@ void TopLu::take_diagnostics(std::vector<DiagnosticEntry>& out, const std::strin
             add_diag(out, l, "check: low-rank lanes above 1e-8", static_cast<double>(chk_bad_[1]), chk_lanes_[1]);
         }
     }
-    dg_fact_ = dg_matrices_ = dg_kept_ = dg_cand_ = dg_solved_ref_ = dg_by_cols_ = 0;
+    dg_fact_ = dg_matrices_ = dg_kept_ = dg_cand_ = dg_solved_ref_ = dg_by_cols_ = dg_no_rhs_ref_ = 0;
     for (long long& h : dg_hist_) h = 0;
     lr_phase_.clear();
     chk_calls_ = 0;
@@ -1874,8 +2036,9 @@ struct LrPhase {
 
 // The reference: the entrywise majority of three matrices of the first factorization -- the first, the middle and
 // the last one: far apart in the caller's order, so unlikely to change the same rows (the first three contingencies
-// of an N-1 often trip branches of one bus) --, factorized once. A reference whose factorization clamps a pivot is
-// not the matrix the identity needs: the path stays off.
+// of an N-1 often trip branches of one bus) --, factorized once. A reference whose factorization meets a weak pivot
+// (a clamped one included) does not give the accurate solves the identity needs, and no low-rank lane is ever
+// refined: the path stays off.
 void TopLu::lr_setup_reference(const cuda_real_type* values)
 {
     using T = cuda_real_type;
@@ -1889,9 +2052,9 @@ void TopLu::lr_setup_reference(const cuda_real_type* values)
         LrPhase ph_("reference factorize", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         ref_->factorize(d_jref_.data());
     }
-    if (ref_->batch_clamp_total() != 0) {
+    if (ref_->batch_weak_total() != 0) {
         lr_failed_ = true;
-        lr_reason_ = "the reference matrix clamps a pivot";
+        lr_reason_ = "the reference matrix has a weak pivot";
         return;
     }
     lr_ready_ = true;
@@ -1966,7 +2129,7 @@ void TopLu::lr_classify(const cuda_real_type* values)
         if (lr_failed_) return;
     }
     LrPhase ph_diff("diff + capacitance", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
-    pdl_launch(pdl_, lr_diff<T>, dim3((n_ + 255) / 256, nb), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_jptr_), n_, nnz_,
+    pdl_launch(pdl_, lr_diff<T>, dim3(((n_ + 255) / 256) * nb), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_jptr_), n_, nnz_,
                K, kind, cnt, rawm(d_lr_rows_));
     pdl_launch(pdl_, lr_capacitance<T>, dim3((nb + 31) / 32), dim3(32), 0, stream_, values, d_jref_.data(), raw(d_jptr_),
                raw(d_jcol_), raw(d_inv_), d_winv_.data(), n_, nnz_, nb, K, static_cast<T>(lr_max_ratio_), kind, cnt, rawm(d_lr_rows_),
@@ -1991,8 +2154,8 @@ void TopLu::lr_classify(const cuda_real_type* values)
     lane_map_ = true;
 }
 
-// The columns mode's test and data: the reference right-hand side (the majority of the reference matrix's three
-// rows: set at the first solve) and its solution z_ref, then each candidate's rows off it. The
+// The columns mode's test and data: the reference right-hand side (lr_rhs_reference on the reference matrix's three
+// rows: set at the first solve that gives a finite one) and its solution z_ref, then each candidate's rows off it. The
 // candidates with more than lr_Kf_ of them are solved on the reference's factors: their lanes come first
 // (the candidates' lanes hold nothing yet), d_lr_cold_ keeping where each one was when compared.
 int TopLu::lr_prepare_rhs(const cuda_real_type* b)
@@ -2002,15 +2165,25 @@ int TopLu::lr_prepare_rhs(const cuda_real_type* b)
     if (!lr_f_ready_) {
         d_fref_.alloc(static_cast<size_t>(n_));
         d_zref_.alloc(static_cast<size_t>(n_));
-        pdl_launch(pdl_, lr_majority<T>, dim3(blocks_for(n_)), dim3(kThreads), 0, stream_, b + static_cast<size_t>(lr_ref_[0]) * n_,
-                   b + static_cast<size_t>(lr_ref_[1]) * n_, b + static_cast<size_t>(lr_ref_[2]) * n_, n_, d_fref_.data());
+        int* bad = rawm(d_lr_cnt_) + B_;   // scratch (lr_sample's total: zeroed before each use)
+        OWN_LU_CHECK(cudaMemsetAsync(bad, 0, sizeof(int), stream_));
+        pdl_launch(pdl_, lr_rhs_reference<T>, dim3(blocks_for(n_)), dim3(kThreads), 0, stream_, b + static_cast<size_t>(lr_ref_[0]) * n_,
+                   b + static_cast<size_t>(lr_ref_[1]) * n_, b + static_cast<size_t>(lr_ref_[2]) * n_, n_, d_fref_.data(), bad);
+        int n_bad = 0;
+        OWN_LU_CHECK(cudaMemcpyAsync(&n_bad, bad, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+        OWN_LU_CHECK(cudaStreamSynchronize(stream_));
+        if (n_bad != 0) {   // z_ref would spread them to every matrix: each one solved, another try at the next solve
+            dg_solved_ref_ += nc_;
+            ++dg_no_rhs_ref_;
+            return nc_;
+        }
         ref_->solve(d_fref_.data(), d_zref_.data());
         ref_->flush();
         lr_f_ready_ = true;
     }
     int* cntf = rawm(d_lr_cntf_);
     OWN_LU_CHECK(cudaMemsetAsync(cntf, 0, sizeof(int) * nc_, stream_));
-    pdl_launch(pdl_, lr_fdiff<T>, dim3((n_ + 255) / 256, nc_), dim3(256), 0, stream_, b, d_fref_.data(), n_, lr_Kf_,
+    pdl_launch(pdl_, lr_fdiff<T>, dim3(((n_ + 255) / 256) * nc_), dim3(256), 0, stream_, b, d_fref_.data(), n_, lr_Kf_,
                raw(d_perm_) + nreg_, cntf, rawm(d_lr_frows_));
     h_cntf_.resize(static_cast<size_t>(nc_));
     OWN_LU_CHECK(cudaMemcpyAsync(h_cntf_.data(), cntf, sizeof(int) * nc_, cudaMemcpyDeviceToHost, stream_));
@@ -2099,7 +2272,8 @@ void TopLu::factorize(const cuda_real_type* values)
     T* tol = rawm(d_tol_);
     int* clamped = rawm(d_clamped_) + 1;   // per lane; clamped[-1]: the batch's total
     OWN_LU_CHECK(cudaMemsetAsync(clamped - 1, 0, sizeof(int) * (nb_ + 1), stream_));
-    OWN_LU_CHECK(cudaMemsetAsync(rawm(d_amax_), 0, sizeof(unsigned long long) * nb_, stream_));
+    OWN_LU_CHECK(cudaMemsetAsync(clamped + B, 0, sizeof(int) * (nb_ + 1), stream_));
+    OWN_LU_CHECK(cudaMemsetAsync(rawm(d_amax_), 0, sizeof(AmaxBits) * nb_, stream_));
     cur_ = force_cur_ >= 0 ? force_cur_ : ((nb > top_nb_ && tops_[1].m_ > 0) ? 1 : 0);  // the solves that follow use the same T
     ++fact_gen_;
     last_values_ = values;
@@ -2111,7 +2285,8 @@ void TopLu::factorize(const cuda_real_type* values)
         const int tiles = (nnz_ + 31) / 32;
         dim3 grid(std::min(tiles, 1024), (nb + 31) / 32), block(32, 8);
         pdl_launch(pdl_, lu_tr_in_vals<T>, dim3(grid), dim3(block), 0, stream_, values, nnz_, B, nb, ai, rawm(d_amax_), perm);
-        pdl_launch(pdl_, lu_tol_from_max<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, raw(d_amax_), eps_, nb, tol);
+        pdl_launch(pdl_, lu_tol_from_max<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, raw(d_amax_), static_cast<T>(eps_),
+                   static_cast<T>(std::max(eps_, own_lu::weak_pivot_cutoff())), B, nb, tol);
     }
     const int* tgt = raw(d_tgt_); const int* src = raw(d_src_); const int* cptr = raw(d_cptr_);
     const int* dg = raw(d_dg_); const int* cl = raw(d_cl_); const int* cu = raw(d_cu_);
@@ -2216,19 +2391,21 @@ void TopLu::solve_core(const Top& t, cuda_real_type* xi, const int* mask, const 
 
 #undef TOP_LAUNCH_SH
 
-void TopLu::solve(const cuda_real_type* b, cuda_real_type* x) { solve_impl(b, x, nullptr, true); }
+void TopLu::solve(const cuda_real_type* b, cuda_real_type* x) { solve_impl(b, x, nullptr, LrLanes::Main); }
 
-void TopLu::solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, bool with_lowrank)
+void TopLu::solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, LrLanes lr)
 {
     using T = cuda_real_type;
     const int B = B_, nb = nb_;
     T* xi = rawm(d_xi_);
     const int* perm = lane_map_ ? raw(d_perm_) : nullptr;
     int nB = 0, nA = 0;   // the low-rank lanes: solved on the reference's factors, by columns
-    if (with_lowrank && nc_ > 0) {
+    if (lr == LrLanes::Main && nc_ > 0) {
         LrPhase ph_("solve: rhs rows", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         nB = lr_prepare_rhs(b);
         nA = nc_ - nB;
+    } else if (lr == LrLanes::Solved) {
+        nB = nc_;
     }
     const int nin = nreg_ + nB;   // the lanes whose right-hand side is solved on
     if (nin > 0) {
@@ -2268,15 +2445,15 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
     using T = cuda_real_type;
     if (diag_.low_rank_check && lr_on_ && out_pending_ && x == last_x_ && b == last_b_) {   // diagnostic: every matrix's residual
         flush();
-        thrust::device_vector<double> d_out(2 * static_cast<size_t>(nb_));
+        thrust::device_vector<T> d_out(2 * static_cast<size_t>(nb_));
         pdl_launch(pdl_, lr_dbg_residual<T>, dim3(nb_), dim3(256), 0, stream_, values, indptr, indices, n_, nnz_, b, x, rawm(d_out));
         OWN_LU_CHECK(cudaStreamSynchronize(stream_));
-        std::vector<double> h(2 * static_cast<size_t>(nb_));
-        OWN_LU_CHECK(cudaMemcpy(h.data(), rawm(d_out), sizeof(double) * h.size(), cudaMemcpyDeviceToHost));
+        std::vector<T> h(2 * static_cast<size_t>(nb_));
+        OWN_LU_CHECK(cudaMemcpy(h.data(), rawm(d_out), sizeof(T) * h.size(), cudaMemcpyDeviceToHost));
         ++chk_calls_;
         for (int m = 0; m < nb_; ++m) {
             const int lr = lane_map_ && h_kind_[static_cast<size_t>(m)] >= 0 ? 1 : 0;
-            const double rel = h[2 * m] / std::max(h[2 * m + 1], 1e-300);
+            const double rel = static_cast<double>(h[2 * m]) / std::max(static_cast<double>(h[2 * m + 1]), 1e-300);
             ++chk_lanes_[lr];
             if (!(rel <= chk_worst_[lr])) chk_worst_[lr] = rel;
             if (!(rel <= 1e-8)) ++chk_bad_[lr];
@@ -2285,16 +2462,18 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
     if (steps <= 0) { flush(); return; }
     if (static_cast<const void*>(x) == static_cast<const void*>(b))
         throw std::invalid_argument("top_lu::TopLu::refine: x aliases b");
-    // Nothing clamped anywhere in the batch (the usual case): nothing to refine, and not even the masked
-    // correction's launch chain (~160 nearly empty kernels a round) -- one 4-byte read of the batch's clamp
-    // total, after a host sync the round needs soon anyway. The low-rank lanes are never refined (nothing of
-    // theirs was factorized, hence clamped).
-    if (nreg_ == 0 || (!refine_all_ && batch_clamp_total() == 0)) { flush(); return; }
+    // No weak pivot anywhere in the batch (the usual case): nothing to refine, and not even the masked
+    // correction's launch chain (~160 nearly empty kernels a round) -- one 4-byte read of the batch's weak
+    // total, after a host sync the round needs soon anyway. The low-rank lanes have no weak pivot (nothing of
+    // theirs was factorized, and the reference has none): only refine_all_ refines them.
+    const bool refine_lr = refine_all_ && nc_ > 0;
+    if (!refine_all_ && (nreg_ == 0 || batch_weak_total() == 0)) { flush(); return; }
     const int B = B_, nb = nreg_;
     const long long mi = static_cast<long long>(n_) * nb;
-    // only the lanes whose factorization clamped a pivot (the others' x is left as solve() gave it)
-    const int* mask = refine_all_ ? nullptr : raw(d_clamped_) + 1;
-    if (interleaved_ok_ && b == last_b_ && x == last_x_ && values == last_values_) {
+    // only the lanes whose factorization met a weak pivot (the others' x is left as solve() gave it)
+    const int* mask = refine_all_ ? nullptr : raw(d_clamped_) + B_ + 2;
+    if (!refine_lr && interleaved_ok_ && b == last_b_ && x == last_x_ && values == last_values_) {
+        // (the interleaved copy of A holds the factorized lanes alone)
         // in the interleaved layout: r = b - A x on the copy of A the factorization transposed, the correction
         // solved in place, x + d written back by the last transpose
         T* xi = rawm(d_xi_);
@@ -2317,13 +2496,13 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
     }
     const long long mm = static_cast<long long>(n_) * nb_;
     const int* smask = mask;   // by matrix: the lanes' through the map
-    if (lane_map_) {
+    if (lane_map_ && !refine_lr) {
         pdl_launch(pdl_, lr_slot_mask, dim3((nb_ + 255) / 256), dim3(256), 0, stream_, raw(d_perm_), mask, nreg_, nb_, rawm(d_slot_mask_));
         smask = raw(d_slot_mask_);
     }
     for (int s = 0; s < steps; ++s) {
         pdl_launch(pdl_, lu_residual<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, values, indptr, indices, n_, nnz_, nb_, b, x, rawm(d_r_), smask);
-        solve_impl(rawm(d_r_), rawm(d_d_), mask, false);
+        solve_impl(rawm(d_r_), rawm(d_d_), mask, refine_lr ? LrLanes::Solved : LrLanes::None);
         flush();
         pdl_launch(pdl_, lu_axpy<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, mm, n_, raw(d_d_), x, smask);
     }
@@ -2338,10 +2517,19 @@ void TopLu::flush()
     OWN_LU_CHECK(cudaGetLastError());
 }
 
-int TopLu::batch_clamp_total() const
+std::pair<bool, bool> pdl_probe()
+{
+    thrust::device_vector<int> out(1, -1);
+    pdl_waits_kernel<<<1, 1>>>(rawm(out));
+    OWN_LU_CHECK(cudaGetLastError());
+    OWN_LU_CHECK(cudaDeviceSynchronize());
+    return {pdl_allowed(true), out[0] == 1};
+}
+
+int TopLu::batch_weak_total() const
 {
     int total = 0;
-    OWN_LU_CHECK(cudaMemcpyAsync(&total, raw(d_clamped_), sizeof(int), cudaMemcpyDeviceToHost, stream_));
+    OWN_LU_CHECK(cudaMemcpyAsync(&total, raw(d_clamped_) + B_ + 1, sizeof(int), cudaMemcpyDeviceToHost, stream_));
     OWN_LU_CHECK(cudaStreamSynchronize(stream_));
     return total;
 }

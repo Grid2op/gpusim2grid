@@ -33,11 +33,31 @@ Change Log
   counts every run; ``diagnostics=Diagnostics(...)`` for the costly ones (pivot counts, profiles, J dump).
 - [BREAKING] Nothing is printed on stderr any more (``OC_PROFILE``, the own LU lines): it is in ``diagnostic_data()``.
   ``GPUSIM2GRID_*_STATS`` do nothing; the diagnostic variables are parsed strictly, like the solver ones.
+- [IMPROVED] own_lu_top: the index tables of ``GPUSIM2GRID_OWN_LU_LOWRANK`` are built only where it is on
+  (case9241pegase, a new pattern: setup 46.5 -> 44 ms without it).
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: ``GPUSIM2GRID_OWN_LU_IR=all`` refines the low-rank rows too.
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a batch of more than 65535 rows no longer fails ("invalid
+  configuration argument").
+- [FIXED] own_lu_top: ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` refuses the strategy ``direct_refactor_every_n`` (``ValueError``):
+  its solves mixed two Jacobians, V off by up to 6e-3 pu.
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a bad value (NaN, infinite, absurd) in one row no longer spreads
+  to every row of the batch, nor to the next runs: it never sets the reference right-hand side.
 - [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not
   factorized, its step is one reference factorization corrected by the Woodbury identity (its J is the base
   case's but for a few rows). Results to rounding. PtFige N-1: 0.292 -> 0.255 s.
 - [FIXED] Prototype own_lu_top: a factor entry with neither a value in J nor a contribution was never written,
   and read by the backward solve from factors that are not zero-filled.
+- [FIXED] own_lu_top: ``GPUSIM2GRID_TOP_LU_FUSE_NB`` is ignored where the fused solve kernels cannot run at their block
+  size, as ``GPUSIM2GRID_OWN_LU_FUSE`` is.
+- [FIXED] own_lu_top: no FP64 arithmetic left in an FP32 build's factorization (the pivot cutoffs' maximum).
+- [ADDED] ``gpusim2grid.clear_solver_cache()``: frees what ``linear_solver='own_lu'`` keeps per Jacobian pattern after
+  its sessions are gone (device memory with own_lu_top).
+- [FIXED] ``linear_solver='own_lu'``: ``ir_n_steps`` also refines a matrix with a pivot below 1e-10 of max|J| that was
+  not clamped (or with the clamp off), whose solution it left spoilt.
+- [FIXED] own_lu_top: programmatic dependent launch only when the kernels were compiled for sm_90 or later. A build
+  for older GPUs has no in-kernel wait: on a newer GPU it could read unfinished factors.
+- [FIXED] own_lu_top: building a solver on a smaller grid no longer makes the next run of a larger one fail
+  ("invalid argument"): the shared memory limit of the kernels is only ever raised.
 - [IMPROVED] ``outer_loops_backend='device'``: DistributedSlack's distribute() run by the slot's whole block (the
   ``redistribute_slack`` share by the row's warp), the ordered sums on one thread (bit-identical). PtFige N-1: 0.294 -> 0.293 s.
 - [IMPROVED] Batch Newton: the residual norm and the step limiter's max|dx| taken on the integer pipe (bit
@@ -46,6 +66,8 @@ Change Log
   of two. PtFige N-1: 0.298 -> 0.297 s.
 - [IMPROVED] Newton angle update (FP64): a step of at most 0.25 rad by its Taylor series (below half an ulp), larger
   ones by ``sincos``; V to rounding. PtFige N-1: 0.300 -> 0.298 s.
+- [IMPROVED] own_lu_top: the symbolic arrays shared with the pattern's template instead of copied per driver, the
+  factors no longer zero-filled. PtFige N-1: 0.303 -> 0.300 s.
 - [IMPROVED] Batch power flows: the fused SpMV + mismatch kernel takes its buses sorted by Ybus row length
   with a per-slot Ybus too (contingency analysis, scenario sweep); same results. PtFige N-1: 0.308 -> 0.303 s.
 - [IMPROVED] ``linear_solver='own_lu'``: ``ir_n_steps`` refines only the matrices whose factorization clamped a
@@ -69,6 +91,10 @@ Change Log
   (PtFige N-1: 0.518 -> 0.514 s; ``GPUSIM2GRID_TOP_LU_PDL=0``: off).
 - [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_TOP=1``: own_lu with its trailing elimination levels in shared memory
   (``src/_cpp/fused_lu/``; PtFige N-1 with outer loops 0.597 -> 0.517 s). Experimental, not tested in the suite yet.
+- [ADDED] ``ScenarioSweepGPU.set_line_parameters`` / ``set_trafo_parameters`` (lightsim2grid PR #303): per-row
+  r, x, h, ratio, shift; Ybus patched by value (one analysis), flows and current check at the row's block.
+- [ADDED] ``ScenarioSweepGPU.set_gen_slack_weights`` / ``set_storage_slack_weights`` (lightsim2grid PR #303):
+  per-row slack weights, followed by the solve, ``redistribute_slack``, the active-power check and outer loops.
 - [FIXED] ``outer_loops_backend``: the host outer-loop model is compiled without FMA contraction, like the device
   one, so a borderline decision goes the same way on both on a ``-march=native`` build.
 - [FIXED] ``outer_loops_backend='device'`` with ``redistribute_slack``: a row's lost power is shared on the GPU

@@ -326,19 +326,38 @@ LuPlan build_lu_plan(int n, const std::vector<int>& indptr, const std::vector<in
     return P;
 }
 
+namespace {
+struct CachedPlan {
+    int n;
+    std::vector<int> indptr, indices, order;
+    std::shared_ptr<const LuPlan> plan;
+};
+struct PlanCache {
+    std::mutex mu;
+    std::list<CachedPlan> entries;   // most recent first
+};
+PlanCache& plan_cache()
+{
+    static PlanCache c;
+    return c;
+}
+}  // namespace
+
+void clear_plan_cache()
+{
+    PlanCache& c = plan_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    c.entries.clear();
+}
+
 std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
                                                    const std::vector<int>& indices,
                                                    const std::vector<int>& order,
                                                    bool use_cache)
 {
     if (!use_cache) return std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
-    struct Entry {
-        int n;
-        std::vector<int> indptr, indices, order;
-        std::shared_ptr<const LuPlan> plan;
-    };
-    static std::mutex mu;
-    static std::list<Entry> cache;   // most recent first
+    std::mutex& mu = plan_cache().mu;
+    std::list<CachedPlan>& cache = plan_cache().entries;
     constexpr size_t kKeep = 4;
     {
         std::lock_guard<std::mutex> lock(mu);
@@ -350,7 +369,7 @@ std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>
     }
     auto plan = std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
     std::lock_guard<std::mutex> lock(mu);
-    cache.push_front(Entry{n, indptr, indices, order, plan});
+    cache.push_front(CachedPlan{n, indptr, indices, order, plan});
     if (cache.size() > kKeep) cache.pop_back();
     return plan;
 }
