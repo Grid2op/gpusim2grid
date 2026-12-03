@@ -76,8 +76,11 @@ def test_clear_solver_cache_gives_the_device_memory_back():
         A = sp.coo_matrix((np.ones(3 * n), (rng.integers(0, n, 3 * n), rng.integers(0, n, 3 * n))), shape=(n, n))
         A = (A + A.T + sp.diags([40.] * n)).tocsr()
         A.sort_indices()
+        cfg = _cpp.OwnLuConfig()
+        cfg.top = 1   # the raw benchmark reads no variable
         r = _cpp.benchmark_cudss_batch_raw(n, A.indptr.tolist(), A.indices.tolist(), A.data.tolist(), 4,
-                                           n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu)
+                                           n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu,
+                                           own_lu_config=cfg)
         assert r.n_nonfinite_slots == 0
 
     def free_mb():

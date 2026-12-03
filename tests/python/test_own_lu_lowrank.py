@@ -304,9 +304,9 @@ def test_new_injections_on_a_reused_driver(case118, monkeypatch):
         _check_healthy_rows(_run(sweep, case118, *pq), ref, ())
 
 
-@pytest.mark.parametrize("tail_max_groups", [0, 16], ids=["no_tail", "tail"])
+@pytest.mark.parametrize("tail", [False, True], ids=["no_tail", "tail"])
 @pytest.mark.parametrize("batch_size", [8, 60])
-def test_continuous_schedule(case118, monkeypatch, tail_max_groups, batch_size):
+def test_continuous_schedule(case118, monkeypatch, tail, batch_size):
     """Slots refilled while others go on (both kinds of rows in a factorization), and the tail's active prefix."""
     from gpusim2grid import ContingencyAnalysisGPU
     n_br = len(case118.get_lines()) + len(case118.get_trafos())
@@ -317,7 +317,7 @@ def test_continuous_schedule(case118, monkeypatch, tail_max_groups, batch_size):
             monkeypatch.setenv(LOWRANK + "_MIN", "1")
         ca = ContingencyAnalysisGPU(case118, precision="fp64", nb_iter=10, scheduling="continuous",
                                     handle_disconnected_grid=True, linear_solver="own_lu")
-        ca.tail_max_groups = tail_max_groups
+        ca.own_lu_tail = {"enabled": tail}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=batch_size)
         out[name] = (np.asarray(ca.get_row_status()).copy(), np.asarray(ca.get_row_iterations()).copy(),
