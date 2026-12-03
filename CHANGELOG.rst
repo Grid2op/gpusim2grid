@@ -3,6 +3,20 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [IMPROVED] own_lu_top: the index tables of ``GPUSIM2GRID_OWN_LU_LOWRANK`` are built only where it is on
+  (case9241pegase, a new pattern: setup 46.5 -> 44 ms without it).
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: ``GPUSIM2GRID_OWN_LU_IR=all`` refines the low-rank rows too.
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a batch of more than 65535 rows no longer fails ("invalid
+  configuration argument").
+- [FIXED] own_lu_top: ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` refuses the strategy ``direct_refactor_every_n`` (``ValueError``):
+  its solves mixed two Jacobians, V off by up to 6e-3 pu.
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a bad value (NaN, infinite, absurd) in one row no longer spreads
+  to every row of the batch, nor to the next runs: it never sets the reference right-hand side.
+- [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not
+  factorized, its step is one reference factorization corrected by the Woodbury identity (its J is the base
+  case's but for a few rows). Results to rounding. PtFige N-1: 0.292 -> 0.255 s.
+- [FIXED] Prototype own_lu_top: a factor entry with neither a value in J nor a contribution was never written,
+  and read by the backward solve from factors that are not zero-filled.
 - [FIXED] own_lu_top: ``GPUSIM2GRID_TOP_LU_FUSE_NB`` is ignored where the fused solve kernels cannot run at their block
   size, as ``GPUSIM2GRID_OWN_LU_FUSE`` is.
 - [FIXED] own_lu_top: no FP64 arithmetic left in an FP32 build's factorization (the pivot cutoffs' maximum).

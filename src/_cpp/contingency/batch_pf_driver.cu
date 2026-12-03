@@ -165,6 +165,8 @@ BatchPfDriver<BatchSource>::BatchPfDriver(
     // Pin this driver's stream and allocations to the same device as base.
     CHK_CUDA_BPF(cudaSetDevice(base.device_id_));
 
+    check_low_rank_strategy(linear_solver, strategy_type);
+
     // The continuous schedule's refusals, before any allocation / ANALYSIS.
     if (scheduling_ == BatchScheduling::Continuous) {
         check_continuous_scheduling(strategy_type, nb_iter_, nb_iter_per_round_, tol_);
