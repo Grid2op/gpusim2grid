@@ -23,7 +23,7 @@
 //     in shared memory, a barrier per column.
 // On PtFige's J the trailing ~100 pivots each sit alone on their level: ~400 of
 // the ~766 dependent launches of a factorization + solve + refinement step.
-// Prototype (untracked): kernels copied from own_lu/batched_lu.cu.
+// Prototype: kernels copied from own_lu/batched_lu.cu.
 // =============================================================================
 
 #ifndef GPUSIM2GRID_FUSED_LU_TOP_LU_CUH
