@@ -892,6 +892,22 @@ void TopLu::copy_symbolic_from(const TopLu& o)
 }
 
 namespace {
+// Whether the fused solve kernels can run at their block size on this device / build, as
+// own_lu::BatchedLu::fused_solve_supported checks its own.
+bool fused_solve_supported()
+{
+    using T = cuda_real_type;
+    for (const void* k : {reinterpret_cast<const void*>(&lu_solve_run<T, true>),
+                          reinterpret_cast<const void*>(&lu_solve_run<T, false>)}) {
+        cudaFuncAttributes a{};
+        if (cudaFuncGetAttributes(&a, k) != cudaSuccess || a.maxThreadsPerBlock < kRunThreads) {
+            cudaGetLastError();   // a failed query leaves no sticky error
+            return false;
+        }
+    }
+    return true;
+}
+
 // Raises a kernel's dynamic shared memory limit, never lowers it: the limit is the kernel's for the whole
 // process (per device), and a live solver of a larger grid still launches with its own, larger size.
 template <typename... KArgs>
@@ -1138,6 +1154,7 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
     if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_M_LARGE")) cap_large = std::atoi(e);
     if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_NB")) top_nb_ = std::atoi(e);
     if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_FUSE_NB")) fuse_nb_ = std::atoi(e);
+    if (fuse_nb_ > 0 && !fused_solve_supported()) fuse_nb_ = 0;   // one launch per level
     auto build_top = [&](Top& t, int cap) {
         // T: the pivots of level >= L0, L0 the lowest level whose T x T (stored sparsely: its pattern's entries) and the
         // T solves' lists fit one block's shared memory

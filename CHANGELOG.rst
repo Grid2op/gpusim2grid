@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] own_lu_top: ``GPUSIM2GRID_TOP_LU_FUSE_NB`` is ignored where the fused solve kernels cannot run at their block
+  size, as ``GPUSIM2GRID_OWN_LU_FUSE`` is.
 - [FIXED] own_lu_top: no FP64 arithmetic left in an FP32 build's factorization (the pivot cutoffs' maximum).
 - [ADDED] ``gpusim2grid.clear_solver_cache()``: frees what ``linear_solver='own_lu'`` keeps per Jacobian pattern after
   its sessions are gone (device memory with own_lu_top).
