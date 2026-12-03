@@ -787,11 +787,15 @@ def resolve(name: str, environ: Mapping[str, str], argument: Any = None,
         raw = environ[s.env]
         python_resolved = s.group in ("solver", "timing", "diagnostic")
         if not (python_resolved and raw.strip() == ""):      # empty: not set
+            label = f"{s.env}={raw}"
             try:
                 value = s.parse(raw) if s.parse else raw
             except ValueError as e:
-                raise ValueError(f"{s.env}={raw!r}: {e}") from None
-            candidates.append(("env_var", value, f"{s.env}={raw}"))
+                if not candidates:       # the variable is the value used: a malformed one is refused
+                    raise ValueError(f"{s.env}={raw!r}: {e}") from None
+                # overridden, so never used: listed, not refused
+                value, label = None, f"{label} (malformed, ignored: {e})"
+            candidates.append(("env_var", value, label))
     if not candidates:
         return Resolved(s.default_value(), "default")
     origin, value, _ = candidates[0]
@@ -1191,6 +1195,9 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                     warnings.append(f"{s.name} is given but has no effect: {why}")
         if r.origin == "env_var" and not e.note:
             e.note = f"{s.env}={environ[s.env]}"
+        for o in r.overridden:
+            if o.startswith("env_var ") and "(malformed, ignored" in o:
+                warnings.append(f"{o[len('env_var '):]}: overridden by the {r.origin.replace('_', ' ')}")
         entries.append(e)
 
     known = known_env_names()

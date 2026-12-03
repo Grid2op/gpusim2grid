@@ -114,8 +114,10 @@ warnings:
   variable with no effect on this run (an own LU variable with `linear_solver="cudss"`, a
   low-rank parameter with the path off, a TopLu parameter without `top`). They are listed in
   the report, not raised: a stale variable must not break a run.
-- **Malformed values raise.** `GPUSIM2GRID_OWN_LU_LOWRANK_K=abc` is a `ValueError` naming the
-  variable, instead of `atoi`'s 0.
+- **Malformed values raise** -- where they would be used. `GPUSIM2GRID_OWN_LU_LOWRANK_K=abc`
+  is a `ValueError` naming the variable, instead of `atoi`'s 0. A variable an argument or a
+  process default overrides is never parsed for the run: a malformed one is listed as
+  overridden (`malformed, ignored`) and warned about, not raised.
 
 ### `OwnLuOptions`
 

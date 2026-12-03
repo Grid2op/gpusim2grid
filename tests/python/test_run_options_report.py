@@ -153,6 +153,26 @@ def test_precedence_and_overridden():
     assert (r.value, r.origin, r.overridden) == (False, "process_default", ["env_var GPUSIM2GRID_OWN_LU_TOP=1"])
 
 
+def test_an_overridden_malformed_variable_is_not_parsed():
+    """The argument (or the process default) wins: a variable it overrides is never used, so
+    a malformed one must not refuse the run -- it is listed as overridden and ignored."""
+    env = {"GPUSIM2GRID_OWN_LU_LOWRANK_K": "0"}
+    r = opt.resolve("own_lu.low_rank_max_rows", env, argument=8)
+    assert (r.value, r.origin) == (8, "argument")
+    assert len(r.overridden) == 1 and r.overridden[0].startswith("env_var GPUSIM2GRID_OWN_LU_LOWRANK_K=0 (malformed")
+    r = opt.resolve("own_lu.low_rank_max_rows", env, process_default=6)
+    assert (r.value, r.origin) == (6, "process_default")
+    cfg = opt.resolve_own_lu_config(opt.OwnLuOptions(low_rank_max_rows=8), env)
+    assert cfg.low_rank_max_rows == 8
+    rep = build_report(RunContext(Resolved("own_lu", "argument"), _applied(valid=False),
+                                  arguments=opt.own_lu_arguments(opt.OwnLuOptions(low_rank_max_rows=8))),
+                       environ=env)
+    k = rep["own_lu.low_rank_max_rows"]
+    assert (k.value, k.origin) == ("8", "argument")
+    assert any("GPUSIM2GRID_OWN_LU_LOWRANK_K" in w and "ignored" in w for w in rep.warnings), rep.warnings
+    assert not any("a run refuses it" in w for w in rep.warnings)
+
+
 # --------------------------------------------------------------------------- report
 def _applied(**kw):
     """A stand-in for _gpusim2grid.LinearSolverApplied."""
