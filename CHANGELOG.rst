@@ -1,7 +1,7 @@
 Change Log
 ===========
 
-[0.3.1] (unreleased)
+[0.4.0] (unreleased)
 --------------------
 - [ADDED] ``effective_options()`` on the batch facades and ``BatchPowerFlow``, also in ``timings.to_dict()["options"]``:
   per run, each option's value, its origin (argument / env_var / default) and what the solver applied, and warnings
