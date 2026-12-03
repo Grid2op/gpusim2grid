@@ -65,6 +65,7 @@ public:
     void init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps, int max_top = 0,
               int split_chain = 16, int split_items = 256);
     void factorize(const cuda_real_type* values);
+    bool has_low_rank_tables() const { return !d_lev_.empty(); }
     // x is written by the refine() that follows (always: CudssBatchSolver calls both, steps may be 0) or by
     // flush(): until then it holds the previous values
     void solve(const cuda_real_type* b, cuda_real_type* x);
@@ -234,6 +235,7 @@ private:
     // same plan instead of rebuilt (~10 ms of host work + ~100 uploads on PtFige, at every driver
     // build): copy_symbolic_from copies every member init_symbolic sets, and nothing else.
     void init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_chain, int split_items);
+    void init_low_rank_symbolic(const own_lu::LuPlan& plan);   // after it, where the low-rank path is on
     void alloc_batch(int batch);
     void copy_symbolic_from(const TopLu& o);
     void set_smem_attributes() const;

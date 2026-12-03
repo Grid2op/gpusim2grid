@@ -1253,16 +1253,31 @@ void clear_template_cache()
     c.entries.clear();
 }
 
+int low_rank_templates()
+{
+    TopTemplateCache& c = template_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    int n = 0;
+    for (const auto& e : c.entries) n += e.second->has_low_rank_tables();
+    return n;
+}
+
 void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps, int max_top,
                  int split_chain, int split_items)
 {
     if (batch <= 0) throw std::invalid_argument("[top_lu::TopLu::init] batch must be > 0");
+    // the low-rank first steps (GPUSIM2GRID_OWN_LU_LOWRANK=1): FP64 only, A_ref^-1 within its budget
+    double max_mb = 4096.;
+    if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB")) max_mb = std::atof(e);
+    const bool want_lr = !is_ref_ && env_on("GPUSIM2GRID_OWN_LU_LOWRANK") && sizeof(cuda_real_type) == 8 && batch >= 3
+        && static_cast<double>(plan.n) * plan.n * sizeof(cuda_real_type) <= max_mb * 1048576.;
     static const bool cache_on = [] {
         const char* e = std::getenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE");
         return !(e && e[0] == '0');
     }();
     if (!cache_on) {
         init_symbolic(plan, max_top, split_chain, split_items);
+        if (want_lr) init_low_rank_symbolic(plan);
     } else {
         TopTemplateKey key;
         key.n = plan.n; key.nnz = plan.nnz; key.n_ent = plan.n_ent;
@@ -1282,10 +1297,13 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
         while (it != cache.end() && !match(it->first)) ++it;
         if (it != cache.end()) {
             cache.splice(cache.begin(), cache, it);
+            TopLu& t = *cache.front().second;
+            if (want_lr && !t.has_low_rank_tables()) t.init_low_rank_symbolic(plan);   // kept without them
             copy_symbolic_from(*cache.front().second);
             set_smem_attributes();
         } else {
             init_symbolic(plan, max_top, split_chain, split_items);
+            if (want_lr) init_low_rank_symbolic(plan);
             key.order = plan.order; key.rp = plan.rp; key.ci = plan.ci; key.a_ent = plan.a_ent;
             TopLu* t = new TopLu();
             t->copy_symbolic_from(*this);
@@ -1297,41 +1315,35 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
     stream_ = stream;
     refine_all_ = own_lu::own_lu_refine_all();
     alloc_batch(batch);
-    // the low-rank first steps (GPUSIM2GRID_OWN_LU_LOWRANK=1): FP64 only, J row-major, A_ref^-1 within its budget
     lr_on_ = lr_ready_ = lr_failed_ = lr_inv_ready_ = lr_f_ready_ = false;
     ref_.reset();
-    if (!is_ref_ && env_on("GPUSIM2GRID_OWN_LU_LOWRANK") && sizeof(cuda_real_type) == 8 && batch >= 3
-        && d_jptr_.size() == static_cast<size_t>(n_) + 1) {
-        double max_mb = 4096.;
-        if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB")) max_mb = std::atof(e);
+    if (want_lr && d_jptr_.size() == static_cast<size_t>(n_) + 1) {   // J row-major
         if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_K")) lr_K_ = std::min(std::max(std::atoi(e), 1), kLrMaxK);
         if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_MIN")) lr_min_ = std::max(std::atoi(e), 1);
         lr_stats_ = env_on("GPUSIM2GRID_OWN_LU_LOWRANK_STATS");
-        if (static_cast<double>(n_) * n_ * sizeof(cuda_real_type) <= max_mb * 1048576.) {
-            lr_on_ = true;
-            ref_ = std::make_unique<TopLu>();
-            ref_->is_ref_ = true;
-            ref_->init(plan, 1, stream, eps, max_top, split_chain, split_items);
-            // the reference's trailing block: the one a large batch uses, whatever the candidates' number
-            ref_->force_cur_ = (batch > top_nb_ && tops_[1].m_ > 0) ? 1 : 0;
-            const size_t K = static_cast<size_t>(lr_K_);
-            d_kind_.assign(B_, -1);
-            d_lr_cnt_.assign(B_ + 1, 0);
-            d_lr_rows_.assign(B_ * K, 0);
-            d_lr_piv_.assign(B_ * K, 0);
-            d_perm_.assign(B_, 0);
-            d_slot_mask_.assign(B_, 0);
-            d_lr_S_.alloc(B_ * K * K);
-            d_lr_y_.alloc(B_ * K);
-            if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_KF")) lr_Kf_ = std::min(std::max(std::atoi(e), 0), kLrMaxKf);
-            const size_t Kf = static_cast<size_t>(lr_Kf_);
-            d_lr_cntf_.assign(B_ + 1, 0);
-            d_lr_frows_.assign(B_ * std::max<size_t>(Kf, 1), 0);
-            d_lr_ncol_.assign(B_, 0);
-            d_lr_cold_.assign(B_, 0);
-            d_lr_colrow_.assign(B_ * (K + Kf), 0);
-            d_lr_coef_.alloc(B_ * (K + Kf));
-        }
+        lr_on_ = true;
+        ref_ = std::make_unique<TopLu>();
+        ref_->is_ref_ = true;
+        ref_->init(plan, 1, stream, eps, max_top, split_chain, split_items);
+        // the reference's trailing block: the one a large batch uses, whatever the candidates' number
+        ref_->force_cur_ = (batch > top_nb_ && tops_[1].m_ > 0) ? 1 : 0;
+        const size_t K = static_cast<size_t>(lr_K_);
+        d_kind_.assign(B_, -1);
+        d_lr_cnt_.assign(B_ + 1, 0);
+        d_lr_rows_.assign(B_ * K, 0);
+        d_lr_piv_.assign(B_ * K, 0);
+        d_perm_.assign(B_, 0);
+        d_slot_mask_.assign(B_, 0);
+        d_lr_S_.alloc(B_ * K * K);
+        d_lr_y_.alloc(B_ * K);
+        if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_KF")) lr_Kf_ = std::min(std::max(std::atoi(e), 0), kLrMaxKf);
+        const size_t Kf = static_cast<size_t>(lr_Kf_);
+        d_lr_cntf_.assign(B_ + 1, 0);
+        d_lr_frows_.assign(B_ * std::max<size_t>(Kf, 1), 0);
+        d_lr_ncol_.assign(B_, 0);
+        d_lr_cold_.assign(B_, 0);
+        d_lr_colrow_.assign(B_ * (K + Kf), 0);
+        d_lr_coef_.alloc(B_ * (K + Kf));
     }
 }
 
@@ -1426,6 +1438,58 @@ void TopLu::alloc_batch(int batch)
     d_r_.clear();
     d_d_.clear();
     OWN_LU_CHECK(cudaDeviceSynchronize());
+}
+
+// The tables of the low-rank first steps, a function of the plan alone (kept with the pattern's template): J's own
+// rows (matrices are compared row by row: a position's row and column from its factor entry, one sampled position per
+// sampled row; left empty when the positions are not row-major), an entry's transposed one, a pivot's level.
+void TopLu::init_low_rank_symbolic(const own_lu::LuPlan& plan)
+{
+    const int n = n_;
+    const std::vector<int>&rp = plan.rp, &dp = plan.dp, &ci = plan.ci;
+    std::vector<int> erow(n_ent_), level(n, 0);
+    for (int i = 0; i < n; ++i) {
+        int mx = -1;
+        for (int e = rp[i]; e < rp[i + 1]; ++e) erow[e] = i;
+        for (int e = rp[i]; e < dp[i]; ++e) mx = std::max(mx, level[ci[e]]);
+        level[i] = mx + 1;
+    }
+    std::vector<int> jptr(n + 1, 0), jcol(nnz_), samp;
+    bool row_major = true;
+    int prev = 0;
+    for (int p = 0; p < nnz_; ++p) {
+        const int e = plan.a_ent[p];
+        const int r = plan.order[erow[e]];
+        jcol[p] = plan.order[ci[e]];
+        if (r < prev) row_major = false;
+        prev = r;
+        ++jptr[r + 1];
+    }
+    for (int i = 0; i < n; ++i) jptr[i + 1] += jptr[i];
+    if (!row_major) jptr.assign(1, 0);
+    else {
+        const int ns = std::min(64, n);
+        for (int s2 = 0; s2 < ns; ++s2) {
+            const int p = jptr[static_cast<long long>(s2) * n / ns];
+            if (p < nnz_ && (samp.empty() || samp.back() != p)) samp.push_back(p);
+        }
+    }
+    std::vector<int> tpos(n_ent_);
+    for (int i = 0; i < n; ++i)
+        for (int e = rp[i]; e < rp[i + 1]; ++e) {   // (i, j) -> (j, i): the pattern is symmetric
+            const int j = ci[e];
+            const auto b = ci.begin() + rp[j], en = ci.begin() + rp[j + 1];
+            const auto it = std::lower_bound(b, en, i);
+            if (it == en || *it != i) throw std::logic_error("[top_lu] the factors' pattern is not symmetric");
+            tpos[e] = static_cast<int>(it - ci.begin());
+        }
+    n_samp_ = static_cast<int>(samp.size());
+    n_lev_ = n ? *std::max_element(level.begin(), level.end()) + 1 : 0;
+    d_jptr_.assign(jptr.begin(), jptr.end());
+    d_jcol_.assign(jcol.begin(), jcol.end());
+    d_samp_.assign(samp.begin(), samp.end());
+    d_tpos_.assign(tpos.begin(), tpos.end());
+    d_lev_.assign(level.begin(), level.end());
 }
 
 void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_chain, int split_items)
@@ -1620,49 +1684,6 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
         up(d_ra_ptr_, ra_ptr);
         up(d_ra_p_, ra_p);
         up(d_ra_col_, ra_col);
-    }
-
-    // J's own rows (the low-rank first steps compare matrices row by row): a position's row and column from
-    // its factor entry; one sampled position per sampled row. Left empty when the positions are not row-major.
-    {
-        std::vector<int> jptr(n + 1, 0), jcol(nnz_), samp;
-        bool row_major = true;
-        int prev = 0;
-        for (int p = 0; p < nnz_; ++p) {
-            const int e = plan.a_ent[p];
-            const int r = plan.order[erow[e]];
-            jcol[p] = plan.order[ci[e]];
-            if (r < prev) row_major = false;
-            prev = r;
-            ++jptr[r + 1];
-        }
-        for (int i = 0; i < n; ++i) jptr[i + 1] += jptr[i];
-        if (!row_major) jptr.assign(1, 0);
-        else {
-            const int ns = std::min(64, n);
-            for (int s2 = 0; s2 < ns; ++s2) {
-                const int p = jptr[static_cast<long long>(s2) * n / ns];
-                if (p < nnz_ && (samp.empty() || samp.back() != p)) samp.push_back(p);
-            }
-        }
-        n_samp_ = static_cast<int>(samp.size());
-        up(d_jptr_, jptr);
-        up(d_jcol_, jcol);
-        up(d_samp_, samp);
-    }
-    {
-        std::vector<int> tpos(n_ent_);
-        for (int i = 0; i < n; ++i)
-            for (int e = rp[i]; e < rp[i + 1]; ++e) {   // (i, j) -> (j, i): the pattern is symmetric
-                const int j = ci[e];
-                const auto b = ci.begin() + rp[j], en = ci.begin() + rp[j + 1];
-                const auto it = std::lower_bound(b, en, i);
-                if (it == en || *it != i) throw std::logic_error("[top_lu] the factors' pattern is not symmetric");
-                tpos[e] = static_cast<int>(it - ci.begin());
-            }
-        up(d_tpos_, tpos);
-        up(d_lev_, level);
-        n_lev_ = H;
     }
 
     if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_M")) max_top = std::atoi(e);

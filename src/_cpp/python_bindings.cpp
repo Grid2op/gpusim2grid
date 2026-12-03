@@ -4152,6 +4152,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
     m.def("_own_lu_top_pdl_probe", &top_lu::pdl_probe,
         "Test only: (a kernel of own_lu_top may start before its predecessor has finished, the compiled "
         "kernels wait for that predecessor), on the current device.");
+    m.def("_own_lu_top_low_rank_templates", &top_lu::low_rank_templates,
+        "Test only: how many of the Jacobian patterns kept for own_lu_top hold the low-rank path's tables.");
 #endif
     m.def("warmup", &warmup,
         pybind11::call_guard<pybind11::gil_scoped_release>(),

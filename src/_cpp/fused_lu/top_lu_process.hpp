@@ -31,6 +31,9 @@ std::pair<bool, bool> pdl_probe();
 // a live solver shares with a template stay alive with that solver.
 void clear_template_cache();
 
+// How many of those templates hold the low-rank first steps' tables (test only).
+int low_rank_templates();
+
 }  // namespace top_lu
 
 #endif  // GPUSIM2GRID_FUSED_LU_TOP_LU_PROCESS_HPP

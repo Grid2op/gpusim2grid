@@ -240,3 +240,32 @@ def test_refine_all_with_low_rank_and_factorized_rows(case118, monkeypatch, capf
     ok = np.isfinite(V["off"])
     np.testing.assert_array_equal(np.isfinite(V["on"]), ok)
     np.testing.assert_allclose(V["on"][ok], V["off"][ok], rtol=0, atol=parity_tol("state"))
+
+
+# =============================================================================
+# The tables of the path, built only where it is on
+# =============================================================================
+def test_the_tables_are_built_only_when_the_path_is_on(case118, monkeypatch):
+    """The low-rank path's index tables (host time, device memory kept per Jacobian pattern) were built for every
+    own_lu_top solver. They are now when the path is on, also on a pattern already kept without them."""
+    import gpusim2grid
+    count = _cpp._own_lu_top_low_rank_templates
+    gpusim2grid.clear_solver_cache()
+    _n1_one_iteration(case118, 0)                         # off
+    assert count() == 0
+    monkeypatch.setenv(LOWRANK, "1")
+    monkeypatch.setenv(LOWRANK + "_MAX_MB", "0")          # on, but the reference's inverse is over its budget
+    _n1_one_iteration(case118, 0)
+    assert count() == 0
+    monkeypatch.delenv(LOWRANK + "_MAX_MB")
+    V = _n1_one_iteration(case118, 0)                     # on, the pattern is already kept
+    assert count() == 1
+    monkeypatch.delenv(LOWRANK)
+    V_off = _n1_one_iteration(case118, 0)                 # off again, on a pattern that has the tables
+    ok = np.isfinite(V_off)
+    np.testing.assert_allclose(V[ok], V_off[ok], rtol=0, atol=parity_tol("state"))
+    gpusim2grid.clear_solver_cache()
+    assert count() == 0
+    monkeypatch.setenv(LOWRANK, "1")
+    np.testing.assert_allclose(_n1_one_iteration(case118, 0)[ok], V_off[ok], rtol=0, atol=parity_tol("state"))
+    assert count() == 1                                   # on from the start

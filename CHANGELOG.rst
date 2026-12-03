@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [IMPROVED] own_lu_top: the index tables of ``GPUSIM2GRID_OWN_LU_LOWRANK`` are built only where it is on
+  (case9241pegase, a new pattern: setup 46.5 -> 44 ms without it).
 - [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: ``GPUSIM2GRID_OWN_LU_IR=all`` refines the low-rank rows too.
 - [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a batch of more than 65535 rows no longer fails ("invalid
   configuration argument").
