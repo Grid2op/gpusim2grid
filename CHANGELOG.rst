@@ -3,6 +3,29 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] own_lu_top: ``GPUSIM2GRID_TOP_LU_FUSE_NB`` is ignored where the fused solve kernels cannot run at their block
+  size, as ``GPUSIM2GRID_OWN_LU_FUSE`` is.
+- [FIXED] own_lu_top: no FP64 arithmetic left in an FP32 build's factorization (the pivot cutoffs' maximum).
+- [ADDED] ``gpusim2grid.clear_solver_cache()``: frees what ``linear_solver='own_lu'`` keeps per Jacobian pattern after
+  its sessions are gone (device memory with own_lu_top).
+- [FIXED] ``linear_solver='own_lu'``: ``ir_n_steps`` also refines a matrix with a pivot below 1e-10 of max|J| that was
+  not clamped (or with the clamp off), whose solution it left spoilt.
+- [FIXED] own_lu_top: programmatic dependent launch only when the kernels were compiled for sm_90 or later. A build
+  for older GPUs has no in-kernel wait: on a newer GPU it could read unfinished factors.
+- [FIXED] own_lu_top: building a solver on a smaller grid no longer makes the next run of a larger one fail
+  ("invalid argument"): the shared memory limit of the kernels is only ever raised.
+- [IMPROVED] ``outer_loops_backend='device'``: DistributedSlack's distribute() run by the slot's whole block (the
+  ``redistribute_slack`` share by the row's warp), the ordered sums on one thread (bit-identical). PtFige N-1: 0.294 -> 0.293 s.
+- [IMPROVED] Batch Newton: the residual norm and the step limiter's max|dx| taken on the integer pipe (bit
+  patterns), the same values. PtFige N-1: 0.297 -> 0.294 s.
+- [IMPROVED] Batch Newton: V updated in one pass (angle then magnitude per bus, the same operations) instead
+  of two. PtFige N-1: 0.298 -> 0.297 s.
+- [IMPROVED] Newton angle update (FP64): a step of at most 0.25 rad by its Taylor series (below half an ulp), larger
+  ones by ``sincos``; V to rounding. PtFige N-1: 0.300 -> 0.298 s.
+- [IMPROVED] own_lu_top: the symbolic arrays shared with the pattern's template instead of copied per driver, the
+  factors no longer zero-filled. PtFige N-1: 0.303 -> 0.300 s.
+- [IMPROVED] Batch power flows: the fused SpMV + mismatch kernel takes its buses sorted by Ybus row length
+  with a per-slot Ybus too (contingency analysis, scenario sweep); same results. PtFige N-1: 0.308 -> 0.303 s.
 - [IMPROVED] ``linear_solver='own_lu'``: ``ir_n_steps`` refines only the matrices whose factorization clamped a
   pivot, nothing when none did (``GPUSIM2GRID_OWN_LU_IR=all``: every one). PtFige N-1: 0.354 -> 0.308 s.
 - [IMPROVED] ``linear_solver='own_lu'``: the split levels' reduction sized by their warps, no longer a fixed

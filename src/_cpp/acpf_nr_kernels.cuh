@@ -363,6 +363,18 @@ __global__ void update_Vm_kernel(
     int dim_J,
     int actual_batch);
 
+// ---------------------------------------------------------------------------
+// update_V_fused_kernel: update_Va_kernel then update_Vm_kernel in one pass, one thread per (slot, bus),
+// from the per-bus columns (-1: none); see NrIterBuffers::d_theta_col_of_bus.
+__global__ void update_V_fused_kernel(
+          cudaComplexType* __restrict__ d_V,
+    const cuda_real_type*  __restrict__ d_dx,
+    const int*             __restrict__ theta_col_of_bus,
+    const int*             __restrict__ vm_col_of_bus,
+    int n_bus,
+    int dim_J,
+    int actual_batch);
+
 // ===========================================================================
 // MultiSlack (distributed slack in the Jacobian) — Phase 2
 //

@@ -86,6 +86,8 @@ LuPlan build_lu_plan(int n, const std::vector<int>& indptr, const std::vector<in
 std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
                                                    const std::vector<int>& indices,
                                                    const std::vector<int>& order);
+// Forget the plans it keeps (a plan still used by a solver stays alive with it).
+void clear_plan_cache();
 
 }  // namespace own_lu
 

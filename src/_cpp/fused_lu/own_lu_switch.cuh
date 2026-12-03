@@ -6,7 +6,7 @@
 // fused_lu/own_lu_switch.cuh -- own_lu::BatchedLu or top_lu::TopLu behind one interface
 // =============================================================================
 //
-// Prototype hook (untracked): CudssBatchSolver holds this instead of a
+// Prototype hook: CudssBatchSolver holds this instead of a
 // BatchedLu when the file exists (__has_include). GPUSIM2GRID_OWN_LU_TOP=1 at
 // init() picks TopLu (own_lu with its trailing block dense in shared memory,
 // top_lu.cuh); anything else keeps own_lu::BatchedLu, unchanged.

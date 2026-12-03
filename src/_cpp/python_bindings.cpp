@@ -16,6 +16,10 @@
 #include "own_lu/lu_order.hpp"               // own_lu::check_config
 #include "raw_cudss_solve.hpp"               // solve_cudss_raw
 #include "warmup.hpp"                        // warmup
+#include "own_lu/lu_plan.hpp"                // clear_plan_cache
+#ifdef GPUSIM2GRID_HAVE_TOP_LU
+#include "fused_lu/top_lu_process.hpp"         // pdl_probe, clear_template_cache
+#endif
 
 #ifdef GPUSIM2GRID_HAVE_LS2G
 #include "ls2g_bridge.hpp"                   // make_*_session_from_lsgrid
@@ -4133,6 +4137,22 @@ PYBIND11_MODULE(_gpusim2grid, m)
         "n_active > 0 (own LU): the active-prefix check (active_max_rel_residual, "
         "n_inactive_touched, inactive_max_rel_residual).");
 
+    m.def("clear_solver_cache", [] {
+            own_lu::clear_plan_cache();
+#ifdef GPUSIM2GRID_HAVE_TOP_LU
+            top_lu::clear_template_cache();
+#endif
+        },
+        pybind11::call_guard<pybind11::gil_scoped_release>(),
+        "Free what linear_solver='own_lu' keeps per Jacobian pattern after its solvers are gone (the last 4 "
+        "patterns, so that a new session on one of them starts faster): host memory, and device memory with "
+        "GPUSIM2GRID_OWN_LU_TOP=1. Safe while sessions are alive: they keep what they use. The next session "
+        "on a pattern rebuilds it.");
+#ifdef GPUSIM2GRID_HAVE_TOP_LU
+    m.def("_own_lu_top_pdl_probe", &top_lu::pdl_probe,
+        "Test only: (a kernel of own_lu_top may start before its predecessor has finished, the compiled "
+        "kernels wait for that predecessor), on the current device.");
+#endif
     m.def("warmup", &warmup,
         pybind11::call_guard<pybind11::gil_scoped_release>(),
         pybind11::arg("device") = -1,
