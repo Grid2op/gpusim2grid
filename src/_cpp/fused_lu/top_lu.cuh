@@ -90,10 +90,10 @@ private:
         SharedDev<int> d_rows, d_run;
     };
     void run_solve(const Sched& s, bool forward, cuda_real_type* xi, const int* mask);
-    // solve() on the matrices `mask` selects (clamp counts > 0; nullptr: all): refine()'s, as own_lu's
+    // solve() on the matrices `mask` selects (weak pivot counts > 0; nullptr: all): refine()'s, as own_lu's
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask);
     bool refine_all_ = false;   // own_lu::own_lu_refine_all()
-    int batch_clamp_total() const;   // d_clamped_[0], host-synchronizing
+    int batch_weak_total() const;   // the batch's weak pivots, host-synchronizing
 
     int n_ = 0, nnz_ = 0, n_ent_ = 0, B_ = 0, nb_ = 0;
     double eps_ = 0.;

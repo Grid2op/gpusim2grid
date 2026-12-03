@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] ``linear_solver='own_lu'``: ``ir_n_steps`` also refines a matrix with a pivot below 1e-10 of max|J| that was
+  not clamped (or with the clamp off), whose solution it left spoilt.
 - [FIXED] own_lu_top: programmatic dependent launch only when the kernels were compiled for sm_90 or later. A build
   for older GPUs has no in-kernel wait: on a newer GPU it could read unfinished factors.
 - [FIXED] own_lu_top: building a solver on a smaller grid no longer makes the next run of a larger one fail

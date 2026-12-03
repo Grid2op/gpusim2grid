@@ -44,18 +44,27 @@ constexpr int kThreads = 256;
 #define LU_TARGET(raw) ((raw) < 0 ? ~(raw) : (raw))
 #define LU_START(raw, v, t, B, b) ((raw) < 0 ? T(0) : (v)[(size_t)(t) * (B) + (b)])
 
-// Refinement on the matrices whose factorization clamped a pivot only (refine(); GPUSIM2GRID_OWN_LU_IR=all:
-// every matrix): the solve kernels take the per-matrix clamp counts as a mask and leave a matrix with none
+// Refinement on the matrices whose factorization met a weak pivot only (refine(); GPUSIM2GRID_OWN_LU_IR=all:
+// every matrix): the solve kernels take the per-matrix weak counts as a mask and leave a matrix with none
 // alone (nullptr: every matrix, the plain solve). `b` is always < nb where it is read.
 #define LU_MASKED(b) (mask != nullptr && mask[b] <= 0)
 
+// The pivot s of matrix b of a batch of stride B: clamped to +-tol[b] and counted in clamped[b] (the
+// statistic), and counted in the weak block that follows (refine()'s mask) when it is below tol[B + b], the
+// cutoff under which it spoils the solution whether or not it is clamped. Both blocks: [-1] the total.
 template <class T>
-__device__ __forceinline__ T clamp_pivot(T s, T e, int* clamped, int b)
+__device__ __forceinline__ T clamp_pivot(T s, const T* tol, int* clamped, int b, int B)
 {
-    if (fabs(s) < e) {
-        atomicAdd(clamped + b, 1);
-        atomicAdd(clamped - 1, 1);   // the batch's total (d_clamped_[0])
-        return s < T(0) ? -e : e;
+    const T a = fabs(s);
+    if (a < tol[B + b]) {
+        int* weak = clamped + B + 1;
+        atomicAdd(weak + b, 1);
+        atomicAdd(weak - 1, 1);
+        if (a < tol[b]) {
+            atomicAdd(clamped + b, 1);
+            atomicAdd(clamped - 1, 1);
+            return s < T(0) ? -tol[b] : tol[b];
+        }
     }
     return s;
 }
@@ -72,7 +81,7 @@ __global__ void lu_left_u(const int* __restrict__ tgt, const int* __restrict__ c
     T s = LU_START(tgt[it], v, t, B, b);
     for (int c = cptr[it]; c < cptr[it + 1]; ++c)
         s = fma(-v[(size_t)cl[c] * B + b], v[(size_t)cu[c] * B + b], s);
-    if (t == dg[it]) s = clamp_pivot(s, tol[b], clamped, b);
+    if (t == dg[it]) s = clamp_pivot(s, tol, clamped, b, B);
     v[(size_t)t * B + b] = s;
 }
 
@@ -154,9 +163,10 @@ __global__ void lu_tr_out(const T* __restrict__ src, const int* __restrict__ map
     }
 }
 
-// tol[b] = eps * max_j |values[b * nnz + j]| (one block of 256 per matrix)
+// tol[b] = eps * max_j |values[b * nnz + j]|, tol[B + b] = weak * that max (one block of 256 per matrix)
 template <class T>
-__global__ void lu_scaled_tol(const T* __restrict__ values, const int nnz, const T eps, T* __restrict__ tol)
+__global__ void lu_scaled_tol(const T* __restrict__ values, const int nnz, const T eps, const T weak, const int B,
+                              T* __restrict__ tol)
 {
     __shared__ T red[256];
     const T* row = values + (size_t)blockIdx.x * nnz;
@@ -168,7 +178,10 @@ __global__ void lu_scaled_tol(const T* __restrict__ values, const int nnz, const
         if (threadIdx.x < s) red[threadIdx.x] = fmax(red[threadIdx.x], red[threadIdx.x + s]);
         __syncthreads();
     }
-    if (threadIdx.x == 0) tol[blockIdx.x] = eps * red[0];
+    if (threadIdx.x == 0) {
+        tol[blockIdx.x] = eps * red[0];
+        tol[B + blockIdx.x] = weak * red[0];
+    }
 }
 
 // Split variants for the narrow levels near the root: block = 32 consecutive
@@ -216,7 +229,7 @@ __global__ void lu_left_split(const int* __restrict__ tgt, const int* __restrict
     const int t = LU_TARGET(tgt[it]), d = dg[it];
     T s = LU_START(tgt[it], v, t, B, b) - sum;
     if (is_u) {
-        if (t == d) s = clamp_pivot(s, tol[b], clamped, b);
+        if (t == d) s = clamp_pivot(s, tol, clamped, b, B);
         v[(size_t)t * B + b] = s;
     } else {
         v[(size_t)t * B + b] = s / v[(size_t)d * B + b];
@@ -447,8 +460,9 @@ void BatchedLu::init(const LuPlan& plan, int batch, cudaStream_t stream, double 
     // entries never computed (symmetrized fill without contributions) stay 0
     d_v_.assign(static_cast<size_t>(n_ent_) * B_, cuda_real_type(0));
     d_xi_.assign(static_cast<size_t>(n_) * B_, cuda_real_type(0));
-    d_tol_.assign(B_, cuda_real_type(0));
-    d_clamped_.assign(B_ + 1, 0);   // [0]: the batch's clamp total (clamped[-1] in the kernels), then one per matrix
+    d_tol_.assign(2 * static_cast<size_t>(B_), cuda_real_type(0));
+    // clamped pivots then weak ones, each: the batch's total ([-1] in the kernels), then one count per matrix
+    d_clamped_.assign(2 * (static_cast<size_t>(B_) + 1), 0);
     d_r_.clear();
     d_d_.clear();
     OWN_LU_CHECK(cudaDeviceSynchronize());
@@ -470,8 +484,9 @@ void BatchedLu::factorize(const cuda_real_type* values)
     T* tol = rawm(d_tol_);
     int* clamped = rawm(d_clamped_) + 1;   // per matrix; clamped[-1]: the batch's total
     OWN_LU_CHECK(cudaMemsetAsync(clamped - 1, 0, sizeof(int) * (nb + 1), stream_));
-    if (eps_ > 0.)
-        lu_scaled_tol<T><<<nb, 256, 0, stream_>>>(values, nnz_, static_cast<T>(eps_), tol);
+    OWN_LU_CHECK(cudaMemsetAsync(clamped + B, 0, sizeof(int) * (nb + 1), stream_));
+    lu_scaled_tol<T><<<nb, 256, 0, stream_>>>(values, nnz_, static_cast<T>(eps_),
+                                              static_cast<T>(std::max(eps_, weak_pivot_cutoff())), B, tol);
     {
         dim3 grid((nnz_ + 31) / 32, (nb + 31) / 32), block(32, 8);
         lu_tr_in<T><<<grid, block, 0, stream_>>>(values, raw(d_a_ent_), nnz_, B, nb, v);
@@ -558,12 +573,12 @@ void BatchedLu::refine(const cuda_real_type* values, const int* indptr, const in
     if (static_cast<const void*>(x) == static_cast<const void*>(b))
         throw std::invalid_argument("own_lu::BatchedLu::refine: x aliases b (the residual b - A x needs b "
                                     "intact): solve into another buffer to refine");
-    // Nothing clamped anywhere in the batch (the usual case): nothing to refine, and not even the masked
-    // correction's launch chain (~160 nearly empty kernels a round) -- one 4-byte read of the batch's clamp
+    // No weak pivot anywhere in the batch (the usual case): nothing to refine, and not even the masked
+    // correction's launch chain (~160 nearly empty kernels a round) -- one 4-byte read of the batch's weak
     // total, after a host sync the round needs soon anyway.
     if (!refine_all_) {
         int total = 0;
-        OWN_LU_CHECK(cudaMemcpyAsync(&total, raw(d_clamped_), sizeof(int), cudaMemcpyDeviceToHost, stream_));
+        OWN_LU_CHECK(cudaMemcpyAsync(&total, raw(d_clamped_) + B_ + 1, sizeof(int), cudaMemcpyDeviceToHost, stream_));
         OWN_LU_CHECK(cudaStreamSynchronize(stream_));
         if (total == 0) return;   // x is solve()'s
     }
@@ -572,8 +587,8 @@ void BatchedLu::refine(const cuda_real_type* values, const int* indptr, const in
         d_d_.resize(static_cast<size_t>(n_) * B_);
     }
     const long long m = static_cast<long long>(n_) * nb_;   // slot-major: the prefix is contiguous
-    // only the matrices whose factorization clamped a pivot (the others' x is left as solve() gave it)
-    const int* mask = refine_all_ ? nullptr : raw(d_clamped_) + 1;
+    // only the matrices whose factorization met a weak pivot (the others' x is left as solve() gave it)
+    const int* mask = refine_all_ ? nullptr : raw(d_clamped_) + B_ + 2;
     for (int s = 0; s < steps; ++s) {
         lu_residual<T><<<blocks_for(m), kThreads, 0, stream_>>>(values, indptr, indices, n_, nnz_, nb_, b, x,
                                                                 rawm(d_r_), mask);
