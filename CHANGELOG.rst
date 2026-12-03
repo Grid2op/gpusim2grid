@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] own_lu_top: ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` refuses the strategy ``direct_refactor_every_n`` (``ValueError``):
+  its solves mixed two Jacobians, V off by up to 6e-3 pu.
 - [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a bad value (NaN, infinite, absurd) in one row no longer spreads
   to every row of the batch, nor to the next runs: it never sets the reference right-hand side.
 - [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not

@@ -113,3 +113,54 @@ def test_the_columns_mode_comes_back_after_a_refused_reference(case118, monkeypa
 
     assert by_columns((0, N_ROWS // 2)) == 0
     assert by_columns(()) == N_ROWS
+
+
+# =============================================================================
+# The strategies
+# =============================================================================
+def _n1(grid, strategy, refactor_period=1, batch_size=64, **kw):
+    """The N-1 of a grid, a fixed number of iterations: V of every row."""
+    from gpusim2grid import ContingencyAnalysisGPU
+    n_br = len(grid.get_lines()) + len(grid.get_trafos())
+    ca = ContingencyAnalysisGPU(grid, precision="fp64", nb_iter=3, linear_solver="own_lu", **kw)
+    ca.strategy = strategy
+    ca._inner.refactor_period = refactor_period
+    ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
+    ca.compute(batch_size=batch_size)
+    return ca.V_results.to_numpy().reshape(n_br, -1).copy()
+
+
+def test_refactor_every_n_is_refused(case118, monkeypatch):
+    """'direct_refactor_every_n' fills J at every iteration and factorizes it every N: the low-rank solve would mix the
+    new J with the factorized one's data (V off by 1e-3 pu here), so it is refused, on every facade."""
+    from gpusim2grid import InjectionSweepGPU, ScenarioSweepGPU
+    monkeypatch.setenv(LOWRANK, "1")
+    with pytest.raises(ValueError, match="direct_refactor_every_n"):
+        _n1(case118, "direct_refactor_every_n", 2)
+    S, sn = case118.get_Sbus_solver(), case118.get_sn_mva()
+    for cls in (InjectionSweepGPU, ScenarioSweepGPU):
+        sweep = cls(case118, precision="fp64", nb_iter=3, linear_solver="own_lu")
+        sweep.strategy = "direct_refactor_every_n"
+        sweep.set_injections(np.tile(S.real * sn, (4, 1)), np.tile(S.imag * sn, (4, 1)), sn)
+        with pytest.raises(ValueError, match="direct_refactor_every_n"):
+            sweep.compute(batch_size=4)
+
+
+@pytest.mark.parametrize("env", [{LOWRANK: None}, {LOWRANK: "0"}, {LOWRANK: "1", "GPUSIM2GRID_OWN_LU_TOP": "0"}],
+                         ids=["unset", "off", "without_top"])
+def test_refactor_every_n_without_the_low_rank_path(case118, monkeypatch, env):
+    """The refusal is for the low-rank path alone (which needs own_lu_top)."""
+    for k, v in env.items():
+        monkeypatch.delenv(k, raising=False) if v is None else monkeypatch.setenv(k, v)
+    assert np.isfinite(_n1(case118, "direct_refactor_every_n", 2)).any()
+
+
+def test_refactor_every_n_on_cudss_ignores_the_low_rank_path(case118, monkeypatch):
+    from gpusim2grid import InjectionSweepGPU
+    monkeypatch.setenv(LOWRANK, "1")
+    S, sn = case118.get_Sbus_solver(), case118.get_sn_mva()
+    sweep = InjectionSweepGPU(case118, precision="fp64", nb_iter=6)
+    sweep.strategy = "direct_refactor_every_n"
+    sweep.set_injections(np.tile(S.real * sn, (4, 1)), np.tile(S.imag * sn, (4, 1)), sn)
+    sweep.compute(batch_size=4)
+    assert (np.asarray(sweep.last_residuals()) < CONV_TOL).all()

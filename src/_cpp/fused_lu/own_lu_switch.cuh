@@ -16,11 +16,11 @@
 #define GPUSIM2GRID_FUSED_LU_OWN_LU_SWITCH_CUH
 
 #include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 #include "../own_lu/batched_lu.cuh"
 #include "top_lu.cuh"
+#include "top_lu_process.hpp"
 
 namespace top_lu {
 
@@ -28,8 +28,7 @@ class OwnLuSwitch {
 public:
     void init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps)
     {
-        const char* e = std::getenv("GPUSIM2GRID_OWN_LU_TOP");
-        top_on_ = e != nullptr && *e != '\0' && *e != '0';
+        top_on_ = top_requested();
         n_ent_ = plan.n_ent;
         if (top_on_) {
             top_.init(plan, batch, stream, eps);

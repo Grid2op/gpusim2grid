@@ -1299,7 +1299,6 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
     // the low-rank first steps (GPUSIM2GRID_OWN_LU_LOWRANK=1): FP64 only, J row-major, A_ref^-1 within its budget
     lr_on_ = lr_ready_ = lr_failed_ = lr_inv_ready_ = lr_f_ready_ = false;
     ref_.reset();
-    auto env_on = [](const char* name) { const char* e = std::getenv(name); return e != nullptr && *e != '\0' && *e != '0'; };
     if (!is_ref_ && env_on("GPUSIM2GRID_OWN_LU_LOWRANK") && sizeof(cuda_real_type) == 8 && batch >= 3
         && d_jptr_.size() == static_cast<size_t>(n_) + 1) {
         double max_mb = 4096.;

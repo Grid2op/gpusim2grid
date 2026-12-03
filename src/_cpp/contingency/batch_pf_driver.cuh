@@ -156,6 +156,26 @@ inline void check_continuous_scheduling(ContingencySolverType strategy,
 }
 
 // -----------------------------------------------------------------------------
+// check_low_rank_strategy -- own_lu_top's low-rank first steps
+// (GPUSIM2GRID_OWN_LU_LOWRANK) read J at the solve: it must be the one that was
+// factorized. 'direct_refactor_every_n' fills a new J at every iteration and
+// factorizes it every N. Throws std::invalid_argument (ValueError in Python).
+// -----------------------------------------------------------------------------
+inline void check_low_rank_strategy(LinearSolver linear_solver, ContingencySolverType strategy)
+{
+#ifdef GPUSIM2GRID_HAVE_TOP_LU
+    if (linear_solver == LinearSolver::OwnLu && strategy == ContingencySolverType::DirectRefactorEveryN
+        && sizeof(cuda_real_type) == 8 && top_lu::low_rank_requested())
+        throw std::invalid_argument(
+            "strategy 'direct_refactor_every_n' is not supported with GPUSIM2GRID_OWN_LU_LOWRANK=1 (the "
+            "low-rank first steps need the J of the last factorization, this strategy refills it at every "
+            "iteration): unset it or use another strategy");
+#else
+    (void)linear_solver; (void)strategy;
+#endif
+}
+
+// -----------------------------------------------------------------------------
 // check_tail_settings -- the continuous tail's knobs (BatchPfDriver::
 // tail_max_groups_ / tail_group_size_): tail_max_groups >= 0 (0 = off),
 // tail_group_size >= 1. Throws std::invalid_argument (ValueError in Python).
