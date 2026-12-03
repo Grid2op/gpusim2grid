@@ -20,6 +20,8 @@ from gpusim2grid import _options as opt
 from gpusim2grid._options import Resolved, RunContext, build_report
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+# The GPU CI (Modal) has tests/python alone; the build legs run these on a full checkout.
+needs_sources = pytest.mark.skipif(not (ROOT / "src" / "_cpp").is_dir(), reason="needs the source tree")
 
 
 # ----------------------------------------------------------------- registry vs the world
@@ -33,12 +35,14 @@ def _quoted_names_in_sources():
     return names
 
 
+@needs_sources
 def test_registry_knows_every_variable_the_sources_read():
     """A variable the sources read but the registry does not know would be reported as
     "not a gpusim2grid variable" while it is one."""
     assert _quoted_names_in_sources() <= opt.known_env_names()
 
 
+@needs_sources
 def test_registry_and_doc_list_the_same_variables():
     doc = set(re.findall(r"`(GPUSIM2GRID_[A-Z0-9_]+)`",
                          (ROOT / "docs" / "environment_variables.md").read_text()))

@@ -15,9 +15,13 @@ quoted, so they are not picked up. Reads the files only: no GPU, no extension ne
 import pathlib
 import re
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SOURCE_DIRS = ("src/_cpp", "src/gpusim2grid", "_build_backend")
 SOURCE_SUFFIXES = {".cu", ".cuh", ".cpp", ".hpp", ".h", ".py"}
+# The GPU CI (Modal) has tests/python alone; the build legs run these on a full checkout.
+pytestmark = pytest.mark.skipif(not (ROOT / "src" / "_cpp").is_dir(), reason="needs the source tree")
 NAME = re.compile(r"""["'](GPUSIM2GRID_[A-Z0-9_]+)["']""")
 
 

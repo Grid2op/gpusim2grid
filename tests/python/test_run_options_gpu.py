@@ -259,7 +259,9 @@ def test_variables_changed_between_runs_take_effect(case118, clean_env):
     if not _top_built(ca):
         pytest.skip("own LU top not compiled in")
     rep = ca.effective_options()
-    assert rep["own_lu.pdl"].applied == "True" and rep["async_timers"].applied == "False"
+    # programmatic dependent launch needs sm_90 kernels (CI's T4 is sm_75): applied where it can be
+    pdl_allowed, _ = _cpp._own_lu_top_pdl_probe()
+    assert rep["own_lu.pdl"].applied == str(pdl_allowed) and rep["async_timers"].applied == "False"
     clean_env.setenv("GPUSIM2GRID_TOP_LU_PDL", "0")
     clean_env.setenv("GPUSIM2GRID_ASYNC_TIMERS", "1")
     clean_env.setenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE", "0")
@@ -405,8 +407,9 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
 
 
 def test_low_rank_candidates_are_the_matrices_taken(case118, clean_env):
-    """"candidates" counts the matrices that took the path, as the report does; a factorization
-    with fewer than low_rank_min_matrices of them factorizes them, counted apart."""
+    """"candidates" counts the matrices that took the path, as the report does: none when every
+    factorization has fewer than low_rank_min_matrices, whatever the samples kept (with fewer
+    kept than that, lr_classify stops there: none is counted as a candidate factorized)."""
     if _cpp.is_fp32:
         pytest.skip("the low-rank path is FP64 only")
     ca = _n1(case118, "own_lu", linear_solver_options={"top": True, "low_rank": True,
@@ -416,7 +419,8 @@ def test_low_rank_candidates_are_the_matrices_taken(case118, clean_env):
         pytest.skip("own LU top not compiled in")
     d = ca.diagnostic_data()
     assert d["forward/low_rank", "candidates"] == 0 == ca.solver._s.get_linear_solver_applied().low_rank_matrices_taken
-    assert d["forward/low_rank", "candidates factorized (fewer than low_rank_min_matrices)"] > 0
+    assert d["forward/low_rank", "kept by the samples"] > 0
+    assert d["forward/low_rank", "candidates factorized (fewer than low_rank_min_matrices)"] == 0
 
 
 def test_count_pivots_by_argument_or_variable(case118, clean_env):
