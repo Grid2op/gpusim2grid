@@ -125,7 +125,7 @@ def test_ca_continuous_reuses_the_driver(ieee14_base_case, solver_atol, linear_s
 
     def make():
         ca = _ca(grid, range(n_br), **kw)
-        ca.tail_max_groups, ca.tail_group_size = 2, 1
+        ca.cudss_tail = {"nb_groups": 2, "group_size": 1}
         return ca
 
     ref = make()
@@ -246,7 +246,7 @@ def test_is_continuous_reuses_the_driver(ieee14_base_case, solver_atol, linear_s
 
     def make(factors):
         sw = _is(grid, factors, **kw)
-        sw.tail_max_groups, sw.tail_group_size = 2, 1
+        sw.cudss_tail = {"nb_groups": 2, "group_size": 1}
         return sw
 
     def fresh(factors, gv):

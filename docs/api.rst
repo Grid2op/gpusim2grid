@@ -169,6 +169,88 @@ Jacobian from the forward and rebuilds them in the backward (see below).
 
 .. _outer-loops:
 
+Run options
+~~~~~~~~~~~
+
+The linear solver's options are arguments: ``linear_solver_options=OwnLuOptions(...)`` (or a
+dict) on the batch facades and ``BatchPowerFlow.from_lsgrid``, mutable as an attribute, read at
+every run. A field left None falls back to the process default, then to its ``GPUSIM2GRID_*``
+variable, then to the built-in default (``docs/environment_variables.md`` maps the variables
+to the fields). ``effective_options()`` reports, for the last run, each option's value, its
+origin (``argument`` / ``process_default`` / ``env_var`` / ``default``: who set it), what the
+solver actually applied, and warnings for unknown or ineffective ``GPUSIM2GRID_*`` variables;
+the same rows are in that run's ``timings.to_dict()["options"]``.
+
+.. code-block:: python
+
+    import gpusim2grid
+    from gpusim2grid import ContingencyAnalysisGPU, OwnLuOptions
+
+    ca = ContingencyAnalysisGPU(grid, linear_solver="own_lu",
+                                linear_solver_options=OwnLuOptions(top=True, low_rank=True))
+    ca.compute(batch_size=4096)
+    print(ca.effective_options())        # e.g. "own_lu.low_rank  True  argument  True  8211 of ..."
+
+    # for every facade of the process (arguments still win), or for one block only
+    gpusim2grid.set_default_options(linear_solver="own_lu", linear_solver_options={"top": True})
+    with gpusim2grid.options(async_timers=True):
+        ca.compute(batch_size=4096)
+
+.. autoclass:: gpusim2grid.OwnLuOptions
+
+The continuous tail (``scheduling='continuous'``: once the queue is empty, the batch shrinks
+to the live rows) has one setting per linear solver, since what the linear solve can take
+decides the slot counts: ``cudss_tail=CudssTailOptions(...)`` (whole groups of ``group_size``
+slots on a second cuDSS handle; by default groups of 15 once half the batch is free) and
+``own_lu_tail=OwnLuTailOptions(...)`` (any count: ``S - f``, ``S - f - k``, ... then 1; by
+default from the first free slot, one slot at a time). Both are kept, the run's solver picks
+its own; ``None`` or a field left None is the default, a process default is taken too.
+``calibrate_tail_cudss()`` measures a cuDSS ``nb_groups`` for a grid on a GPU (never done by a
+run). ``effective_options()`` says whether the tail started, on how many slots, or why not.
+
+.. code-block:: python
+
+    ca = ContingencyAnalysisGPU(grid, scheduling="continuous",
+                                cudss_tail={"nb_groups": 4},          # 4 groups of 15
+                                own_lu_tail={"decrease_step_size": 8})
+    ca.cudss_tail.group_size = 10                                     # next run
+
+.. autoclass:: gpusim2grid.CudssTailOptions
+
+.. autoclass:: gpusim2grid.OwnLuTailOptions
+
+.. autoclass:: gpusim2grid.OptionsReport
+   :members: to_list, from_timings
+
+.. autofunction:: gpusim2grid.set_default_options
+
+.. autofunction:: gpusim2grid.options
+
+.. autofunction:: gpusim2grid.get_default_options
+
+.. autofunction:: gpusim2grid.reset_default_options
+
+What a run measured about itself is data too: ``diagnostic_data()`` on the same objects (and
+``timings.diagnostics`` / ``timings.to_dict()["diagnostics"]``) gives the batch solvers' launch
+structure and the own LU top's low-rank counts on every run. What costs something is asked for
+with ``diagnostics=Diagnostics(...)`` (or a dict; mutable, a process default too): the pivot
+counts, the wall times of the outer-loop models' parts and of the low-rank phases, the
+low-rank residual check, a dump of the Jacobians. Nothing is printed.
+
+.. code-block:: python
+
+    ca = ContingencyAnalysisGPU(grid, outer_loops=True, diagnostics={"profile": True})
+    ca.compute(batch_size=4096)
+    d = ca.diagnostic_data()
+    print(d)                                         # one table per source
+    d["outer/host", "check ReactiveLimits"]          # ms over the run
+    d.to_dict()                                      # {source: {name: value}}
+
+.. autoclass:: gpusim2grid.Diagnostics
+
+.. autoclass:: gpusim2grid.DiagnosticsReport
+   :members: get, select, sources, to_dict, to_list, from_timings
+
 Outer loops
 ~~~~~~~~~~~
 

@@ -352,13 +352,10 @@ void clear_plan_cache()
 
 std::shared_ptr<const LuPlan> build_lu_plan_cached(int n, const std::vector<int>& indptr,
                                                    const std::vector<int>& indices,
-                                                   const std::vector<int>& order)
+                                                   const std::vector<int>& order,
+                                                   bool use_cache)
 {
-    static const bool on = [] {
-        const char* e = std::getenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE");
-        return !(e && e[0] == '0');
-    }();
-    if (!on) return std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
+    if (!use_cache) return std::make_shared<const LuPlan>(build_lu_plan(n, indptr, indices, order));
     std::mutex& mu = plan_cache().mu;
     std::list<CachedPlan>& cache = plan_cache().entries;
     constexpr size_t kKeep = 4;

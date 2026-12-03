@@ -31,6 +31,8 @@
 
 #include <cstdlib>
 #include <memory>
+#include <string>
+#include <utility>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -39,8 +41,11 @@
 #include <thrust/device_vector.h>
 
 #include "../dtypes.hpp"
+#include "../run_options.hpp"
+#include "../own_lu_config.hpp"
+#include "../diagnostics.hpp"
 #include "../own_lu/lu_plan.hpp"
-#include "../own_lu/batched_lu.cuh"   // own_lu_refine_all
+#include "../own_lu/batched_lu.cuh"   // default_pivot_eps
 
 namespace top_lu {
 
@@ -84,6 +89,19 @@ public:
     int launches_factor() const;
     int launches_solve() const;
 
+    // What this solver uses, the low-rank path's state and counters included (the run options
+    // report, run_options.hpp)
+    void fill_applied(LinearSolverApplied& a) const;
+
+    // The options init() takes (linear_solver_options, resolved by the Python side)
+    void set_config(const OwnLuConfig& c) { cfg_ = c; }
+    // The diagnostics asked for (diagnostics.hpp): profile times the low-rank phases (a stream sync
+    // each), low_rank_check computes every low-rank solve's residual
+    void set_diagnostics(const DiagnosticsConfig& d) { diag_ = d; }
+    // The run's diagnostics: the launch structure under "<role>/top_lu", the low-rank path's counts
+    // (+ phase times, residuals) under "<role>/low_rank"; the counters reset once taken
+    void take_diagnostics(std::vector<DiagnosticEntry>& out, const std::string& role);
+
 private:
     struct Launch { int offset, count, k; bool is_u; int mc = 0; };  // mc: longest chain
     struct SolveStep { int launch = -1, first = 0, last = 0; };
@@ -105,7 +123,7 @@ private:
         None        // a refinement's correction of the factorized lanes alone
     };
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, LrLanes lr);
-    bool refine_all_ = false;   // own_lu::own_lu_refine_all()
+    bool refine_all_ = false;   // OwnLuConfig::refine_all
     int batch_weak_total() const;   // the batch's weak pivots, host-synchronizing
 
     int n_ = 0, nnz_ = 0, n_ent_ = 0, B_ = 0, nb_ = 0;
@@ -195,7 +213,29 @@ private:
     // reference's but for at most lr_Kf_ rows needs no solve (z = z_ref + columns of the inverse: x is z_ref plus
     // a combination of columns); the others are solved on the reference's factors.
     bool lr_on_ = false, is_ref_ = false;
-    bool lr_ready_ = false, lr_failed_ = false, lr_inv_ready_ = false, lr_stats_ = false;
+    bool lr_ready_ = false, lr_failed_ = false, lr_inv_ready_ = false, lr_prof_ = false;
+    bool lr_requested_ = false;   // GPUSIM2GRID_OWN_LU_LOWRANK set when init() ran
+    std::string lr_reason_;       // why the path is off ("" while it is on): the report's note
+    double lr_max_mb_ = 4096.;
+    // lr_classify calls, matrices, candidates that took the path: the last run's (the run options report), reset at
+    // the first factorization after take_diagnostics closed a run
+    long long lr_n_fact_ = 0, lr_seen_ = 0, lr_taken_ = 0;
+    bool lr_run_closed_ = false;
+    int max_top_used_ = 0, cap_large_used_ = 104;           // init_symbolic's trailing block caps
+    bool plan_cache_used_ = true;
+    bool pdl_ = true;             // every launch with programmatic dependent launch (OwnLuOptions.pdl)
+    OwnLuConfig cfg_;
+    DiagnosticsConfig diag_;
+    // diagnostics (take_diagnostics): the low-rank path's counters since the last take -- matrices
+    // classified, kept by the samples, candidates (and by modified rows), solved on the reference / by
+    // columns --, its phase times (profile: name -> ms, calls) and the residual check
+    long long dg_fact_ = 0, dg_matrices_ = 0, dg_kept_ = 0, dg_cand_ = 0, dg_solved_ref_ = 0, dg_by_cols_ = 0;
+    long long dg_no_rhs_ref_ = 0;   // lr_prepare_rhs found no finite reference right-hand side
+    long long dg_cand_short_ = 0;   // candidates of a factorization with fewer than lr_min_ of them (factorized)
+    long long dg_hist_[17] = {};
+    std::vector<std::pair<std::string, std::pair<double, long long>>> lr_phase_;   // in first-run order
+    long long chk_calls_ = 0, chk_lanes_[2] = {0, 0}, chk_bad_[2] = {0, 0};
+    double chk_worst_[2] = {0., 0.};
     int lr_K_ = 12;        // most modified rows of a candidate
     int lr_ref_[3] = {0, 1, 2};   // the matrices of the first factorization the reference is the majority of
     int lr_min_ = 32;      // fewest candidates worth the path

@@ -580,7 +580,9 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         for a complete breakdown including flow computation time.
         """
         self._warn_tol_above_violation_tol()
+        self._push_run_options()
         self._s.run()
+        self._record_run_options()
 
     def compute_flows(self):
         """Compute branch flows for all contingencies from stored V_results.

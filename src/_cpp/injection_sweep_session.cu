@@ -178,6 +178,8 @@ BatchDriverConfig InjectionSweepSession::_current_config() const
     c.strategy                   = strategy_type_;
     c.reordering_alg             = reordering_alg_;
     c.linear_solver              = linear_solver_;
+    c.own_lu                     = own_lu_config_;
+    c.diagnostics                = diagnostics_config_;
     c.matching_alg               = matching_alg_;
     c.pivot_epsilon_alg          = pivot_epsilon_alg_;
     c.ir_n_steps                 = ir_n_steps_;
@@ -208,7 +210,7 @@ void InjectionSweepSession::run()
     const bool continuous = (scheduling_ == BatchScheduling::Continuous);
     if (continuous)   // before any allocation / cuDSS ANALYSIS
         check_continuous_scheduling(strategy_type_, nb_iter_, nb_iter_per_round_, tol_);
-    check_tail_settings(tail_max_groups_, tail_group_size_);
+    check_tail_config(tail_config_);
     if (outer_) {
         auto refuse = [](const std::string& what) {
             throw std::runtime_error("InjectionSweepSession: the outer loops do not support " + what + " yet");
@@ -291,7 +293,9 @@ void InjectionSweepSession::run()
             scheduling_,
             nb_iter_per_round_,
             tol_,
-            linear_solver_);
+            linear_solver_,
+            own_lu_config_,
+            diagnostics_config_);
         driver_cfg_ = cfg;
         ++driver_build_counter_;
     } else {
@@ -310,8 +314,7 @@ void InjectionSweepSession::run()
     solver_->nb_iter_           = nb_iter_;
     solver_->nb_iter_per_round_ = nb_iter_per_round_;
     solver_->tol_               = tol_;
-    solver_->tail_max_groups_   = tail_max_groups_;
-    solver_->tail_group_size_   = tail_group_size_;
+    solver_->tail_              = tail_config_;
 
     // Post-solve physical checks (compute_physical_violations / compute_hvdc_p_
     // violations); an injection sweep never disconnects a generator (nullptr mask).
@@ -330,6 +333,7 @@ void InjectionSweepSession::run()
 
     // The outer loops: the model decides on every row, from the rows' own targets.
     solver_->outer_hook_ = outer_.get();
+    if (outer_) outer_->set_diagnostics(diagnostics_config_);
     if (outer_) {
         outer_->set_row_targets(n_scenarios_, outer_gen_p_, {});
         // the rows' generator set-points, and the groups' v_set they drive
@@ -641,4 +645,23 @@ void InjectionSweepSession::set_gen_pv_release_targets(Eigen::Ref<const RealMatR
 {
     gen_pv_release_targets_       = targets;
     gen_pv_release_targets_dirty_ = true;
+}
+
+std::vector<DiagnosticEntry> InjectionSweepSession::collect_diagnostics()
+{
+    std::vector<DiagnosticEntry> out;
+    if (solver_) solver_->take_diagnostics(out);
+    if (outer_) outer_->take_diagnostics(out);
+    timings_.diagnostics = out;
+    return out;
+}
+
+LinearSolverApplied InjectionSweepSession::get_linear_solver_applied() const
+{
+    return solver_ ? solver_->linear_solver_applied() : LinearSolverApplied{};
+}
+
+TailApplied InjectionSweepSession::get_tail_applied() const
+{
+    return solver_ ? solver_->tail_applied() : TailApplied{};
 }

@@ -1188,19 +1188,20 @@ inline bool kernels_wait_for_pdl()
     return waits;
 }
 
-// Whether a kernel may start before its predecessor has finished: only when it waits for it.
-inline bool pdl_allowed()
+// Whether a kernel may start before its predecessor has finished: only when asked (OwnLuOptions.pdl) and
+// when it waits for it.
+inline bool pdl_allowed(bool requested = true)
 {
-    static const bool on = [] { const char* e = std::getenv("GPUSIM2GRID_TOP_LU_PDL"); return !(e && e[0] == '0'); }();
-    return on && kernels_wait_for_pdl();
+    return requested && kernels_wait_for_pdl();
 }
 
-// Every launch of TopLu, with programmatic dependent launch (GPUSIM2GRID_TOP_LU_PDL=0: off): the launch of a
-// kernel overlaps its predecessor's drain, the kernel waiting in TOP_PDL_WAIT for its results
+// Every launch of TopLu, with programmatic dependent launch when `requested` (OwnLuOptions.pdl; off: plain
+// launches) and allowed: the launch of a kernel overlaps its predecessor's drain, the kernel waiting in
+// TOP_PDL_WAIT for its results
 template <typename... KArgs, typename... Args>
-inline void pdl_launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
+inline void pdl_launch(bool requested, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
 {
-    const bool on = pdl_allowed();
+    const bool on = pdl_allowed(requested);
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -1223,16 +1224,12 @@ struct TopTemplateKey {
     std::vector<int> order, rp, ci, a_ent;
     std::string env;
 };
-std::string top_env_string()
+// the trailing block's parameters init_symbolic will use (OwnLuConfig): part of the
+// symbolic cache's key
+std::string top_params_string(const OwnLuConfig& c)
 {
-    std::string s;
-    for (const char* v : {"GPUSIM2GRID_TOP_LU_M", "GPUSIM2GRID_TOP_LU_M_LARGE", "GPUSIM2GRID_TOP_LU_NB",
-                          "GPUSIM2GRID_TOP_LU_FUSE_NB"}) {
-        const char* e = std::getenv(v);
-        s += e ? e : "-";
-        s += '|';
-    }
-    return s;
+    return std::to_string(c.top_block) + '|' + std::to_string(c.top_block_large) + '|'
+         + std::to_string(c.top_large_until) + '|' + std::to_string(c.top_fuse_until);
 }
 struct TopTemplateCache {
     std::mutex mu;
@@ -1266,15 +1263,26 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
                  int split_chain, int split_items)
 {
     if (batch <= 0) throw std::invalid_argument("[top_lu::TopLu::init] batch must be > 0");
-    // the low-rank first steps (GPUSIM2GRID_OWN_LU_LOWRANK=1): FP64 only, A_ref^-1 within its budget
-    double max_mb = 4096.;
-    if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB")) max_mb = std::atof(e);
-    const bool want_lr = !is_ref_ && env_on("GPUSIM2GRID_OWN_LU_LOWRANK") && sizeof(cuda_real_type) == 8 && batch >= 3
-        && static_cast<double>(plan.n) * plan.n * sizeof(cuda_real_type) <= max_mb * 1048576.;
-    static const bool cache_on = [] {
-        const char* e = std::getenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE");
-        return !(e && e[0] == '0');
-    }();
+    const bool cache_on = cfg_.plan_cache != 0;
+    plan_cache_used_ = cache_on;
+    pdl_ = pdl_allowed(cfg_.pdl != 0);   // the applied value: off where the kernels do not wait
+    // the low-rank first steps (OwnLuOptions.low_rank): FP64 only, A_ref^-1 within its budget, J row-major
+    // (checked once the symbolic part is there). lr_reason_: why the path stays off, for the run options
+    // report (the first reason that applies)
+    lr_requested_ = !is_ref_ && cfg_.low_rank != 0;
+    lr_max_mb_ = cfg_.low_rank_max_mb;
+    const double inv_mb = static_cast<double>(plan.n) * plan.n * sizeof(cuda_real_type) / 1048576.;
+    lr_reason_ = !lr_requested_              ? "not requested"
+               : sizeof(cuda_real_type) != 8 ? "FP32 build (FP64 only)"
+               : batch < 3                   ? "fewer than 3 matrices per factorization"
+               : "";
+    if (lr_reason_.empty() && inv_mb > lr_max_mb_) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "the reference's inverse (%.0f MB) exceeds low_rank_max_mb (%g)", inv_mb,
+                      lr_max_mb_);
+        lr_reason_ = buf;
+    }
+    const bool want_lr = lr_reason_.empty();
     if (!cache_on) {
         init_symbolic(plan, max_top, split_chain, split_items);
         if (want_lr) init_low_rank_symbolic(plan);
@@ -1283,7 +1291,7 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
         key.n = plan.n; key.nnz = plan.nnz; key.n_ent = plan.n_ent;
         key.max_top = max_top; key.split_chain = split_chain; key.split_items = split_items;
         OWN_LU_CHECK(cudaGetDevice(&key.device));
-        key.env = top_env_string();
+        key.env = top_params_string(cfg_);
         std::mutex& mu = template_cache().mu;
         auto& cache = template_cache().entries;
         std::lock_guard<std::mutex> lock(mu);
@@ -1313,17 +1321,20 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
     }
     eps_ = eps;
     stream_ = stream;
-    refine_all_ = own_lu::own_lu_refine_all();
+    refine_all_ = cfg_.refine_all != 0;
     alloc_batch(batch);
     lr_on_ = lr_ready_ = lr_failed_ = lr_inv_ready_ = lr_f_ready_ = false;
+    lr_n_fact_ = lr_seen_ = lr_taken_ = 0;
     ref_.reset();
-    if (want_lr && d_jptr_.size() == static_cast<size_t>(n_) + 1) {   // J row-major
-        if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_K")) lr_K_ = std::min(std::max(std::atoi(e), 1), kLrMaxK);
-        if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_MIN")) lr_min_ = std::max(std::atoi(e), 1);
-        lr_stats_ = env_on("GPUSIM2GRID_OWN_LU_LOWRANK_STATS");
+    lr_prof_ = diag_.profile != 0;
+    if (want_lr && d_jptr_.size() != static_cast<size_t>(n_) + 1) lr_reason_ = "J not available row-major";
+    if (want_lr && lr_reason_.empty()) {
+        lr_K_ = std::min(std::max(cfg_.low_rank_max_rows, 1), kLrMaxK);
+        lr_min_ = std::max(cfg_.low_rank_min_matrices, 1);
         lr_on_ = true;
         ref_ = std::make_unique<TopLu>();
         ref_->is_ref_ = true;
+        ref_->set_config(cfg_);
         ref_->init(plan, 1, stream, eps, max_top, split_chain, split_items);
         // the reference's trailing block: the one a large batch uses, whatever the candidates' number
         ref_->force_cur_ = (batch > top_nb_ && tops_[1].m_ > 0) ? 1 : 0;
@@ -1336,7 +1347,7 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
         d_slot_mask_.assign(B_, 0);
         d_lr_S_.alloc(B_ * K * K);
         d_lr_y_.alloc(B_ * K);
-        if (const char* e = std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_KF")) lr_Kf_ = std::min(std::max(std::atoi(e), 0), kLrMaxKf);
+        lr_Kf_ = std::min(std::max(cfg_.low_rank_max_rhs_rows, 0), kLrMaxKf);
         const size_t Kf = static_cast<size_t>(lr_Kf_);
         d_lr_cntf_.assign(B_ + 1, 0);
         d_lr_frows_.assign(B_ * std::max<size_t>(Kf, 1), 0);
@@ -1360,6 +1371,7 @@ void TopLu::copy_symbolic_from(const TopLu& o)
         tops_[c].d_tm_.clear();   // batch-sized: alloc_batch
     }
     top_nb_ = o.top_nb_; fuse_nb_ = o.fuse_nb_;
+    max_top_used_ = o.max_top_used_; cap_large_used_ = o.cap_large_used_;
     d_jptr_ = o.d_jptr_; d_jcol_ = o.d_jcol_; d_samp_ = o.d_samp_; n_samp_ = o.n_samp_;
     d_tpos_ = o.d_tpos_; d_lev_ = o.d_lev_; n_lev_ = o.n_lev_;
     cur_ = 0;
@@ -1686,12 +1698,13 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
         up(d_ra_col_, ra_col);
     }
 
-    if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_M")) max_top = std::atoi(e);
-    int cap_large = 104;
-    if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_M_LARGE")) cap_large = std::atoi(e);
-    if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_NB")) top_nb_ = std::atoi(e);
-    if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_FUSE_NB")) fuse_nb_ = std::atoi(e);
+    if (max_top == 0) max_top = cfg_.top_block;   // an explicit argument wins (0: the config's)
+    const int cap_large = cfg_.top_block_large;
+    top_nb_ = cfg_.top_large_until;
+    fuse_nb_ = cfg_.top_fuse_until;
     if (fuse_nb_ > 0 && !fused_solve_supported()) fuse_nb_ = 0;   // one launch per level
+    max_top_used_ = max_top;
+    cap_large_used_ = cap_large;
     auto build_top = [&](Top& t, int cap) {
         // T: the pivots of level >= L0, L0 the lowest level whose T x T (stored sparsely: its pattern's entries) and the
         // T solves' lists fit one block's shared memory
@@ -1892,17 +1905,81 @@ void TopLu::init_symbolic(const own_lu::LuPlan& plan, int max_top, int split_cha
     build_top(tops_[0], max_top);
     build_top(tops_[1], max_top > 0 ? std::min(max_top, cap_large) : cap_large);
     set_smem_attributes();
-    if (const char* e = std::getenv("GPUSIM2GRID_TOP_LU_STATS"); e != nullptr && *e && *e != '0') {
-        auto dump = [](const char* what, const std::vector<Launch>& ls) {
-            std::fprintf(stderr, "[top_lu] %s: %zu launches\n", what, ls.size());
-            for (size_t l = 0; l < ls.size(); ++l)
-                std::fprintf(stderr, "  %3zu count %6d chain %4d k %2d%s\n", l, ls[l].count, ls[l].mc, ls[l].k,
-                             static_cast<long long>(ls[l].count) * ls[l].k <= 32 ? " narrow" : "");
-        };
-        dump("factor below L0", tops_[0].f_bottom_);
-        dump("forward outside T", tops_[0].fw_rest_.launches);
-        dump("backward outside T", tops_[0].bw_rest_.launches);
+}
+
+void TopLu::fill_applied(LinearSolverApplied& a) const
+{
+    a.top = true;
+    a.pivot_eps = eps_;
+    a.refine_all = refine_all_;
+    a.fuse = false;   // BatchedLu's switch; the top's fused runs: top_fuse_until
+    a.plan_cache = plan_cache_used_;
+    a.top_block = max_top_used_;
+    a.top_block_large = cap_large_used_;
+    a.top_large_until = top_nb_;
+    a.top_fuse_until = fuse_nb_;
+    a.pdl = pdl_;
+    a.low_rank_requested = lr_requested_;
+    a.low_rank_armed = lr_on_ && !lr_failed_;
+    a.low_rank_reason = lr_reason_;
+    a.low_rank_max_rows = lr_K_;
+    a.low_rank_max_rhs_rows = lr_Kf_;
+    a.low_rank_min_matrices = lr_min_;
+    a.low_rank_max_mb = lr_max_mb_;
+    a.low_rank_factorizations = lr_n_fact_;
+    a.low_rank_matrices_seen = lr_seen_;
+    a.low_rank_matrices_taken = lr_taken_;
+}
+
+void TopLu::take_diagnostics(std::vector<DiagnosticEntry>& out, const std::string& role)
+{
+    const std::string s = role + "/top_lu";
+    // the launches outside the dense block, how many are narrow (from the launch tables: a symbolic
+    // part taken from the cache has them too)
+    auto stats = [&](const char* what, const std::vector<Launch>& ls) {
+        long long items = 0; int narrow = 0, chain = 0;
+        for (const Launch& L : ls) {
+            items += L.count;
+            narrow += static_cast<long long>(L.count) * L.k <= 32;
+            chain = std::max(chain, L.mc);
+        }
+        const std::string w(what);
+        add_diag(out, s, w + " launches", static_cast<double>(ls.size()));
+        add_diag(out, s, w + " items", static_cast<double>(items));
+        add_diag(out, s, w + " narrow launches", narrow);
+        add_diag(out, s, w + " longest chain", chain);
+    };
+    stats("factor below L0:", tops_[0].f_bottom_);
+    stats("forward outside T:", tops_[0].fw_rest_.launches);
+    stats("backward outside T:", tops_[0].bw_rest_.launches);
+    if (lr_requested_) {
+        const std::string l = role + "/low_rank";
+        add_diag(out, l, "factorizations classified", static_cast<double>(dg_fact_));
+        add_diag(out, l, "matrices classified", static_cast<double>(dg_matrices_));
+        add_diag(out, l, "kept by the samples", static_cast<double>(dg_kept_));
+        add_diag(out, l, "candidates", static_cast<double>(dg_cand_));
+        add_diag(out, l, "candidates factorized (fewer than low_rank_min_matrices)", static_cast<double>(dg_cand_short_));
+        for (int k = 0; k <= kLrMaxK; ++k)
+            if (dg_hist_[k] > 0)
+                add_diag(out, l, "candidates with " + std::to_string(k) + " modified rows", static_cast<double>(dg_hist_[k]));
+        add_diag(out, l, "candidates solved on the reference's factors", static_cast<double>(dg_solved_ref_));
+        add_diag(out, l, "candidates solved by columns", static_cast<double>(dg_by_cols_));
+        add_diag(out, l, "solves without a finite reference right-hand side", static_cast<double>(dg_no_rhs_ref_));
+        for (const auto& kv : lr_phase_) add_diag(out, l, "phase: " + kv.first, kv.second.first, kv.second.second, "ms");
+        if (chk_calls_ > 0) {
+            add_diag(out, l, "check: worst residual, factorized lanes", chk_worst_[0], chk_calls_);
+            add_diag(out, l, "check: factorized lanes above 1e-8", static_cast<double>(chk_bad_[0]), chk_lanes_[0]);
+            add_diag(out, l, "check: worst residual, low-rank lanes", chk_worst_[1], chk_calls_);
+            add_diag(out, l, "check: low-rank lanes above 1e-8", static_cast<double>(chk_bad_[1]), chk_lanes_[1]);
+        }
     }
+    dg_fact_ = dg_matrices_ = dg_kept_ = dg_cand_ = dg_cand_short_ = dg_solved_ref_ = dg_by_cols_ = dg_no_rhs_ref_ = 0;
+    lr_run_closed_ = true;   // the report's counts (fill_applied) restart at the next run's first factorization
+    for (long long& h : dg_hist_) h = 0;
+    lr_phase_.clear();
+    chk_calls_ = 0;
+    chk_lanes_[0] = chk_lanes_[1] = chk_bad_[0] = chk_bad_[1] = 0;
+    chk_worst_[0] = chk_worst_[1] = 0.;
 }
 
 int TopLu::launches_factor() const
@@ -1937,18 +2014,24 @@ TopLu::Factors TopLu::own_factors(int nb) const
 
 namespace {
 // GPUSIM2GRID_OWN_LU_LOWRANK_STATS: wall time of a phase, the stream drained before and after (diagnostic only)
+// DiagnosticsConfig::profile: a phase's wall time, the stream synchronized before and after, added to
+// `sink` ((name, (ms, calls)), in the order the phases first ran); nullptr: nothing timed, nothing synchronized
+using LrPhases = std::vector<std::pair<std::string, std::pair<double, long long>>>;
 struct LrPhase {
-    const char* what; cudaStream_t s; bool on; std::chrono::steady_clock::time_point t0;
-    LrPhase(const char* w, cudaStream_t st, bool o) : what(w), s(st), on(o)
+    const char* what; cudaStream_t s; LrPhases* sink;
+    std::chrono::steady_clock::time_point t0;
+    LrPhase(const char* w, cudaStream_t st, LrPhases* k) : what(w), s(st), sink(k)
     {
-        if (on) { cudaStreamSynchronize(s); t0 = std::chrono::steady_clock::now(); }
+        if (sink) { cudaStreamSynchronize(s); t0 = std::chrono::steady_clock::now(); }
     }
     ~LrPhase()
     {
-        if (!on) return;
+        if (!sink) return;
         cudaStreamSynchronize(s);
-        std::fprintf(stderr, "[top_lu]   %-22s %7.3f ms\n", what,
-                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        auto it = std::find_if(sink->begin(), sink->end(), [&](const auto& e) { return e.first == what; });
+        if (it == sink->end()) it = sink->insert(sink->end(), {what, {0., 0}});
+        it->second.first += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++it->second.second;
     }
 };
 }  // namespace
@@ -1964,16 +2047,16 @@ void TopLu::lr_setup_reference(const cuda_real_type* values)
     if (nb_ < 3) return;
     d_jref_.alloc(static_cast<size_t>(nnz_));
     lr_ref_[0] = 0; lr_ref_[1] = nb_ / 2; lr_ref_[2] = nb_ - 1;
-    pdl_launch(lr_majority<T>, dim3(blocks_for(nnz_)), dim3(kThreads), 0, stream_, values + static_cast<size_t>(lr_ref_[0]) * nnz_,
+    pdl_launch(pdl_, lr_majority<T>, dim3(blocks_for(nnz_)), dim3(kThreads), 0, stream_, values + static_cast<size_t>(lr_ref_[0]) * nnz_,
                values + static_cast<size_t>(lr_ref_[1]) * nnz_, values + static_cast<size_t>(lr_ref_[2]) * nnz_, nnz_,
                d_jref_.data());
     {
-        LrPhase ph_("reference factorize", stream_, lr_stats_);
+        LrPhase ph_("reference factorize", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         ref_->factorize(d_jref_.data());
     }
     if (ref_->batch_weak_total() != 0) {
         lr_failed_ = true;
-        if (lr_stats_) std::fprintf(stderr, "[top_lu] low rank: the reference has a weak pivot, path off\n");
+        lr_reason_ = "the reference matrix has a weak pivot";
         return;
     }
     lr_ready_ = true;
@@ -1985,32 +2068,38 @@ void TopLu::lr_setup_reference(const cuda_real_type* values)
 void TopLu::lr_build_inverse()
 {
     using T = cuda_real_type;
-    if (n_lev_ > kLrLev) { lr_failed_ = true; return; }
+    if (n_lev_ > kLrLev) {
+        lr_failed_ = true;
+        lr_reason_ = "more elimination levels (" + std::to_string(n_lev_) + ") than the inverse's kernels take ("
+                   + std::to_string(kLrLev) + ")";
+        return;
+    }
     try {
         d_winv_.alloc(static_cast<size_t>(n_) * n_);
     } catch (const std::exception&) {
         cudaGetLastError();
         lr_failed_ = true;
+        lr_reason_ = "the reference's inverse could not be allocated";
         return;
     }
     const Top& t = ref_->tops_[ref_->cur_];
     if (t.m_ > 0 && !ref_->levels_only_)
-        pdl_launch(lr_densify<T>, dim3((t.n_top_ + 255) / 256), dim3(256), 0, stream_, raw(t.d_top_ent_), raw(t.d_tm_), t.n_top_,
+        pdl_launch(pdl_, lr_densify<T>, dim3((t.n_top_ + 255) / 256), dim3(256), 0, stream_, raw(t.d_top_ent_), raw(t.d_tm_), t.n_top_,
                    ref_->d_v_.data());
     const T* v = ref_->d_v_.data();
     T* X = d_winv_.data();
     const int* rp = raw(d_rp_); const int* dp = raw(d_dp_); const int* ci = raw(d_ci_); const int* tpos = raw(d_tpos_);
     {
-        LrPhase ph_("inverse: zero", stream_, lr_stats_);
+        LrPhase ph_("inverse: zero", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         OWN_LU_CHECK(cudaMemsetAsync(X, 0, sizeof(T) * static_cast<size_t>(n_) * n_, stream_));
     }
     {
-        LrPhase ph_("inverse: forward", stream_, lr_stats_);
-        pdl_launch(lr_inv_walk<T>, dim3((n_ + 31) / 32), dim3(32), 0, stream_, raw(d_inv_), raw(d_lev_), n_lev_, rp, dp, ci, v, n_, X);
+        LrPhase ph_("inverse: forward", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
+        pdl_launch(pdl_, lr_inv_walk<T>, dim3((n_ + 31) / 32), dim3(32), 0, stream_, raw(d_inv_), raw(d_lev_), n_lev_, rp, dp, ci, v, n_, X);
     }
-    LrPhase ph_("inverse: backward", stream_, lr_stats_);
+    LrPhase ph_("inverse: backward", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
     for (auto L = fw_all_.launches.rbegin(); L != fw_all_.launches.rend(); ++L)
-        pdl_launch(lr_inv_bwd<T>, dim3(blocks_for(static_cast<long long>(L->count) * n_)), dim3(kThreads), 0, stream_,
+        pdl_launch(pdl_, lr_inv_bwd<T>, dim3(blocks_for(static_cast<long long>(L->count) * n_)), dim3(kThreads), 0, stream_,
                    raw(fw_all_.d_rows) + L->offset, L->count, rp, dp, ci, tpos, v, n_, X);
     lr_inv_ready_ = true;
 }
@@ -2024,22 +2113,27 @@ void TopLu::lr_classify(const cuda_real_type* values)
     const int nb = nb_, K = lr_K_;
     int* kind = rawm(d_kind_);
     int* cnt = rawm(d_lr_cnt_);
+    ++lr_n_fact_;
+    lr_seen_ += nb;
+    ++dg_fact_;
+    dg_matrices_ += nb;
     OWN_LU_CHECK(cudaMemsetAsync(cnt + B_, 0, sizeof(int), stream_));
-    pdl_launch(lr_sample<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_samp_), n_samp_,
+    pdl_launch(pdl_, lr_sample<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_samp_), n_samp_,
                nnz_, nb, K, kind, cnt, cnt + B_);
     int n0 = 0;
     OWN_LU_CHECK(cudaMemcpyAsync(&n0, cnt + B_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
     OWN_LU_CHECK(cudaStreamSynchronize(stream_));
+    dg_kept_ += n0;
     if (n0 < lr_min_) return;
     if (!lr_inv_ready_) {
-        LrPhase ph_("inverse", stream_, lr_stats_);
+        LrPhase ph_("inverse", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         lr_build_inverse();
         if (lr_failed_) return;
     }
-    LrPhase ph_diff("diff + capacitance", stream_, lr_stats_);
-    pdl_launch(lr_diff<T>, dim3(((n_ + 255) / 256) * nb), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_jptr_), n_, nnz_,
+    LrPhase ph_diff("diff + capacitance", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
+    pdl_launch(pdl_, lr_diff<T>, dim3(((n_ + 255) / 256) * nb), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_jptr_), n_, nnz_,
                K, kind, cnt, rawm(d_lr_rows_));
-    pdl_launch(lr_capacitance<T>, dim3((nb + 31) / 32), dim3(32), 0, stream_, values, d_jref_.data(), raw(d_jptr_),
+    pdl_launch(pdl_, lr_capacitance<T>, dim3((nb + 31) / 32), dim3(32), 0, stream_, values, d_jref_.data(), raw(d_jptr_),
                raw(d_jcol_), raw(d_inv_), d_winv_.data(), n_, nnz_, nb, K, static_cast<T>(lr_max_ratio_), kind, cnt, rawm(d_lr_rows_),
                d_lr_S_.data(), rawm(d_lr_piv_));
     h_kind_.resize(static_cast<size_t>(nb));
@@ -2047,16 +2141,13 @@ void TopLu::lr_classify(const cuda_real_type* values)
     OWN_LU_CHECK(cudaStreamSynchronize(stream_));
     int nc = 0;
     for (int b = 0; b < nb; ++b) nc += h_kind_[static_cast<size_t>(b)] >= 0;
-    if (lr_stats_) {
-        int hist[kLrMaxK + 1] = {0};
-        for (int b = 0; b < nb; ++b)
-            if (h_kind_[static_cast<size_t>(b)] >= 0) ++hist[h_kind_[static_cast<size_t>(b)]];
-        std::fprintf(stderr, "[top_lu] low rank: %d matrices, %d kept by the samples, %d candidates, by rows:", nb, n0, nc);
-        for (int k = 0; k <= K; ++k)
-            if (hist[k]) std::fprintf(stderr, " %d:%d", k, hist[k]);
-        std::fprintf(stderr, "\n");
+    if (nc < lr_min_) {   // too few to be worth the path: every matrix factorized
+        dg_cand_short_ += nc;
+        return;
     }
-    if (nc < lr_min_) return;
+    dg_cand_ += nc;   // diagnostics: the candidates that took the path (= lr_taken_), by modified rows
+    for (int b = 0; b < nb; ++b)
+        if (h_kind_[static_cast<size_t>(b)] >= 0) ++dg_hist_[std::min(h_kind_[static_cast<size_t>(b)], kLrMaxK)];
     h_perm_.resize(static_cast<size_t>(nb));
     int r = 0, c = nb - nc;
     for (int b = 0; b < nb; ++b) h_perm_[static_cast<size_t>(h_kind_[static_cast<size_t>(b)] >= 0 ? c++ : r++)] = b;
@@ -2064,6 +2155,7 @@ void TopLu::lr_classify(const cuda_real_type* values)
     OWN_LU_CHECK(cudaStreamSynchronize(stream_));   // h_perm_ may be rewritten by the next call
     nreg_ = nb - nc;
     nc_ = nc;
+    lr_taken_ += nc;
     lane_map_ = true;
 }
 
@@ -2080,14 +2172,14 @@ int TopLu::lr_prepare_rhs(const cuda_real_type* b)
         d_zref_.alloc(static_cast<size_t>(n_));
         int* bad = rawm(d_lr_cnt_) + B_;   // scratch (lr_sample's total: zeroed before each use)
         OWN_LU_CHECK(cudaMemsetAsync(bad, 0, sizeof(int), stream_));
-        pdl_launch(lr_rhs_reference<T>, dim3(blocks_for(n_)), dim3(kThreads), 0, stream_, b + static_cast<size_t>(lr_ref_[0]) * n_,
+        pdl_launch(pdl_, lr_rhs_reference<T>, dim3(blocks_for(n_)), dim3(kThreads), 0, stream_, b + static_cast<size_t>(lr_ref_[0]) * n_,
                    b + static_cast<size_t>(lr_ref_[1]) * n_, b + static_cast<size_t>(lr_ref_[2]) * n_, n_, d_fref_.data(), bad);
         int n_bad = 0;
         OWN_LU_CHECK(cudaMemcpyAsync(&n_bad, bad, sizeof(int), cudaMemcpyDeviceToHost, stream_));
         OWN_LU_CHECK(cudaStreamSynchronize(stream_));
         if (n_bad != 0) {   // z_ref would spread them to every matrix: each one solved, another try at the next solve
-            if (lr_stats_) std::fprintf(stderr, "[top_lu] low rank: %d candidates solved on the reference, 0 by columns "
-                                        "(no finite reference right-hand side)\n", nc_);
+            dg_solved_ref_ += nc_;
+            ++dg_no_rhs_ref_;
             return nc_;
         }
         ref_->solve(d_fref_.data(), d_zref_.data());
@@ -2096,7 +2188,7 @@ int TopLu::lr_prepare_rhs(const cuda_real_type* b)
     }
     int* cntf = rawm(d_lr_cntf_);
     OWN_LU_CHECK(cudaMemsetAsync(cntf, 0, sizeof(int) * nc_, stream_));
-    pdl_launch(lr_fdiff<T>, dim3(((n_ + 255) / 256) * nc_), dim3(256), 0, stream_, b, d_fref_.data(), n_, lr_Kf_,
+    pdl_launch(pdl_, lr_fdiff<T>, dim3(((n_ + 255) / 256) * nc_), dim3(256), 0, stream_, b, d_fref_.data(), n_, lr_Kf_,
                raw(d_perm_) + nreg_, cntf, rawm(d_lr_frows_));
     h_cntf_.resize(static_cast<size_t>(nc_));
     OWN_LU_CHECK(cudaMemcpyAsync(h_cntf_.data(), cntf, sizeof(int) * nc_, cudaMemcpyDeviceToHost, stream_));
@@ -2115,7 +2207,8 @@ int TopLu::lr_prepare_rhs(const cuda_real_type* b)
     OWN_LU_CHECK(cudaMemcpyAsync(rawm(d_perm_) + nreg_, h_tail_.data(), sizeof(int) * nc_, cudaMemcpyHostToDevice, stream_));
     OWN_LU_CHECK(cudaMemcpyAsync(rawm(d_lr_cold_), h_tail_.data() + nc_, sizeof(int) * nc_, cudaMemcpyHostToDevice, stream_));
     OWN_LU_CHECK(cudaStreamSynchronize(stream_));   // h_tail_ may be rewritten by the next call
-    if (lr_stats_) std::fprintf(stderr, "[top_lu] low rank: %d candidates solved on the reference, %d by columns\n", nB, nc_ - nB);
+    dg_solved_ref_ += nB;
+    dg_by_cols_ += nc_ - nB;
     return nB;
 }
 
@@ -2128,11 +2221,11 @@ void TopLu::lr_solve_candidates(int nB)
     const Factors f{ref_->d_v_.data(), raw(ref_->tops_[rc].d_tm_), true, nB};
     T* xc = d_xi_.data() + nreg_;
     {
-        LrPhase ph_("solve: shared", stream_, lr_stats_);
+        LrPhase ph_("solve: shared", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         solve_core(tops_[rc], xc, nullptr, f);
     }
-    LrPhase ph_("solve: coefficients", stream_, lr_stats_);
-    pdl_launch(lr_coeff<T>, dim3((nB + 31) / 32), dim3(32), 0, stream_, last_values_, d_jref_.data(), raw(d_jptr_),
+    LrPhase ph_("solve: coefficients", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
+    pdl_launch(pdl_, lr_coeff<T>, dim3((nB + 31) / 32), dim3(32), 0, stream_, last_values_, d_jref_.data(), raw(d_jptr_),
                raw(d_jcol_), raw(d_inv_), xc, B_, nnz_, nB, lr_K_, raw(d_perm_) + nreg_, raw(d_kind_), raw(d_lr_rows_),
                d_lr_S_.data(), raw(d_lr_piv_), d_lr_y_.data());
 }
@@ -2142,22 +2235,22 @@ void TopLu::write_out(cuda_real_type* x, const cuda_real_type* add, const int* m
     using T = cuda_real_type;
     const int* perm = lane_map_ ? raw(d_perm_) : nullptr;
     dim3 tblock(32, 8);
-    LrPhase ph_("solve: x out", stream_, lr_stats_ && lr_on_);
+    LrPhase ph_("solve: x out", stream_, (lr_prof_ && lr_on_) ? &lr_phase_ : nullptr);
     if (nreg_ > 0) {
         dim3 tgrid((n_ + 31) / 32, (nreg_ + 31) / 32);
         if (add != nullptr)
-            pdl_launch(lu_tr_out_add<T>, dim3(tgrid), dim3(tblock), 0, stream_, d_xi_.data(), add, raw(d_inv_), n_, B_, nreg_,
+            pdl_launch(pdl_, lu_tr_out_add<T>, dim3(tgrid), dim3(tblock), 0, stream_, d_xi_.data(), add, raw(d_inv_), n_, B_, nreg_,
                        x, mask, perm);
         else
-            pdl_launch(lu_tr_out<T>, dim3(tgrid), dim3(tblock), 0, stream_, d_xi_.data(), raw(d_inv_), n_, B_, nreg_, x, perm);
+            pdl_launch(pdl_, lu_tr_out<T>, dim3(tgrid), dim3(tblock), 0, stream_, d_xi_.data(), raw(d_inv_), n_, B_, nreg_, x, perm);
     }
     if (pending_lr_ && lr_nB_ > 0) {
         dim3 tgrid((n_ + 31) / 32, (lr_nB_ + 31) / 32);
-        pdl_launch(lu_tr_out_lr<T>, dim3(tgrid), dim3(tblock), 0, stream_, d_xi_.data() + nreg_, raw(d_inv_), n_, B_, lr_nB_, x,
+        pdl_launch(pdl_, lu_tr_out_lr<T>, dim3(tgrid), dim3(tblock), 0, stream_, d_xi_.data() + nreg_, raw(d_inv_), n_, B_, lr_nB_, x,
                    raw(d_perm_) + nreg_, raw(d_kind_), raw(d_lr_rows_), d_lr_y_.data(), d_winv_.data(), lr_K_);
     }
     if (pending_lr_ && lr_nA_ > 0) {
-        pdl_launch(lr_out_cols<T>, dim3(blocks_for(static_cast<long long>(n_) * lr_nA_)), dim3(kThreads), 0, stream_,
+        pdl_launch(pdl_, lr_out_cols<T>, dim3(blocks_for(static_cast<long long>(n_) * lr_nA_)), dim3(kThreads), 0, stream_,
                    d_zref_.data(), d_winv_.data(), n_, lr_nA_, lr_K_ + lr_Kf_, raw(d_perm_) + nreg_ + lr_nB_, raw(d_lr_ncol_),
                    raw(d_lr_colrow_), d_lr_coef_.data(), x);
     }
@@ -2168,15 +2261,19 @@ void TopLu::write_out(cuda_real_type* x, const cuda_real_type* add, const int* m
 void TopLu::factorize(const cuda_real_type* values)
 {
     using T = cuda_real_type;
+    if (lr_run_closed_) {   // a new run: the report counts this one only (diagnostics.take closed the last)
+        lr_n_fact_ = lr_seen_ = lr_taken_ = 0;
+        lr_run_closed_ = false;
+    }
     lane_map_ = false;
     nreg_ = nb_;
     nc_ = 0;
     if (lr_on_ && !lr_failed_) {
-        LrPhase ph_("classification (all)", stream_, lr_stats_);
+        LrPhase ph_("classification (all)", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         if (!lr_ready_) lr_setup_reference(values);
         if (lr_ready_) lr_classify(values);
     }
-    LrPhase ph_f("factorization", stream_, lr_stats_ && lr_on_);
+    LrPhase ph_f("factorization", stream_, (lr_prof_ && lr_on_) ? &lr_phase_ : nullptr);
     const int B = B_, nb = nreg_;   // the lanes factorized
     const int* perm = lane_map_ ? raw(d_perm_) : nullptr;
     T* v = rawm(d_v_);
@@ -2196,8 +2293,8 @@ void TopLu::factorize(const cuda_real_type* values)
     {   // J -> interleaved A + max |A_b|, then the clamps
         const int tiles = (nnz_ + 31) / 32;
         dim3 grid(std::min(tiles, 1024), (nb + 31) / 32), block(32, 8);
-        pdl_launch(lu_tr_in_vals<T>, dim3(grid), dim3(block), 0, stream_, values, nnz_, B, nb, ai, rawm(d_amax_), perm);
-        pdl_launch(lu_tol_from_max<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, raw(d_amax_), static_cast<T>(eps_),
+        pdl_launch(pdl_, lu_tr_in_vals<T>, dim3(grid), dim3(block), 0, stream_, values, nnz_, B, nb, ai, rawm(d_amax_), perm);
+        pdl_launch(pdl_, lu_tol_from_max<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, raw(d_amax_), static_cast<T>(eps_),
                    static_cast<T>(std::max(eps_, own_lu::weak_pivot_cutoff())), B, nb, tol);
     }
     const int* tgt = raw(d_tgt_); const int* src = raw(d_src_); const int* cptr = raw(d_cptr_);
@@ -2208,22 +2305,22 @@ void TopLu::factorize(const cuda_real_type* values)
         const int k = split_for(L.k, L.count, L.mc, nb);
         if (k > 1) {
             dim3 grid(L.count, (nb + 31) / 32);
-            pdl_launch(lu_left_split<T>, dim3(grid), dim3(32 * k), lu_split_smem<T>(k), stream_, tgt + L.offset, src + L.offset, ai, cptr + L.offset, cl, cu,
+            pdl_launch(pdl_, lu_left_split<T>, dim3(grid), dim3(32 * k), lu_split_smem<T>(k), stream_, tgt + L.offset, src + L.offset, ai, cptr + L.offset, cl, cu,
                                                              dg + L.offset, B, nb, L.is_u ? 1 : 0, tol, clamped, v);
         } else if (L.is_u) {
-            pdl_launch(lu_left_u<T>, dim3(blocks_for((long long)L.count * nb)), dim3(kThreads), 0, stream_,
+            pdl_launch(pdl_, lu_left_u<T>, dim3(blocks_for((long long)L.count * nb)), dim3(kThreads), 0, stream_,
                 tgt + L.offset, src + L.offset, ai, cptr + L.offset, cl, cu, dg + L.offset, L.count, B, nb, tol, clamped, v);
         } else {
-            pdl_launch(lu_left_l<T>, dim3(blocks_for((long long)L.count * nb)), dim3(kThreads), 0, stream_,
+            pdl_launch(pdl_, lu_left_l<T>, dim3(blocks_for((long long)L.count * nb)), dim3(kThreads), 0, stream_,
                 tgt + L.offset, src + L.offset, ai, cptr + L.offset, cl, cu, dg + L.offset, L.count, B, nb, v);
         }
     }
     if (dense) {
-        pdl_launch(top_outside<T>, dim3(dim3((t.n_oa_ + 31) / 32, (nb + 31) / 32)), dim3(dim3(32, 8)), 0, stream_,
+        pdl_launch(pdl_, top_outside<T>, dim3(dim3((t.n_oa_ + 31) / 32, (nb + 31) / 32)), dim3(dim3(32, 8)), 0, stream_,
             raw(t.d_oa_tgt_), raw(t.d_oa_src_), ai, raw(t.d_oa_cptr_), raw(t.d_oa_cl_), raw(t.d_oa_cu_), t.n_oa_, t.n_top_, B, nb, v, rawm(t.d_tm_));
         const int m = t.m_;
         const size_t sf = (static_cast<size_t>(t.n_top_) + 2 * m) * sizeof(T);
-        pdl_launch(top_factor<T>, dim3(nb), dim3(kTopFactorThreads), sf, stream_, m, t.n_top_, raw(t.d_dg_q_), raw(t.d_rk_ptr_), raw(t.d_lslot_),
+        pdl_launch(pdl_, top_factor<T>, dim3(nb), dim3(kTopFactorThreads), sf, stream_, m, t.n_top_, raw(t.d_dg_q_), raw(t.d_rk_ptr_), raw(t.d_lslot_),
                                                                raw(t.d_uslot_), raw(t.d_pp_ptr_), raw(t.d_pslot_), B, nb, tol,
                                                                clamped, rawm(t.d_tm_));
     }
@@ -2233,8 +2330,8 @@ void TopLu::factorize(const cuda_real_type* values)
 // a solve kernel on this instance's factors or on shared ones (Factors::shared)
 #define TOP_LAUNCH_SH(K, ...)                                \
     do {                                                     \
-        if (f.shared) pdl_launch(K<T, true>, __VA_ARGS__);   \
-        else pdl_launch(K<T, false>, __VA_ARGS__);           \
+        if (f.shared) pdl_launch(pdl_, K<T, true>, __VA_ARGS__);   \
+        else pdl_launch(pdl_, K<T, false>, __VA_ARGS__);           \
     } while (0)
 
 void TopLu::run_solve(const Sched& s, bool forward, cuda_real_type* xi, const int* mask, const Factors& f)
@@ -2266,11 +2363,11 @@ void TopLu::run_solve(const Sched& s, bool forward, cuda_real_type* xi, const in
             }
             const dim3 grid((nb + 31) / 32), block(kRunThreads);
             if (forward) {
-                if (f.shared) pdl_launch(lu_solve_run<T, true, true>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
-                else pdl_launch(lu_solve_run<T, true, false>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
+                if (f.shared) pdl_launch(pdl_, lu_solve_run<T, true, true>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
+                else pdl_launch(pdl_, lu_solve_run<T, true, false>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
             } else {
-                if (f.shared) pdl_launch(lu_solve_run<T, false, true>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
-                else pdl_launch(lu_solve_run<T, false, false>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
+                if (f.shared) pdl_launch(pdl_, lu_solve_run<T, false, true>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
+                else pdl_launch(pdl_, lu_solve_run<T, false, false>, dim3(grid), dim3(block), 0, stream_, raw(s.d_rows), raw(s.d_run), st.first, st.last, n_lv, rp, dp, ci, B, nb, v, xi, mask);
             }
             continue;
         }
@@ -2313,7 +2410,7 @@ void TopLu::solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* ma
     const int* perm = lane_map_ ? raw(d_perm_) : nullptr;
     int nB = 0, nA = 0;   // the low-rank lanes: solved on the reference's factors, by columns
     if (lr == LrLanes::Main && nc_ > 0) {
-        LrPhase ph_("solve: rhs rows", stream_, lr_stats_);
+        LrPhase ph_("solve: rhs rows", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
         nB = lr_prepare_rhs(b);
         nA = nc_ - nB;
     } else if (lr == LrLanes::Solved) {
@@ -2321,18 +2418,18 @@ void TopLu::solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* ma
     }
     const int nin = nreg_ + nB;   // the lanes whose right-hand side is solved on
     if (nin > 0) {
-        LrPhase ph_("solve: b in", stream_, lr_stats_ && lr_on_);
+        LrPhase ph_("solve: b in", stream_, (lr_prof_ && lr_on_) ? &lr_phase_ : nullptr);
         dim3 tgrid((n_ + 31) / 32, (nin + 31) / 32), tblock(32, 8);
-        pdl_launch(lu_tr_in2<T>, dim3(tgrid), dim3(tblock), 0, stream_, b, raw(d_inv_), n_, B, nin, rawm(d_bi_), xi, perm);
+        pdl_launch(pdl_, lu_tr_in2<T>, dim3(tgrid), dim3(tblock), 0, stream_, b, raw(d_inv_), n_, B, nin, rawm(d_bi_), xi, perm);
     }
     {
-        LrPhase ph_("solve: factorized", stream_, lr_stats_ && lr_on_);
+        LrPhase ph_("solve: factorized", stream_, (lr_prof_ && lr_on_) ? &lr_phase_ : nullptr);
         solve_core(tops_[cur_], xi, mask, own_factors(nreg_));
     }
     if (nB > 0) lr_solve_candidates(nB);
     if (nA > 0) {
-        LrPhase ph_("solve: column coeffs", stream_, lr_stats_);
-        pdl_launch(lr_coeff_cols<T>, dim3((nA + 31) / 32), dim3(32), 0, stream_, last_values_, d_jref_.data(), raw(d_jptr_),
+        LrPhase ph_("solve: column coeffs", stream_, (lr_prof_) ? &lr_phase_ : nullptr);
+        pdl_launch(pdl_, lr_coeff_cols<T>, dim3((nA + 31) / 32), dim3(32), 0, stream_, last_values_, d_jref_.data(), raw(d_jptr_),
                    raw(d_jcol_), raw(d_inv_), b, d_fref_.data(), d_zref_.data(), d_winv_.data(), n_, nnz_, nA, lr_K_, lr_Kf_,
                    raw(d_perm_) + nreg_ + nB, raw(d_kind_), raw(d_lr_rows_), d_lr_S_.data(), raw(d_lr_piv_), raw(d_lr_cntf_),
                    rawm(d_lr_frows_), raw(d_lr_cold_) + nB, rawm(d_lr_ncol_), rawm(d_lr_colrow_), d_lr_coef_.data());
@@ -2355,24 +2452,21 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
                    cuda_real_type* x, int steps)
 {
     using T = cuda_real_type;
-    if (lr_stats_ && lr_on_ && out_pending_ && x == last_x_ && b == last_b_ && std::getenv("GPUSIM2GRID_OWN_LU_LOWRANK_CHECK")) {   // diagnostic: every matrix's residual
+    if (diag_.low_rank_check && lr_on_ && out_pending_ && x == last_x_ && b == last_b_) {   // diagnostic: every matrix's residual
         flush();
         thrust::device_vector<T> d_out(2 * static_cast<size_t>(nb_));
-        pdl_launch(lr_dbg_residual<T>, dim3(nb_), dim3(256), 0, stream_, values, indptr, indices, n_, nnz_, b, x, rawm(d_out));
+        pdl_launch(pdl_, lr_dbg_residual<T>, dim3(nb_), dim3(256), 0, stream_, values, indptr, indices, n_, nnz_, b, x, rawm(d_out));
         OWN_LU_CHECK(cudaStreamSynchronize(stream_));
         std::vector<T> h(2 * static_cast<size_t>(nb_));
         OWN_LU_CHECK(cudaMemcpy(h.data(), rawm(d_out), sizeof(T) * h.size(), cudaMemcpyDeviceToHost));
-        double worst[2] = {0., 0.};
-        int bad[2] = {0, 0}, cnt[2] = {0, 0};
+        ++chk_calls_;
         for (int m = 0; m < nb_; ++m) {
             const int lr = lane_map_ && h_kind_[static_cast<size_t>(m)] >= 0 ? 1 : 0;
             const double rel = static_cast<double>(h[2 * m]) / std::max(static_cast<double>(h[2 * m + 1]), 1e-300);
-            ++cnt[lr];
-            if (!(rel <= worst[lr])) worst[lr] = rel;
-            if (!(rel <= 1e-8)) ++bad[lr];
+            ++chk_lanes_[lr];
+            if (!(rel <= chk_worst_[lr])) chk_worst_[lr] = rel;
+            if (!(rel <= 1e-8)) ++chk_bad_[lr];
         }
-        std::fprintf(stderr, "[top_lu] residuals max|b - A x| / max|b|: factorized %d lanes worst %.2e (%d above 1e-8), "
-                     "low rank %d lanes worst %.2e (%d above 1e-8)\n", cnt[0], worst[0], bad[0], cnt[1], worst[1], bad[1]);
     }
     if (steps <= 0) { flush(); return; }
     if (static_cast<const void*>(x) == static_cast<const void*>(b))
@@ -2394,10 +2488,10 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
         T* xi = rawm(d_xi_);
         T* ri = rawm(d_ri_);
         for (int s = 0; s < steps; ++s) {
-            pdl_launch(lu_residual_i<T>, dim3(blocks_for(mi)), dim3(kThreads), 0, stream_, raw(d_ra_ptr_), raw(d_ra_p_), raw(d_ra_col_), n_, B, nb,
+            pdl_launch(pdl_, lu_residual_i<T>, dim3(blocks_for(mi)), dim3(kThreads), 0, stream_, raw(d_ra_ptr_), raw(d_ra_p_), raw(d_ra_col_), n_, B, nb,
                                                                        raw(d_ai_), raw(d_bi_), xi, ri, mask);
             solve_core(tops_[cur_], ri, mask, own_factors(nb));
-            if (s + 1 < steps) pdl_launch(lu_axpy_i<T>, dim3(blocks_for(mi)), dim3(kThreads), 0, stream_, n_, B, nb, ri, xi, mask);
+            if (s + 1 < steps) pdl_launch(pdl_, lu_axpy_i<T>, dim3(blocks_for(mi)), dim3(kThreads), 0, stream_, n_, B, nb, ri, xi, mask);
             else write_out(x, ri, mask);
         }
         interleaved_ok_ = false;
@@ -2412,14 +2506,14 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
     const long long mm = static_cast<long long>(n_) * nb_;
     const int* smask = mask;   // by matrix: the lanes' through the map
     if (lane_map_ && !refine_lr) {
-        pdl_launch(lr_slot_mask, dim3((nb_ + 255) / 256), dim3(256), 0, stream_, raw(d_perm_), mask, nreg_, nb_, rawm(d_slot_mask_));
+        pdl_launch(pdl_, lr_slot_mask, dim3((nb_ + 255) / 256), dim3(256), 0, stream_, raw(d_perm_), mask, nreg_, nb_, rawm(d_slot_mask_));
         smask = raw(d_slot_mask_);
     }
     for (int s = 0; s < steps; ++s) {
-        pdl_launch(lu_residual<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, values, indptr, indices, n_, nnz_, nb_, b, x, rawm(d_r_), smask);
+        pdl_launch(pdl_, lu_residual<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, values, indptr, indices, n_, nnz_, nb_, b, x, rawm(d_r_), smask);
         solve_impl(rawm(d_r_), rawm(d_d_), mask, refine_lr ? LrLanes::Solved : LrLanes::None);
         flush();
-        pdl_launch(lu_axpy<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, mm, n_, raw(d_d_), x, smask);
+        pdl_launch(pdl_, lu_axpy<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, mm, n_, raw(d_d_), x, smask);
     }
     interleaved_ok_ = false;
     OWN_LU_CHECK(cudaGetLastError());
@@ -2438,7 +2532,7 @@ std::pair<bool, bool> pdl_probe()
     pdl_waits_kernel<<<1, 1>>>(rawm(out));
     OWN_LU_CHECK(cudaGetLastError());
     OWN_LU_CHECK(cudaDeviceSynchronize());
-    return {pdl_allowed(), out[0] == 1};
+    return {pdl_allowed(true), out[0] == 1};
 }
 
 int TopLu::batch_weak_total() const

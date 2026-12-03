@@ -114,14 +114,34 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         One step costs one more residual and solve per Newton iteration. With
         ``linear_solver='own_lu'`` only the matrices whose factorization clamped
         a pivot are refined (the others' factors are their own matrix's), and
-        nothing when none was (``GPUSIM2GRID_OWN_LU_IR=all``: every one). Mutable:
+        nothing when none was (``linear_solver_options={'refine': 'all'}``: every one). Mutable:
         takes effect on the next :meth:`compute` (the base case keeps the
         construction value).
-    linear_solver : {'cudss', 'own_lu'}, default 'cudss'
+    linear_solver : {'cudss', 'own_lu'} or None, default None ('cudss')
         Who factorizes and solves the batch Jacobians (forward, continuous tail,
         adjoint); ``'own_lu'`` is the batched LU of our own, its order chosen on
         the host from ``reordering_alg`` (lightsim2grid's constrained order by
         default). See :attr:`linear_solver`; mutable, next run.
+    linear_solver_options : OwnLuOptions, dict or None, default None
+        Options of ``linear_solver='own_lu'`` (own LU top, its low-rank first
+        steps, the pivot clamp, ...); a field not given falls back to its
+        ``GPUSIM2GRID_*`` variable. See :attr:`linear_solver_options`;
+        mutable, next run. :meth:`effective_options` reports what each run used.
+    diagnostics : Diagnostics, dict or None, default None
+        The diagnostics that cost something (pivot counts, profiles, the
+        low-rank residual check, the J dump); a field not given falls back to
+        its ``GPUSIM2GRID_*`` variable. See :attr:`diagnostics`; mutable, next
+        run. :meth:`diagnostic_data` gives what each run measured.
+    cudss_tail : CudssTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='cudss'``: whole groups of
+        ``group_size`` slots (15), once the live rows fit in ``nb_groups``
+        groups (``floor((slots / 2) / group_size)``). See :attr:`cudss_tail`;
+        mutable, next run.
+    own_lu_tail : OwnLuTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='own_lu'``: the batch starts
+        decreasing once ``decrease_start_free_slots`` slots are free (1), then
+        by ``decrease_step_size`` slots (1). See :attr:`own_lu_tail`; mutable,
+        next run.
     debug_base_case : bool, default False
         Opt-in diagnostic; see :class:`InjectionSweepGPU`.
     scaling_max_voltage_change, max_dVa, max_dVm : bool/float or None
@@ -234,7 +254,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
                  use_bridge=None, handle_disconnected_grid=False,
                  compute_limit_violations=False, reordering_alg=None,
                  matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver="cudss", debug_base_case=False,
+                 linear_solver=None, linear_solver_options=None, diagnostics=None,
+                 cudss_tail=None, own_lu_tail=None, debug_base_case=False,
                  scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                  use_distributed_slack=True,
                  compute_physical_violations=False, redistribute_slack=False,
@@ -396,6 +417,10 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         # Who factorizes / solves the batch Jacobians, see
         # SchedulingFacadeMixin.linear_solver (the base case stays on cuDSS).
         self._inner.linear_solver = linear_solver
+        self._inner.linear_solver_options = linear_solver_options
+        self._inner.diagnostics = diagnostics
+        self._inner.cudss_tail = cudss_tail
+        self._inner.own_lu_tail = own_lu_tail
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)

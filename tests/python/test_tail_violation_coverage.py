@@ -5,7 +5,7 @@
 """The limit / physical checks under the continuous schedule and its tail,
 and the operational check's selection corner cases.
 
-- The tail (``tail_max_groups`` / ``tail_group_size``) moves live rows into
+- The tail (``cudss_tail``: ``nb_groups`` / ``group_size``) moves live rows into
   other slots; the checks run on the leaving slots and read the slot's own
   tripped-branch table entry through ``d_slot_active``. Records, counts and
   truncation must not depend on where a row sat (test_continuous_tail.py only
@@ -28,7 +28,7 @@ pytestmark = requires_gpu
 
 PREC = "fp32" if _cpp.is_fp32 else "fp64"
 CONVERGED, MAX_ITER, DIVERGED, NOT_SIMULATED = 0, 1, 2, 3
-TAIL_CONFIGS = ((0, 15), (10 ** 6, 3), (10 ** 6, 1))   # (tail_max_groups, tail_group_size)
+TAIL_CONFIGS = ((0, 15), (10 ** 6, 3), (10 ** 6, 1))   # cudss_tail (nb_groups, group_size)
 
 
 # =============================================================================
@@ -131,7 +131,7 @@ def test_tail_keeps_operational_violations_contingency_analysis(case118, solver_
     for mg, G in TAIL_CONFIGS:
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous",
                                     handle_disconnected_grid=True, compute_limit_violations=True)
-        ca.tail_max_groups, ca.tail_group_size = mg, G
+        ca.cudss_tail = {"nb_groups": mg, "group_size": G}
         ca.set_limits(*limits, len(grid.get_lines()))
         ca.solver.violation_capacity = 3
         ca.add_contingencies_by_branch_id(ctgs)
@@ -172,7 +172,7 @@ def test_tail_keeps_operational_violations_scenario_sweep(case118, solver_atol):
     for mg, G in TAIL_CONFIGS:
         sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous",
                               handle_disconnected_grid=True, compute_limit_violations=True)
-        sw.tail_max_groups, sw.tail_group_size = mg, G
+        sw.cudss_tail = {"nb_groups": mg, "group_size": G}
         sw.solver.set_limits(*limits, n_lines)
         sw.solver.violation_capacity = 3
         sw.set_injections(p, q, sn)
@@ -214,7 +214,7 @@ def test_tail_keeps_physical_violations(case118, solver_atol):
     for mg, G in TAIL_CONFIGS:
         sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous",
                               handle_disconnected_grid=True, compute_physical_violations=True)
-        sw.tail_max_groups, sw.tail_group_size = mg, G
+        sw.cudss_tail = {"nb_groups": mg, "group_size": G}
         sw.physical_violation_capacity = 2
         sw.set_injections(p, q, sn)
         sw.set_topology(topo)
@@ -241,10 +241,10 @@ def test_tail_keeps_physical_violations(case118, solver_atol):
 def test_tail_stays_off_while_live_rows_exceed_its_groups(case118, solver_atol):
     """40 identical rows on 16 slots all converge in the same round, so the
     queue empties with 8 live rows that leave together. With groups of 2,
-    tail_max_groups = 3 (6 slots < 8 live rows) leaves the tail off
-    (n_tail_rounds == 0, n_slot_moves == 0), tail_max_groups = 4 (8 slots)
+    nb_groups = 3 (6 slots < 8 live rows) leaves the tail off
+    (n_tail_rounds == 0, n_slot_moves == 0), nb_groups = 4 (8 slots)
     turns it on (n_tail_rounds > 0); statuses and iterations are those of the
-    tail_max_groups = 0 run, and V too to rounding."""
+    nb_groups = 0 run, and V too to rounding."""
     from gpusim2grid import InjectionSweepGPU
     grid = case118
     n_rows = 40
@@ -255,7 +255,7 @@ def test_tail_stays_off_while_live_rows_exceed_its_groups(case118, solver_atol):
     out, tim = {}, {}
     for mg in (0, 3, 4):
         sw = InjectionSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous")
-        sw.tail_max_groups, sw.tail_group_size = mg, 2
+        sw.cudss_tail = {"nb_groups": mg, "group_size": 2}
         sw.set_injections(p, q, sn)
         sw.compute(batch_size=16)
         out[mg] = (np.asarray(sw.get_row_status()), np.asarray(sw.get_row_iterations()),
@@ -388,7 +388,7 @@ def test_operational_check_continuous_equals_chunked(case118, solver_atol):
     for sched, mg in (("chunked", 0), ("continuous", 0), ("continuous", 16)):
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling=sched,
                                     handle_disconnected_grid=True, compute_limit_violations=True)
-        ca.tail_max_groups = mg
+        ca.cudss_tail = {"nb_groups": mg}
         ca.set_limits(*limits, len(grid.get_lines()))
         ca.solver.violation_capacity = 3
         ca.add_contingencies_by_branch_id(ctgs)

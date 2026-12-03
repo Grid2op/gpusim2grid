@@ -27,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include "../diagnostics.hpp"
+
 struct LedgerData;
 
 namespace outer {
@@ -265,6 +267,11 @@ public:
         (void)ledger;
         if (!spare_grid_bus.empty()) throw std::runtime_error("this outer model cannot take spare buses");
     }
+    // The diagnostics asked for (diagnostics.hpp: profile times the model's parts). Set by the
+    // session before every run.
+    virtual void set_diagnostics(const DiagnosticsConfig& diag) { (void)diag; }
+    // The run's diagnostics (counters and times since the last take, then reset).
+    virtual void take_diagnostics(std::vector<DiagnosticEntry>& out) { (void)out; }
 };
 
 }  // namespace outer

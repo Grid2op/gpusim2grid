@@ -185,11 +185,11 @@ def make_ca(
     grid: LSGrid, settings: dict[str, Any], batch_size: int | None = None, **kwargs: Any
 ) -> ContingencyAnalysisGPU:
     """A ContingencyAnalysisGPU with ``settings`` (see ``ca_settings``); the tail starts with the
-    first eviction (``tail_max_groups=batch_size``, ``tail_group_size=1``) when continuous."""
+    first eviction when continuous: cuDSS in groups of 1 (``cudss_tail``), the own LU by its
+    default (``own_lu_tail``: from the first free slot, one slot at a time)."""
     from gpusim2grid import ContingencyAnalysisGPU
 
     ca = ContingencyAnalysisGPU(grid, nb_iter=MAX_IT, **settings, **kwargs)
     if settings.get("scheduling") == "continuous" and batch_size is not None:
-        ca.tail_max_groups = batch_size
-        ca.tail_group_size = 1
+        ca.cudss_tail = {"nb_groups": batch_size, "group_size": 1}
     return ca

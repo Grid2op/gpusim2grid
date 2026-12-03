@@ -39,6 +39,7 @@
 #include "contingency_analysis_helper.hpp"   // ContingencySolverType
 #include "reordering_alg.hpp"
 #include "linear_solver.hpp"
+#include "own_lu_config.hpp"
 #include "matching_alg.hpp"
 #include "pivot_epsilon_alg.hpp"
 #include "contingency/batch_driver_config.hpp"   // BatchDriverConfig
@@ -47,6 +48,7 @@
 #include "Eigen/SparseCore"
 #include "contingency/physical_checks_data.hpp"
 #include "contingency/row_status.hpp"   // BatchScheduling, RowStatus
+#include "contingency/tail_config.hpp"
 #include "outer/outer_hook.hpp"          // outer::OuterHook  // PhysicalChecksConfig, BusQPlanData, *ViolationsResult
 
 #include <memory>
@@ -104,13 +106,12 @@ struct InjectionSweepSession {
     BatchScheduling scheduling_        = BatchScheduling::Chunked;
     int             nb_iter_per_round_ = 1;
     double          tol_               = default_row_tol(sizeof(cuda_real_type) == 4);
-    // Continuous scheduling, the tail (BatchPfDriver::tail_max_groups_): once
-    // the queue is empty and the live rows fit in tail_max_groups_ groups of
-    // tail_group_size_ slots, the rounds run on those groups only, their
-    // linear solve on a cuDSS handle of tail_group_size_ matrices (0 = off).
-    // Mutable, taken by the next run().
-    int             tail_max_groups_   = 16;
-    int             tail_group_size_   = 15;
+    // Continuous scheduling, the tail (contingency/tail_config.hpp): once the
+    // queue is empty the batch shrinks to the live rows, by whole groups of
+    // tail_config_.cudss.group_size slots with cuDSS, by
+    // tail_config_.own_lu.decrease_step_size slots with the own LU. Mutable,
+    // taken by the next run() (no new driver).
+    TailConfig      tail_config_;
     ReorderingAlg reordering_alg_ = ReorderingAlg::Default;
     MatchingAlg matching_alg_ = MatchingAlg::None;
     PivotEpsilonAlg pivot_epsilon_alg_ = PivotEpsilonAlg::Default;
@@ -118,6 +119,8 @@ struct InjectionSweepSession {
     // Who factorizes / solves the batch Jacobians (linear_solver.hpp); the base
     // case always stays on cuDSS. Next run(); a change builds a new driver.
     LinearSolver linear_solver_ = LinearSolver::Cudss;
+    OwnLuConfig  own_lu_config_;   // linear_solver_options: next run (a new driver when it changes)
+    DiagnosticsConfig diagnostics_config_;   // diagnostics=: next run (a new driver when it changes)
 
     // NR step-scaling (MaxVoltageChange), forwarded to BOTH base_state_'s
     // AcPfNrState AND the batch driver used by run() -- see AcPfNrState's own
@@ -333,6 +336,20 @@ struct InjectionSweepSession {
     RealVect get_or_amps()    const;   // (n_scenarios * n_branches,) real
     RealVect get_ex_amps()    const;   // (n_scenarios * n_branches,) real
     BatchTimings get_timings() const { return timings_; }
+    // The run options report (docs/dev_notes/run_options.md): the Python side stores the last
+    // run's records in its timings, and reads back what the live driver's solver applied
+    // (valid = false before the first run).
+    void set_run_options(std::vector<OptionRecord> records, std::vector<std::string> warnings)
+    {
+        timings_.options = std::move(records);
+        timings_.options_warnings = std::move(warnings);
+    }
+    LinearSolverApplied get_linear_solver_applied() const;
+    // What the live driver's last run did with its continuous tail (valid = false: no run)
+    TailApplied get_tail_applied() const;
+    // The last run's diagnostics (diagnostics.hpp), taken from the driver's batch solvers and the
+    // outer-loop model (their counters reset) into its timings; called right after the run.
+    std::vector<DiagnosticEntry> collect_diagnostics();
     // Per-row outcome of the last run(): Newton iterations run and RowStatus
     // (contingency/row_status.hpp), (n_scenarios,); empty before any run().
     Eigen::VectorXi get_row_iterations() const;

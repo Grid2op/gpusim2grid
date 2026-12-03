@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "linear_solver.hpp"
+#include "async_timers.hpp"
 #include "timing_utils.hpp"
 #include "acpf_nr.hpp"
 #include "contingency_analysis_helper.hpp"   // Contingency, Triplet
@@ -12,6 +13,7 @@
 #include "scenario_sweep_session.hpp"        // ScenarioSweepSession
 #include "contingency/physical_checks_data.hpp"  // PhysicalChecksConfig, BusQPlanData, *ViolationsResult
 #include "contingency/row_status.hpp"           // BatchScheduling, RowStatus
+#include "contingency/tail_config.hpp"          // TailConfig, TailPlan, TailApplied
 #include "dlpack_export.hpp"                 // export_v_base_dlpack etc.
 #include "own_lu/lu_order.hpp"               // own_lu::check_config
 #include "raw_cudss_solve.hpp"               // solve_cudss_raw
@@ -35,6 +37,7 @@
 #include <pybind11/stl.h>
 #include <pybind11/complex.h>
 #include <pybind11/eigen.h>
+#include <pybind11/operators.h>
 
 #include <optional>
 #include <tuple>
@@ -829,6 +832,109 @@ PYBIND11_MODULE(_gpusim2grid, m)
         });
 
     // -----------------------------------------------------------------
+    // Run options report (run_options.hpp, docs/dev_notes/run_options.md)
+    // -----------------------------------------------------------------
+    auto option_record_dict = [](const OptionRecord& r) {
+        pybind11::dict d;
+        d["name"] = r.name; d["value"] = r.value; d["origin"] = r.origin;
+        d["env_name"] = r.env_name; d["applied"] = r.applied; d["note"] = r.note;
+        d["overridden"] = r.overridden;
+        return d;
+    };
+    pybind11::class_<OptionRecord>(m, "OptionRecord",
+        "One row of a run's options report: the requested value (as text), its origin "
+        "('argument' | 'process_default' | 'env_var' | 'default'), the variable it is read from, "
+        "what the solver applied ('-': no read-back), a note, and the lower origins it overrode. "
+        "Built by gpusim2grid._options after each run; see effective_options() on the facades.")
+        .def(pybind11::init<>())
+        .def_readwrite("name", &OptionRecord::name)
+        .def_readwrite("value", &OptionRecord::value)
+        .def_readwrite("origin", &OptionRecord::origin)
+        .def_readwrite("env_name", &OptionRecord::env_name)
+        .def_readwrite("applied", &OptionRecord::applied)
+        .def_readwrite("note", &OptionRecord::note)
+        .def_readwrite("overridden", &OptionRecord::overridden)
+        .def("to_dict", option_record_dict)
+        .def("__repr__", [](const OptionRecord& r) {
+            return "OptionRecord(" + r.name + "=" + r.value + ", origin=" + r.origin
+                 + ", applied=" + r.applied + ")";
+        });
+
+    pybind11::class_<OwnLuConfig>(m, "OwnLuConfig",
+        "linear_solver='own_lu's options as the batch solvers take them (own_lu_config.hpp). Filled by "
+        "gpusim2grid._options from OwnLuOptions; a field left at -1 (integers, flags) or NaN (doubles) is "
+        "'not given' and falls back to its GPUSIM2GRID_* variable.")
+        .def(pybind11::init<>())
+        .def_readwrite("top", &OwnLuConfig::top)
+        .def_readwrite("top_block", &OwnLuConfig::top_block)
+        .def_readwrite("top_block_large", &OwnLuConfig::top_block_large)
+        .def_readwrite("top_large_until", &OwnLuConfig::top_large_until)
+        .def_readwrite("top_fuse_until", &OwnLuConfig::top_fuse_until)
+        .def_readwrite("pdl", &OwnLuConfig::pdl)
+        .def_readwrite("low_rank", &OwnLuConfig::low_rank)
+        .def_readwrite("low_rank_max_rows", &OwnLuConfig::low_rank_max_rows)
+        .def_readwrite("low_rank_max_rhs_rows", &OwnLuConfig::low_rank_max_rhs_rows)
+        .def_readwrite("low_rank_min_matrices", &OwnLuConfig::low_rank_min_matrices)
+        .def_readwrite("low_rank_max_mb", &OwnLuConfig::low_rank_max_mb)
+        .def_readwrite("pivot_eps", &OwnLuConfig::pivot_eps)
+        .def_readwrite("refine_all", &OwnLuConfig::refine_all)
+        .def_readwrite("fuse", &OwnLuConfig::fuse)
+        .def_readwrite("plan_cache", &OwnLuConfig::plan_cache)
+        .def("__eq__", [](const OwnLuConfig& a, const OwnLuConfig& b) { return a == b; });
+
+    // Diagnostics as data (diagnostics.hpp, docs/dev_notes/run_options.md)
+    pybind11::class_<DiagnosticsConfig>(m, "DiagnosticsConfig",
+        "The diagnostics a session's next run takes, every field resolved by the Python side "
+        "(gpusim2grid.Diagnostics, then process default, then GPUSIM2GRID_* variable, then default). "
+        "Part of the driver's configuration: a change builds a new driver.")
+        .def(pybind11::init<>())
+        .def_readwrite("count_pivots", &DiagnosticsConfig::count_pivots)
+        .def_readwrite("profile", &DiagnosticsConfig::profile)
+        .def_readwrite("low_rank_check", &DiagnosticsConfig::low_rank_check)
+        .def_readwrite("dump_j", &DiagnosticsConfig::dump_j)
+        .def_readwrite("dump_j_max", &DiagnosticsConfig::dump_j_max)
+        .def("__eq__", [](const DiagnosticsConfig& a, const DiagnosticsConfig& b) { return a == b; });
+    pybind11::class_<DiagnosticEntry>(m, "DiagnosticEntry",
+        "One value a run measured about itself: who (source, e.g. 'forward/low_rank', 'outer/host'), "
+        "what (name), the value in `unit` ('' = a count), and the calls behind a time (count, -1 = n/a).")
+        .def(pybind11::init<>())
+        .def_readwrite("source", &DiagnosticEntry::source)
+        .def_readwrite("name", &DiagnosticEntry::name)
+        .def_readwrite("value", &DiagnosticEntry::value)
+        .def_readwrite("count", &DiagnosticEntry::count)
+        .def_readwrite("unit", &DiagnosticEntry::unit)
+        .def("__repr__", [](const DiagnosticEntry& e) {
+            return "<DiagnosticEntry " + e.source + " | " + e.name + " = " + std::to_string(e.value)
+                + (e.unit.empty() ? "" : " " + e.unit) + ">";
+        });
+
+    pybind11::class_<LinearSolverApplied>(m, "LinearSolverApplied",
+        "What the forward batch solver of a session's live driver does (valid = False before "
+        "the first run): the 'applied' column of the run options report.")
+        .def_readonly("valid", &LinearSolverApplied::valid)
+        .def_readonly("solver", &LinearSolverApplied::solver)
+        .def_readonly("top", &LinearSolverApplied::top)
+        .def_readonly("pivot_eps", &LinearSolverApplied::pivot_eps)
+        .def_readonly("refine_all", &LinearSolverApplied::refine_all)
+        .def_readonly("fuse", &LinearSolverApplied::fuse)
+        .def_readonly("plan_cache", &LinearSolverApplied::plan_cache)
+        .def_readonly("top_block", &LinearSolverApplied::top_block)
+        .def_readonly("top_block_large", &LinearSolverApplied::top_block_large)
+        .def_readonly("top_large_until", &LinearSolverApplied::top_large_until)
+        .def_readonly("top_fuse_until", &LinearSolverApplied::top_fuse_until)
+        .def_readonly("pdl", &LinearSolverApplied::pdl)
+        .def_readonly("low_rank_requested", &LinearSolverApplied::low_rank_requested)
+        .def_readonly("low_rank_armed", &LinearSolverApplied::low_rank_armed)
+        .def_readonly("low_rank_reason", &LinearSolverApplied::low_rank_reason)
+        .def_readonly("low_rank_max_rows", &LinearSolverApplied::low_rank_max_rows)
+        .def_readonly("low_rank_max_rhs_rows", &LinearSolverApplied::low_rank_max_rhs_rows)
+        .def_readonly("low_rank_min_matrices", &LinearSolverApplied::low_rank_min_matrices)
+        .def_readonly("low_rank_max_mb", &LinearSolverApplied::low_rank_max_mb)
+        .def_readonly("low_rank_factorizations", &LinearSolverApplied::low_rank_factorizations)
+        .def_readonly("low_rank_matrices_seen", &LinearSolverApplied::low_rank_matrices_seen)
+        .def_readonly("low_rank_matrices_taken", &LinearSolverApplied::low_rank_matrices_taken);
+
+    // -----------------------------------------------------------------
     // BatchTimings — returned by run_contingency_analysis_gpu and
     // run_injection_sweep_gpu.  Exposed under the legacy alias
     // "ContingencyTimings" as well (see m.attr() below) so that existing
@@ -999,8 +1105,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "Continuous scheduling: useful row-iterations / slot-iterations run (all S slots "
                       "per round, the compacted ones in the tail)")
         .def_readonly("n_tail_rounds", &BatchTimings::n_tail_rounds,
-                      "Continuous scheduling: rounds run on the compacted live rows with the "
-                      "small cuDSS handle (tail_max_groups)")
+                      "Continuous scheduling: rounds run on the compacted live rows (the tail: "
+                      "cudss_tail / own_lu_tail)")
         .def_readonly("n_main_row_rounds", &BatchTimings::n_main_row_rounds,
                       "Continuous scheduling: live rows summed over the rounds before the tail")
         .def_property_readonly("round_records", [](const BatchTimings& t) {
@@ -1081,6 +1187,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readonly("cudss_user_perm_honoured", &BatchTimings::cudss_user_perm_honoured,
                       "Prototype: 1 if cuDSS's reordering equals the user permutation "
                       "(reordering_alg='ls2g_constrained'), 0 if not, -1 without one")
+        .def_readonly("options", &BatchTimings::options,
+                      "list[OptionRecord]: the run's options report (empty when the run did not "
+                      "go through a facade or engine). See effective_options() on the facades.")
+        .def_readonly("options_warnings", &BatchTimings::options_warnings,
+                      "list[str]: the warnings of the run's options report (unknown or ineffective "
+                      "GPUSIM2GRID_* variables, ...).")
+        .def_readonly("diagnostics", &BatchTimings::diagnostics,
+                      "list[DiagnosticEntry]: what the run measured about itself (the batch solvers' "
+                      "structure and counters, the low-rank path's, the outer-loop models' profile...). "
+                      "See diagnostic_data() on the facades.")
         .def_readonly("cudss_npivots_total", &BatchTimings::cudss_npivots_total,
                       "Prototype: CUDSS_DATA_NPIVOTS summed over the forward factorizations "
                       "(GPUSIM2GRID_COUNT_PIVOTS set; -1 otherwise)")
@@ -1143,7 +1259,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "report it, overstating that call's true incremental wall time by roughly "
                       "that amount.")
         // --- to_dict: nested dict view of the coarse buckets and what they're made of ---
-        .def("to_dict", [](const BatchTimings& t) {
+        .def("to_dict", [option_record_dict](const BatchTimings& t) {
             namespace py = pybind11;
 
             auto entry_dict = [](const TimingEntry& e) {
@@ -1243,6 +1359,18 @@ PYBIND11_MODULE(_gpusim2grid, m)
             wall["main_phase_ms"]   = t.t_main_phase_wall_ms;
             wall["tail_phase_ms"]   = t.t_tail_phase_wall_ms;
             result["wall"]         = wall;
+            py::list options;
+            for (const OptionRecord& r : t.options) options.append(option_record_dict(r));
+            result["options"]      = options;
+            result["options_warnings"] = t.options_warnings;
+            py::list diagnostics;
+            for (const DiagnosticEntry& e : t.diagnostics) {
+                py::dict d;
+                d["source"] = e.source; d["name"] = e.name; d["value"] = e.value;
+                d["count"] = e.count; d["unit"] = e.unit;
+                diagnostics.append(d);
+            }
+            result["diagnostics"]  = diagnostics;
             return result;
         }, "Nested dict view of the coarse timing buckets: "
            "{'total': ms, 'cpu_preproc': {'total': ms, ...}, 'h2d': {'total': ms, ...}, "
@@ -1946,6 +2074,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          "Copy extremity-terminal ampere flows to host: (n_contingencies * n_branches,). "
          "Requires compute_flows().")
+    .def("set_run_options", &ContingencyAnalysisSession::set_run_options, pybind11::arg("records"),
+         pybind11::arg("warnings") = std::vector<std::string>{},
+         "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
+         "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("collect_diagnostics", &ContingencyAnalysisSession::collect_diagnostics,
+         "list[DiagnosticEntry]: the last run's diagnostics, taken from the batch solvers and the "
+         "outer-loop model (their counters reset) and stored in the timings. Call once, right after run().")
+    .def("get_linear_solver_applied", &ContingencyAnalysisSession::get_linear_solver_applied,
+         "LinearSolverApplied: what the live driver's forward solver does (valid = False "
+         "before the first run).")
     .def("get_timings",    &ContingencyAnalysisSession::get_timings,
          "Return the :class:`BatchTimings` from the most recent run().")
     .def_property_readonly("n_contingencies", &ContingencyAnalysisSession::n_contingencies,
@@ -2021,29 +2159,26 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_readwrite("nb_iter_per_round", &ContingencyAnalysisSession::nb_iter_per_round_,
                    "Continuous scheduling: NR iterations between two convergence checks "
                    "(takes effect on the next run())")
-    .def_readwrite("tail_max_groups", &ContingencyAnalysisSession::tail_max_groups_,
-                   "Continuous scheduling: once the queue is empty and the live rows fit in "
-                   "this many groups of tail_group_size slots, the rounds run on those groups "
-                   "only, their linear solve on a cuDSS handle of tail_group_size matrices "
-                   "cycled over them (0 = off; calibrate_tail_max_groups() measures a value). "
-                   "Takes effect on the next run()")
-    .def_readwrite("tail_group_size", &ContingencyAnalysisSession::tail_group_size_,
-                   "Continuous scheduling: matrices of the tail's cuDSS handle (default 15: "
-                   "cuDSS 0.8.0's uniform batch costs over an order of magnitude more from 16 "
-                   "on). Takes effect on the next run()")
-    .def("calibrate_tail_max_groups",
-         [](const ContingencyAnalysisSession& s, int n_repeat, int batch_size) {
-             return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
-                                          s.tail_group_size_, n_repeat, s.reordering_alg_,
-                                          s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_);
+    .def_readwrite("tail_config", &ContingencyAnalysisSession::tail_config_,
+                   "TailConfig: the continuous tail's settings, cuDSS's and the own LU's (the run "
+                   "uses its linear solver's). Takes effect on the next run(), no new driver")
+    .def("get_tail_applied", &ContingencyAnalysisSession::get_tail_applied,
+         "TailApplied: what the live driver's last run did with its continuous tail "
+         "(valid = False before the first run)")
+    .def("calibrate_tail_cudss",
+         [](ContingencyAnalysisSession& s, int n_repeat, int batch_size, int group_size) {
+             return calibrate_tail_cudss(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
+                                         group_size > 0 ? group_size : s.tail_config_.cudss.group_size,
+                                         n_repeat, s.reordering_alg_, s.matching_alg_,
+                                         s.pivot_epsilon_alg_, s.ir_n_steps_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
-         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
-         "Measure a tail_max_groups for this session: REFACTORIZATION + SOLVE of the base "
-         "case's J on a cuDSS handle of batch_size matrices (-1: the session's) and on one "
-         "of tail_group_size matrices, n_repeat times each (TailCalibration). Does not set "
-         "anything. Allocates batch_size systems and their factors while it runs.")
+         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1, pybind11::arg("group_size") = -1,
+         "Measure a cudss_tail nb_groups for this session: REFACTORIZATION + SOLVE of the "
+         "base case's J with cuDSS on a handle of batch_size matrices (-1: the session's) "
+         "and on one of group_size matrices (-1: tail_config.cudss.group_size), n_repeat "
+         "times each (TailCalibration). Sets nothing. Allocates batch_size systems and "
+         "their factors while it runs.")
     .def_readwrite("tol", &ContingencyAnalysisSession::tol_,
                    "A row has converged when ||F||inf < tol: decides when it leaves "
                    "(continuous) and its RowStatus (both schedules). Takes effect on the next run()")
@@ -2068,6 +2203,11 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "default) works here. The other values only work on "
                    "AcPfNrSession's single-system solve, and even there "
                    "MaxDiagProduct/Auto have been observed to silently produce NaN.")
+    .def_readwrite("diagnostics_config", &ContingencyAnalysisSession::diagnostics_config_,
+                   "DiagnosticsConfig: the diagnostics of the next run (a new driver when it changes).")
+    .def_readwrite("own_lu_config", &ContingencyAnalysisSession::own_lu_config_,
+                   "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
+                   "Takes effect on the next run (a new driver when it changes).")
     .def_readwrite("linear_solver", &ContingencyAnalysisSession::linear_solver_,
                    "LinearSolver: who factorizes and solves the batch Jacobians (Cudss, or OwnLu: "
                    "the batched LU of our own, its order chosen on the host from reordering_alg). "
@@ -2386,6 +2526,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          "Copy extremity-terminal ampere flows to host: (n_scenarios * n_branches,). "
          "Requires compute_flows().")
+    .def("set_run_options", &InjectionSweepSession::set_run_options, pybind11::arg("records"),
+         pybind11::arg("warnings") = std::vector<std::string>{},
+         "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
+         "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("collect_diagnostics", &InjectionSweepSession::collect_diagnostics,
+         "list[DiagnosticEntry]: the last run's diagnostics, taken from the batch solvers and the "
+         "outer-loop model (their counters reset) and stored in the timings. Call once, right after run().")
+    .def("get_linear_solver_applied", &InjectionSweepSession::get_linear_solver_applied,
+         "LinearSolverApplied: what the live driver's forward solver does (valid = False "
+         "before the first run).")
     .def("get_timings",    &InjectionSweepSession::get_timings,
          "Return the :class:`BatchTimings` from the most recent run().")
     .def_property_readonly("n_scenarios", &InjectionSweepSession::n_scenarios,
@@ -2410,29 +2560,26 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_readwrite("nb_iter_per_round", &InjectionSweepSession::nb_iter_per_round_,
                    "Continuous scheduling: NR iterations between two convergence checks "
                    "(takes effect on the next run())")
-    .def_readwrite("tail_max_groups", &InjectionSweepSession::tail_max_groups_,
-                   "Continuous scheduling: once the queue is empty and the live rows fit in "
-                   "this many groups of tail_group_size slots, the rounds run on those groups "
-                   "only, their linear solve on a cuDSS handle of tail_group_size matrices "
-                   "cycled over them (0 = off; calibrate_tail_max_groups() measures a value). "
-                   "Takes effect on the next run()")
-    .def_readwrite("tail_group_size", &InjectionSweepSession::tail_group_size_,
-                   "Continuous scheduling: matrices of the tail's cuDSS handle (default 15: "
-                   "cuDSS 0.8.0's uniform batch costs over an order of magnitude more from 16 "
-                   "on). Takes effect on the next run()")
-    .def("calibrate_tail_max_groups",
-         [](const InjectionSweepSession& s, int n_repeat, int batch_size) {
-             return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
-                                          s.tail_group_size_, n_repeat, s.reordering_alg_,
-                                          s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_);
+    .def_readwrite("tail_config", &InjectionSweepSession::tail_config_,
+                   "TailConfig: the continuous tail's settings, cuDSS's and the own LU's (the run "
+                   "uses its linear solver's). Takes effect on the next run(), no new driver")
+    .def("get_tail_applied", &InjectionSweepSession::get_tail_applied,
+         "TailApplied: what the live driver's last run did with its continuous tail "
+         "(valid = False before the first run)")
+    .def("calibrate_tail_cudss",
+         [](InjectionSweepSession& s, int n_repeat, int batch_size, int group_size) {
+             return calibrate_tail_cudss(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
+                                         group_size > 0 ? group_size : s.tail_config_.cudss.group_size,
+                                         n_repeat, s.reordering_alg_, s.matching_alg_,
+                                         s.pivot_epsilon_alg_, s.ir_n_steps_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
-         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
-         "Measure a tail_max_groups for this session: REFACTORIZATION + SOLVE of the base "
-         "case's J on a cuDSS handle of batch_size matrices (-1: the session's) and on one "
-         "of tail_group_size matrices, n_repeat times each (TailCalibration). Does not set "
-         "anything. Allocates batch_size systems and their factors while it runs.")
+         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1, pybind11::arg("group_size") = -1,
+         "Measure a cudss_tail nb_groups for this session: REFACTORIZATION + SOLVE of the "
+         "base case's J with cuDSS on a handle of batch_size matrices (-1: the session's) "
+         "and on one of group_size matrices (-1: tail_config.cudss.group_size), n_repeat "
+         "times each (TailCalibration). Sets nothing. Allocates batch_size systems and "
+         "their factors while it runs.")
     .def_readwrite("tol", &InjectionSweepSession::tol_,
                    "A row has converged when ||F||inf < tol: decides when it leaves "
                    "(continuous) and its RowStatus (both schedules). Takes effect on the next run()")
@@ -2457,6 +2604,11 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "default) works here. The other values only work on "
                    "AcPfNrSession's single-system solve, and even there "
                    "MaxDiagProduct/Auto have been observed to silently produce NaN.")
+    .def_readwrite("diagnostics_config", &InjectionSweepSession::diagnostics_config_,
+                   "DiagnosticsConfig: the diagnostics of the next run (a new driver when it changes).")
+    .def_readwrite("own_lu_config", &InjectionSweepSession::own_lu_config_,
+                   "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
+                   "Takes effect on the next run (a new driver when it changes).")
     .def_readwrite("linear_solver", &InjectionSweepSession::linear_solver_,
                    "LinearSolver: who factorizes and solves the batch Jacobians (Cudss, or OwnLu: "
                    "the batched LU of our own, its order chosen on the host from reordering_alg). "
@@ -2895,6 +3047,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
          pybind11::call_guard<pybind11::gil_scoped_release>(),
          "Copy extremity-terminal ampere flows to host: (n_scenarios * n_branches,). "
          "Requires compute_flows().")
+    .def("set_run_options", &ScenarioSweepSession::set_run_options, pybind11::arg("records"),
+         pybind11::arg("warnings") = std::vector<std::string>{},
+         "Store the run options report (list[OptionRecord], list[str]) in the last run's timings "
+         "(gpusim2grid._options; see effective_options() on the facades).")
+    .def("collect_diagnostics", &ScenarioSweepSession::collect_diagnostics,
+         "list[DiagnosticEntry]: the last run's diagnostics, taken from the batch solvers and the "
+         "outer-loop model (their counters reset) and stored in the timings. Call once, right after run().")
+    .def("get_linear_solver_applied", &ScenarioSweepSession::get_linear_solver_applied,
+         "LinearSolverApplied: what the live driver's forward solver does (valid = False "
+         "before the first run).")
     .def("get_timings",    &ScenarioSweepSession::get_timings,
          "Return the :class:`BatchTimings` from the most recent run().")
     .def("get_disconnected", &ScenarioSweepSession::get_disconnected,
@@ -2955,29 +3117,26 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_readwrite("nb_iter_per_round", &ScenarioSweepSession::nb_iter_per_round_,
                    "Continuous scheduling: NR iterations between two convergence checks "
                    "(takes effect on the next run())")
-    .def_readwrite("tail_max_groups", &ScenarioSweepSession::tail_max_groups_,
-                   "Continuous scheduling: once the queue is empty and the live rows fit in "
-                   "this many groups of tail_group_size slots, the rounds run on those groups "
-                   "only, their linear solve on a cuDSS handle of tail_group_size matrices "
-                   "cycled over them (0 = off; calibrate_tail_max_groups() measures a value). "
-                   "Takes effect on the next run()")
-    .def_readwrite("tail_group_size", &ScenarioSweepSession::tail_group_size_,
-                   "Continuous scheduling: matrices of the tail's cuDSS handle (default 15: "
-                   "cuDSS 0.8.0's uniform batch costs over an order of magnitude more from 16 "
-                   "on). Takes effect on the next run()")
-    .def("calibrate_tail_max_groups",
-         [](const ScenarioSweepSession& s, int n_repeat, int batch_size) {
-             return calibrate_tail_groups(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
-                                          s.tail_group_size_, n_repeat, s.reordering_alg_,
-                                          s.matching_alg_, s.pivot_epsilon_alg_, s.ir_n_steps_,
-                                          s.linear_solver_);
+    .def_readwrite("tail_config", &ScenarioSweepSession::tail_config_,
+                   "TailConfig: the continuous tail's settings, cuDSS's and the own LU's (the run "
+                   "uses its linear solver's). Takes effect on the next run(), no new driver")
+    .def("get_tail_applied", &ScenarioSweepSession::get_tail_applied,
+         "TailApplied: what the live driver's last run did with its continuous tail "
+         "(valid = False before the first run)")
+    .def("calibrate_tail_cudss",
+         [](ScenarioSweepSession& s, int n_repeat, int batch_size, int group_size) {
+             return calibrate_tail_cudss(*s.base_state_, batch_size > 0 ? batch_size : s.batch_size_,
+                                         group_size > 0 ? group_size : s.tail_config_.cudss.group_size,
+                                         n_repeat, s.reordering_alg_, s.matching_alg_,
+                                         s.pivot_epsilon_alg_, s.ir_n_steps_);
          },
          pybind11::call_guard<pybind11::gil_scoped_release>(),
-         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1,
-         "Measure a tail_max_groups for this session: REFACTORIZATION + SOLVE of the base "
-         "case's J on a cuDSS handle of batch_size matrices (-1: the session's) and on one "
-         "of tail_group_size matrices, n_repeat times each (TailCalibration). Does not set "
-         "anything. Allocates batch_size systems and their factors while it runs.")
+         pybind11::arg("n_repeat") = 5, pybind11::arg("batch_size") = -1, pybind11::arg("group_size") = -1,
+         "Measure a cudss_tail nb_groups for this session: REFACTORIZATION + SOLVE of the "
+         "base case's J with cuDSS on a handle of batch_size matrices (-1: the session's) "
+         "and on one of group_size matrices (-1: tail_config.cudss.group_size), n_repeat "
+         "times each (TailCalibration). Sets nothing. Allocates batch_size systems and "
+         "their factors while it runs.")
     .def_readwrite("tol", &ScenarioSweepSession::tol_,
                    "A row has converged when ||F||inf < tol: decides when it leaves "
                    "(continuous) and its RowStatus (both schedules). Takes effect on the next run()")
@@ -2996,6 +3155,11 @@ PYBIND11_MODULE(_gpusim2grid, m)
                    "(MatchingAlg enum; takes effect on the next run(), which always "
                    "reruns ANALYSIS). Only NoMatching (the default) works in this "
                    "session's batch mode.")
+    .def_readwrite("diagnostics_config", &ScenarioSweepSession::diagnostics_config_,
+                   "DiagnosticsConfig: the diagnostics of the next run (a new driver when it changes).")
+    .def_readwrite("own_lu_config", &ScenarioSweepSession::own_lu_config_,
+                   "OwnLuConfig: linear_solver='own_lu's options (fields not given: their variables). "
+                   "Takes effect on the next run (a new driver when it changes).")
     .def_readwrite("linear_solver", &ScenarioSweepSession::linear_solver_,
                    "LinearSolver: who factorizes and solves the batch Jacobians (Cudss, or OwnLu: "
                    "the batched LU of our own, its order chosen on the host from reordering_alg). "
@@ -4078,9 +4242,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "values were doubled meanwhile; -1 = not run)");
 
     pybind11::class_<TailCalibration>(m, "TailCalibration",
-        "calibrate_tail_max_groups() output: mean wall ms of one REFACTORIZATION + SOLVE on "
-        "the full batch and on one group of the continuous tail, and the tail_max_groups "
-        "they imply.")
+        "calibrate_tail_cudss() output: mean wall ms of one cuDSS REFACTORIZATION + SOLVE on "
+        "the full batch and on one group of the continuous tail, and the cudss_tail "
+        "nb_groups they imply.")
         .def_readonly("batch_size", &TailCalibration::batch_size)
         .def_readonly("group_size", &TailCalibration::group_size)
         .def_readonly("n_repeat", &TailCalibration::n_repeat)
@@ -4088,7 +4252,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
                       "Mean wall ms of REFACTORIZATION + SOLVE on batch_size matrices")
         .def_readonly("t_group_ms", &TailCalibration::t_group_ms,
                       "Mean wall ms of REFACTORIZATION + SOLVE on group_size matrices")
-        .def_readonly("max_groups", &TailCalibration::max_groups,
+        .def_readonly("nb_groups", &TailCalibration::nb_groups,
                       "floor(t_full_ms / t_group_ms): the tail's groups pay up to this many "
                       "(0 when group_size >= batch_size)")
         .def("__repr__", [](const TailCalibration& c) {
@@ -4096,8 +4260,70 @@ PYBIND11_MODULE(_gpusim2grid, m)
                 + ", group_size=" + std::to_string(c.group_size)
                 + ", t_full_ms=" + std::to_string(c.t_full_ms)
                 + ", t_group_ms=" + std::to_string(c.t_group_ms)
-                + ", max_groups=" + std::to_string(c.max_groups) + ")";
+                + ", nb_groups=" + std::to_string(c.nb_groups) + ")";
         });
+
+    pybind11::class_<CudssTailConfig>(m, "CudssTailConfig",
+        "The continuous tail with cuDSS (contingency/tail_config.hpp): whole groups of "
+        "group_size matrices on one more cuDSS handle, at most nb_groups of them "
+        "(-1: floor((slots / 2) / group_size), the tail starts once half the batch is free).")
+        .def(pybind11::init<>())
+        .def_readwrite("enabled", &CudssTailConfig::enabled)
+        .def_readwrite("group_size", &CudssTailConfig::group_size)
+        .def_readwrite("nb_groups", &CudssTailConfig::nb_groups)
+        .def(pybind11::self == pybind11::self);
+    pybind11::class_<OwnLuTailConfig>(m, "OwnLuTailConfig",
+        "The continuous tail with the own LU (contingency/tail_config.hpp): the batch starts "
+        "decreasing once decrease_start_free_slots slots are free, then by "
+        "decrease_step_size slots at a time (S - f, S - f - k, ..., then 1).")
+        .def(pybind11::init<>())
+        .def_readwrite("enabled", &OwnLuTailConfig::enabled)
+        .def_readwrite("decrease_start_free_slots", &OwnLuTailConfig::decrease_start_free_slots)
+        .def_readwrite("decrease_step_size", &OwnLuTailConfig::decrease_step_size)
+        .def(pybind11::self == pybind11::self);
+    pybind11::class_<TailConfig>(m, "TailConfig",
+        "Both linear solvers' tail settings; a run uses its solver's (built by the facades "
+        "from cudss_tail / own_lu_tail).")
+        .def(pybind11::init<>())
+        .def_readwrite("cudss", &TailConfig::cudss)
+        .def_readwrite("own_lu", &TailConfig::own_lu)
+        .def(pybind11::self == pybind11::self);
+    pybind11::class_<TailPlan>(m, "TailPlan",
+        "make_tail_plan() output: what a continuous run of n_slots slots does with its tail.")
+        .def_readonly("on", &TailPlan::on)
+        .def_readonly("prefix", &TailPlan::prefix)
+        .def_readonly("n_slots", &TailPlan::n_slots)
+        .def_readonly("first", &TailPlan::first)
+        .def_readonly("step", &TailPlan::step)
+        .def_readonly("nb_groups", &TailPlan::nb_groups)
+        .def_readonly("reason", &TailPlan::reason);
+    m.def("check_tail_config", &check_tail_config, pybind11::arg("config"),
+          "Raise ValueError naming the first out-of-range field of a TailConfig.");
+    m.def("default_cudss_tail_nb_groups", &default_cudss_tail_nb_groups,
+          pybind11::arg("n_slots"), pybind11::arg("group_size"),
+          "floor((n_slots / 2) / group_size): cudss_tail's default nb_groups.");
+    m.def("make_tail_plan", &make_tail_plan, pybind11::arg("config"), pybind11::arg("own_lu"),
+          pybind11::arg("refactor_every"), pybind11::arg("n_slots"),
+          "The tail a continuous run of n_slots slots runs (host only, what the driver uses).");
+    m.def("tail_slots", &tail_slots, pybind11::arg("plan"), pybind11::arg("n_cur"), pybind11::arg("n_live"),
+          "The slot count a round runs on with n_live live rows and an empty queue, the rounds "
+          "running on n_cur slots now (0 = unchanged). Host only, what the driver uses.");
+    pybind11::class_<TailApplied>(m, "TailApplied",
+        "What a session's last run did with its continuous tail (valid = False before the "
+        "first run): the 'applied' column of the run options report.")
+        .def_readonly("valid", &TailApplied::valid)
+        .def_readonly("solver", &TailApplied::solver)
+        .def_readonly("on", &TailApplied::on)
+        .def_readonly("reason", &TailApplied::reason)
+        .def_readonly("n_slots", &TailApplied::n_slots)
+        .def_readonly("group_size", &TailApplied::group_size)
+        .def_readonly("nb_groups", &TailApplied::nb_groups)
+        .def_readonly("decrease_start_free_slots", &TailApplied::decrease_start_free_slots)
+        .def_readonly("decrease_step_size", &TailApplied::decrease_step_size)
+        .def_readonly("entered_slots", &TailApplied::entered_slots)
+        .def_readonly("entered_live", &TailApplied::entered_live)
+        .def_readonly("last_slots", &TailApplied::last_slots)
+        .def_readonly("rounds", &TailApplied::rounds);
 
     m.def("check_own_lu_config", &own_lu::check_config,
         pybind11::arg("reordering_alg"), pybind11::arg("matching_alg"),
@@ -4122,6 +4348,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
         pybind11::arg("handle_launch") = "serial",
         pybind11::arg("linear_solver") = LinearSolver::Cudss,
         pybind11::arg("n_active") = 0,
+        pybind11::arg("own_lu_config") = OwnLuConfig{},
         "Time gpusim2grid's CudssBatchSolver (the NR driver's own cuDSS path, "
         "same batch-mode env variables and config knobs) on an arbitrary CSR "
         "matrix replicated batch_size times: ANALYSIS, FACTORIZATION, then "
@@ -4137,6 +4364,12 @@ PYBIND11_MODULE(_gpusim2grid, m)
         "n_active > 0 (own LU): the active-prefix check (active_max_rel_residual, "
         "n_inactive_touched, inactive_max_rel_residual).");
 
+    m.def("set_async_timers", &set_async_timers, pybind11::arg("on"),
+          "Process-wide: the per-phase timers stop waiting for the GPU (their gpu_ms reads 0). The batch "
+          "facades set it before every run from the async_timers option (process default, else "
+          "GPUSIM2GRID_ASYNC_TIMERS); see docs/dev_notes/run_options.md.");
+    m.def("get_async_timers", &get_async_timers,
+          "Whether the per-phase timers run without waiting for the GPU (set_async_timers).");
     m.def("clear_solver_cache", [] {
             own_lu::clear_plan_cache();
 #ifdef GPUSIM2GRID_HAVE_TOP_LU
@@ -4146,7 +4379,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
         pybind11::call_guard<pybind11::gil_scoped_release>(),
         "Free what linear_solver='own_lu' keeps per Jacobian pattern after its solvers are gone (the last 4 "
         "patterns, so that a new session on one of them starts faster): host memory, and device memory with "
-        "GPUSIM2GRID_OWN_LU_TOP=1. Safe while sessions are alive: they keep what they use. The next session "
+        "own LU top (OwnLuOptions.top). Safe while sessions are alive: they keep what they use. The next session "
         "on a pattern rebuilds it.");
 #ifdef GPUSIM2GRID_HAVE_TOP_LU
     m.def("_own_lu_top_pdl_probe", &top_lu::pdl_probe,

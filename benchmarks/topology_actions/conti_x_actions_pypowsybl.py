@@ -308,8 +308,8 @@ def run(args: argparse.Namespace) -> pd.DataFrame:
         strategy_warm_start=not args.no_warm_start,
         **kw,
     )
-    if args.settings == "perf":
-        ca.tail_max_groups, ca.tail_group_size = args.batch, 1
+    # perf: the own LU's continuous tail is on by default (own_lu_tail: the batch shrinks from the
+    # first free slot, one slot at a time)
     ca.add_contingencies_by_branch_id([[index[c]] for c in ctg_ids])
     expressible = [i for i, a in enumerate(translated) if a is not None]
     combo_action = {combos[i]: k for k, i in enumerate(expressible)}

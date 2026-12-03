@@ -545,8 +545,7 @@ def test_controllers_follow_their_row_through_the_continuous_tail(solver_atol):
     grid = _grid_group()
     conts = [([b], [], [], [1 + (b % 3)]) for b in range(7)] * 2
     ca = ContingencyAnalysisGPU(grid, scheduling="continuous", nb_iter=MAX_IT, tol=1e-9 / grid.get_sn_mva(), tol_base=TOL)
-    ca.tail_max_groups = 1
-    ca.tail_group_size = 4
+    ca.cudss_tail = {"nb_groups": 1, "group_size": 4}
     ca.add_contingencies(conts)
     ca.compute(batch_size=12)
     assert ca.timings.n_slot_moves > 0
@@ -797,8 +796,7 @@ def test_a_tripped_line_follows_its_row_through_the_continuous_tail(solver_atol)
     conts = [_ctg(HVDC, [0], [b]) for b in branches] + [_ctg(HVDC, [], [b]) for b in branches]
     ca = ContingencyAnalysisGPU(grid, scheduling="continuous", nb_iter=MAX_IT, tol=1e-9 / grid.get_sn_mva(),
                                 tol_base=TOL)
-    ca.tail_max_groups = 1
-    ca.tail_group_size = 4
+    ca.cudss_tail = {"nb_groups": 1, "group_size": 4}
     ca.add_contingencies(conts)
     ca.compute(batch_size=12)
     assert ca.timings.n_slot_moves > 0

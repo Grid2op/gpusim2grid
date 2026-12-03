@@ -46,11 +46,14 @@
 #include <string>
 
 #include "../dtypes.hpp"
+#include "../run_options.hpp"
+#include "../own_lu_config.hpp"
+#include "../diagnostics.hpp"
 #include "lu_plan.hpp"
 
 namespace own_lu {
 
-// The default relative pivot clamp (GPUSIM2GRID_OWN_LU_EPS overrides it):
+// The default relative pivot clamp (OwnLuConfig::pivot_eps overrides it):
 // 1e-12 in FP64; FP32 cannot resolve that (a clamped pivot then gives garbage
 // factors and refinement diverges), so 1e-5 there.
 constexpr double default_pivot_eps()
@@ -67,15 +70,10 @@ constexpr double weak_pivot_cutoff()
     return sizeof(cuda_real_type) == 4 ? 1e-5 : 1e-10;
 }
 
-// What refine() refines: by default only the matrices whose last factorization met a weak pivot
-// (weak_pivot_cutoff, the clamped ones included) -- a refinement step changes the others' solution by
-// rounding only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of 0.354 s for 17
-// clamped pivots in ~21 000 factorizations). GPUSIM2GRID_OWN_LU_IR=all: every matrix, as before.
-inline bool own_lu_refine_all()
-{
-    const char* e = std::getenv("GPUSIM2GRID_OWN_LU_IR");
-    return e != nullptr && std::string(e) == "all";
-}
+// What refine() refines (OwnLuConfig::refine_all): by default only the matrices whose last factorization
+// met a weak pivot (weak_pivot_cutoff, the clamped ones included) -- a refinement step changes the others'
+// solution by rounding only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of
+// 0.354 s for 17 clamped pivots in ~21 000 factorizations); 'all': every matrix, as before.
 
 class BatchedLu {
 public:
@@ -91,7 +89,7 @@ public:
     // b, x: [B × n] slot-major. x may alias b (but then b is gone: no refine()).
     void solve(const cuda_real_type* b, cuda_real_type* x);
     // x += LU^-1 (b - A x), `steps` times, for the matrices whose factorization
-    // clamped a pivot (own_lu_refine_all(): every matrix); the others' x is left
+    // clamped a pivot (OwnLuConfig::refine_all: every matrix); the others' x is left
     // as solve() gave it. A = values on (indptr, indices), device CSR of the
     // plan's pattern. Needs b intact: x must not alias b (std::invalid_argument
     // when steps > 0).
@@ -123,10 +121,40 @@ public:
     long long contributions() const { return contributions_; }
     bool initialized() const { return B_ > 0; }
 
+    // The options init() takes (linear_solver_options, resolved by the Python side)
+    void set_config(const OwnLuConfig& c) { cfg_ = c; }
+    // The diagnostics asked for (diagnostics.hpp; BatchedLu has none that cost anything)
+    void set_diagnostics(const DiagnosticsConfig& d) { diag_ = d; }
+    // Its diagnostics (diagnostics.hpp): the structure of its launches, computed at init()
+    void take_diagnostics(std::vector<DiagnosticEntry>& out, const std::string& source) const
+    {
+        add_diag(out, source, "dimension", n_);
+        add_diag(out, source, "matrices", B_);
+        add_diag(out, source, "levels", levels_);
+        add_diag(out, source, "LU entries", n_ent_);
+        for (const auto& kv : launch_stats_) add_diag(out, source, kv.first, kv.second);
+        add_diag(out, source, "launches per solve (fused runs counted once)", solve_launches());
+    }
+
+    // What this solver uses (the run options report, run_options.hpp)
+    void fill_applied(LinearSolverApplied& a) const
+    {
+        a.top = false;
+        a.pivot_eps = eps_;
+        a.refine_all = refine_all_;
+        a.fuse = fuse_on_;
+        a.plan_cache = cfg_.plan_cache != 0;
+    }
+
 private:
     // solve() on the matrices `mask` selects (clamp counts > 0; nullptr: all)
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask);
     bool refine_all_ = false;
+    bool fuse_on_ = false;   // init(): narrow solve levels fused (OwnLuConfig::fuse and device support)
+    OwnLuConfig cfg_;
+    DiagnosticsConfig diag_;
+    // init(): per phase (factor / forward / backward) its launches, their widths, the fusable ones
+    std::vector<std::pair<std::string, double>> launch_stats_;
     struct Launch { int offset, count, k; bool is_u; };
     // a triangular solve's steps: one launch, or a run of consecutive narrow levels (each fitting one
     // pass of a 32-warp block: count * k <= 32) in one fused kernel, levels [first, last) of the run

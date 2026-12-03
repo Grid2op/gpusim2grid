@@ -8,6 +8,7 @@
 // =============================================================================
 
 #include "warmup.hpp"
+#include "async_timers.hpp"
 
 #include "cuda_utils.h"        // CudaStream, CudssContext, CudssDescriptor
 #include "cu_complex_utils.h"  // cudaComplexType, CUDA_C_TYPE, h_cplx_one/zero
@@ -230,3 +231,7 @@ double warmup(int device)
     }
     return ms_since(t0);
 }
+
+// async_timers.hpp: CudaTimer's process-wide mode for the bindings, which do not see cuda_utils.h
+void set_async_timers(bool on) { CudaTimer::set_async_timers(on); }
+bool get_async_timers() { return CudaTimer::async_timers(); }

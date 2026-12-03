@@ -24,7 +24,7 @@ N_ROWS = 96
 
 @pytest.fixture(autouse=True)
 def own_lu_top(monkeypatch):
-    for name in ("", "_K", "_KF", "_MIN", "_MAX_MB", "_STATS", "_CHECK"):
+    for name in ("", "_K", "_KF", "_MIN", "_MAX_MB"):
         monkeypatch.delenv(LOWRANK + name, raising=False)
     monkeypatch.delenv("GPUSIM2GRID_OWN_LU_IR", raising=False)
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
@@ -97,22 +97,22 @@ def test_a_bad_row_leaves_the_others_alone(case118, monkeypatch, value, bad_rows
     _check_healthy_rows(_run(sweep, case118, *_one_load_rows(case118)), ref_good, ())
 
 
-def test_the_columns_mode_comes_back_after_a_refused_reference(case118, monkeypatch, capfd):
+def test_the_columns_mode_comes_back_after_a_refused_reference(case118, monkeypatch):
     """Two bad rows of the three leave no usable reference right-hand side: it is refused, and taken at a later solve."""
     monkeypatch.setenv(LOWRANK, "1")
-    monkeypatch.setenv(LOWRANK + "_STATS", "1")
     sweep = _sweep(case118)
 
     def by_columns(bad_rows):
-        capfd.readouterr()
         _run(sweep, case118, *_one_load_rows(case118, bad_rows))
-        err = capfd.readouterr().err
-        lines = [l for l in err.splitlines() if "by columns" in l]
-        assert lines, err[-2000:]          # the low-rank path was taken
-        return int(lines[0].split("on the reference,")[1].split("by columns")[0])
+        diag = sweep.diagnostic_data()     # this run's counts
+        assert diag.get("forward/low_rank", "candidates", 0) > 0, str(diag)   # the low-rank path was taken
+        return (diag["forward/low_rank", "candidates solved by columns"],
+                diag["forward/low_rank", "solves without a finite reference right-hand side"])
 
-    assert by_columns((0, N_ROWS // 2)) == 0
-    assert by_columns(()) == N_ROWS
+    by_cols, refused = by_columns((0, N_ROWS // 2))
+    assert by_cols == 0 and refused > 0
+    by_cols, refused = by_columns(())
+    assert by_cols == N_ROWS and refused == 0
 
 
 # =============================================================================
@@ -212,16 +212,17 @@ def test_refine_all_refines_the_low_rank_rows(case118, monkeypatch, ir_env, kf):
             assert moved.any(axis=1).sum() > 0.9 * ok.any(axis=1).sum()
 
 
-def _n1_one_iteration(grid, ir_n_steps):
+def _n1_one_iteration(grid, ir_n_steps, with_session=False):
     from gpusim2grid import ContingencyAnalysisGPU
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
     ca = ContingencyAnalysisGPU(grid, precision="fp64", nb_iter=1, linear_solver="own_lu", ir_n_steps=ir_n_steps)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
     ca.compute(batch_size=n_br)
-    return ca.V_results.to_numpy().reshape(n_br, -1).copy()
+    V = ca.V_results.to_numpy().reshape(n_br, -1).copy()
+    return (V, ca) if with_session else V
 
 
-def test_refine_all_with_low_rank_and_factorized_rows(case118, monkeypatch, capfd):
+def test_refine_all_with_low_rank_and_factorized_rows(case118, monkeypatch):
     """Both kinds of rows in one batch (a row moving more rows of J than GPUSIM2GRID_OWN_LU_LOWRANK_K is factorized):
     refined together, each one's solution stays its own."""
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_IR", "all")
@@ -231,12 +232,10 @@ def test_refine_all_with_low_rank_and_factorized_rows(case118, monkeypatch, capf
             monkeypatch.setenv(LOWRANK, "1")
             monkeypatch.setenv(LOWRANK + "_K", "3")
             monkeypatch.setenv(LOWRANK + "_MIN", "1")
-            monkeypatch.setenv(LOWRANK + "_STATS", "1")
-        capfd.readouterr()
-        V[name] = _n1_one_iteration(case118, 2)
-    line = next(l for l in capfd.readouterr().err.splitlines() if "candidates, by rows" in l)
-    n_cand = int(line.split("kept by the samples,")[1].split("candidates")[0])
-    assert 0 < n_cand < V["on"].shape[0], line
+        V[name], ca = _n1_one_iteration(case118, 2, with_session=True)
+    diag = ca.diagnostic_data()
+    n_cand = diag["forward/low_rank", "candidates"]
+    assert 0 < n_cand < V["on"].shape[0], str(diag)
     ok = np.isfinite(V["off"])
     np.testing.assert_array_equal(np.isfinite(V["on"]), ok)
     np.testing.assert_allclose(V["on"][ok], V["off"][ok], rtol=0, atol=parity_tol("state"))
@@ -305,9 +304,9 @@ def test_new_injections_on_a_reused_driver(case118, monkeypatch):
         _check_healthy_rows(_run(sweep, case118, *pq), ref, ())
 
 
-@pytest.mark.parametrize("tail_max_groups", [0, 16], ids=["no_tail", "tail"])
+@pytest.mark.parametrize("tail", [False, True], ids=["no_tail", "tail"])
 @pytest.mark.parametrize("batch_size", [8, 60])
-def test_continuous_schedule(case118, monkeypatch, tail_max_groups, batch_size):
+def test_continuous_schedule(case118, monkeypatch, tail, batch_size):
     """Slots refilled while others go on (both kinds of rows in a factorization), and the tail's active prefix."""
     from gpusim2grid import ContingencyAnalysisGPU
     n_br = len(case118.get_lines()) + len(case118.get_trafos())
@@ -318,7 +317,7 @@ def test_continuous_schedule(case118, monkeypatch, tail_max_groups, batch_size):
             monkeypatch.setenv(LOWRANK + "_MIN", "1")
         ca = ContingencyAnalysisGPU(case118, precision="fp64", nb_iter=10, scheduling="continuous",
                                     handle_disconnected_grid=True, linear_solver="own_lu")
-        ca.tail_max_groups = tail_max_groups
+        ca.own_lu_tail = {"enabled": tail}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
         ca.compute(batch_size=batch_size)
         out[name] = (np.asarray(ca.get_row_status()).copy(), np.asarray(ca.get_row_iterations()).copy(),

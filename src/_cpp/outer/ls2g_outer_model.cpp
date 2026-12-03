@@ -109,8 +109,9 @@ private:
     std::vector<value_type> v_;
 };
 
-// GPUSIM2GRID_OC_PROFILE=1 (diagnostic): wall time and calls of the model's parts, printed on
-// stderr when the model is destroyed. Off: one predictable branch per scope.
+// DiagnosticsConfig::profile (GPUSIM2GRID_OC_PROFILE): wall time and calls of the model's parts,
+// and counts of what it did, handed over as diagnostics (take_diagnostics, "outer/host"). Off: one
+// predictable branch per scope.
 enum ProfSec : int {
     P_ON_SOLVED_RESOLVE, P_ON_SOLVED_DONE, P_DS_FOLD, P_CHECK_DS, P_CHECK_HVDC, P_CHECK_VM, P_CHECK_RL,
     P_CHECK_PC, P_CHECK_TVC, P_CHECK_SVC, P_MATERIALIZE, P_FINISH, P_ADJOINT,
@@ -138,15 +139,17 @@ struct OcProfile {
     bool on = false;
     double ns[P_N_SEC] = {};
     long long n[P_N_SEC] = {};
-    OcProfile() { const char* e = std::getenv("GPUSIM2GRID_OC_PROFILE"); on = e != nullptr && *e && *e != '0'; }
-    ~OcProfile()
+    // the parts timed (ms, calls), the counters alone (a count), then everything reset
+    void take(std::vector<DiagnosticEntry>& out)
     {
-        if (!on) return;
-        std::fprintf(stderr, "[GPUSIM2GRID_OC_PROFILE] %-28s %10s %10s %9s\n", "part", "ms", "calls", "us/call");
-        for (int s = 0; s < P_N_SEC; ++s)
-            if (n[s] > 0)
-                std::fprintf(stderr, "[GPUSIM2GRID_OC_PROFILE] %-28s %10.1f %10lld %9.2f\n", kProfName[s], ns[s] * 1e-6,
-                             n[s], ns[s] * 1e-3 / static_cast<double>(n[s]));
+        for (int s = 0; s < P_N_SEC; ++s) {
+            if (n[s] <= 0) continue;
+            std::string name(kProfName[s]);
+            name.erase(0, name.find_first_not_of(' '));
+            if (ns[s] > 0.) add_diag(out, "outer/host", name, ns[s] * 1e-6, n[s], "ms");
+            else add_diag(out, "outer/host", name, static_cast<double>(n[s]));
+        }
+        for (int s = 0; s < P_N_SEC; ++s) { ns[s] = 0.; n[s] = 0; }
     }
 };
 struct ProfScope {
@@ -471,6 +474,8 @@ public:
     // part in the grid's slack -- a row's positive weight to any other is refused
     void check_row_slack_weights(const RowOverrides& ov) const;
     void keep_row_points(bool keep) override { keep_points_ = keep; }
+    void set_diagnostics(const DiagnosticsConfig& diag) override { prof_.on = diag.profile != 0; }
+    void take_diagnostics(std::vector<DiagnosticEntry>& out) override { prof_.take(out); }
     void set_row_resume(std::vector<int> point_of_row) override { resume_of_row_ = std::move(point_of_row); }
     void set_spare_buses(const LedgerData& ledger, const std::vector<int>& spare_grid_bus) override;
     // see outer_device_census
@@ -500,7 +505,7 @@ private:
     // GPUSIM2GRID_OUTER_CHECK_RL_PLAN=1 (diagnostic): every filtered ReactiveLimits plan compared
     // with build_bus_q_plan's, every filtered unit list with collect_units' (throws on a difference)
     bool check_rl_filter_ = [] { const char* e = std::getenv("GPUSIM2GRID_OUTER_CHECK_RL_PLAN"); return e && *e && *e != '0'; }();
-    mutable OcProfile prof_;              // GPUSIM2GRID_OC_PROFILE
+    mutable OcProfile prof_;              // DiagnosticsConfig::profile
     Layout layout_;
     double sn_ = 1.;
     int n_bus_ = 0, n_gen_ = 0, n_sto_ = 0;

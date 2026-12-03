@@ -1941,15 +1941,34 @@ struct HostRow {
 class DeviceOuterModel final : public OuterHook, public DeviceOuterHook {
 public:
     DeviceOuterModel(std::shared_ptr<OuterHook> host, DeviceHostSide* side);
-    ~DeviceOuterModel() override {
-        if (prof_on_ && prof_rows_ > 0)
-            std::fprintf(stderr, "[GPUSIM2GRID_OC_PROFILE] device host-loaded rows %ld: host load %.1f ms, image %.1f ms, "
-                         "fill %.1f ms, upload %.1f ms (%lld entries); pool widths int %zu u8 %zu f64 %zu\n", prof_rows_, prof_ms_[0],
-                         prof_ms_[1], prof_ms_[2], prof_ms_[3], prof_dif_, w_int_, w_u8_, w_f64_);
-        if (prof_on_ && prof_rows_ > 0)
-            std::fprintf(stderr, "[GPUSIM2GRID_OC_PROFILE] device host-loaded rows by kind: resuming plain %ld, resuming masked %ld, "
-                         "resuming other %ld, masked %ld, other %ld, phantom %ld\n", prof_why_[0], prof_why_[1], prof_why_[2],
-                         prof_why_[3], prof_why_[4], prof_why_[5]);
+    ~DeviceOuterModel() override = default;
+    // DiagnosticsConfig::profile: the host-loaded rows' parts (and the host model's own profile)
+    void set_diagnostics(const DiagnosticsConfig& diag) override {
+        prof_on_ = diag.profile != 0;
+        host_->set_diagnostics(diag);
+    }
+    void take_diagnostics(std::vector<DiagnosticEntry>& out) override {
+        const std::string s = "outer/device";
+        add_diag(out, s, "rows loaded through the host model", static_cast<double>(n_host_loads_run_));
+        add_diag(out, s, "pool width int", static_cast<double>(w_int_));
+        add_diag(out, s, "pool width u8", static_cast<double>(w_u8_));
+        add_diag(out, s, "pool width f64", static_cast<double>(w_f64_));
+        if (prof_rows_ > 0) {
+            static const char* const part[4] = {"host load", "image", "fill", "upload"};
+            for (int k = 0; k < 4; ++k)
+                add_diag(out, s, std::string("host-loaded rows: ") + part[k], prof_ms_[k], prof_rows_, "ms");
+            add_diag(out, s, "host-loaded rows: entries uploaded", static_cast<double>(prof_dif_), prof_rows_);
+            static const char* const why[6] = {"resuming plain", "resuming masked", "resuming other", "masked", "other",
+                                               "phantom"};
+            for (int k = 0; k < 6; ++k)
+                add_diag(out, s, std::string("host-loaded rows, ") + why[k], static_cast<double>(prof_why_[k]));
+        }
+        n_host_loads_run_ = 0;
+        prof_rows_ = 0;
+        prof_dif_ = 0;
+        for (double& v : prof_ms_) v = 0.;
+        for (long& v : prof_why_) v = 0;
+        host_->take_diagnostics(out);
     }
     const Layout& layout() const override { return host_->layout(); }
     void set_keep_adjoint(bool keep) override {
@@ -2164,12 +2183,13 @@ private:
     // every such row also loaded through the host and compared)
     bool keep_points_ = false;                // OuterHook::keep_row_points
     bool keep_adj_ = false;                   // OuterHook::set_keep_adjoint
-    // GPUSIM2GRID_OC_PROFILE: the host-loaded rows' parts (host load, image, fill, upload), ms
-    bool prof_on_ = [] { const char* e = std::getenv("GPUSIM2GRID_OC_PROFILE"); return e && *e && *e != '0'; }();
+    // DiagnosticsConfig::profile: the host-loaded rows' parts (host load, image, fill, upload), ms
+    bool prof_on_ = false;
     double prof_ms_[4] = {0., 0., 0., 0.};
     long prof_rows_ = 0;
     long long prof_dif_ = 0;   // the uploaded differences of the host-loaded rows (entries)
     long long n_host_loads_ = 0;   // since begin(): rows loaded through the host model
+    long long n_host_loads_run_ = 0;   // since the last take_diagnostics
     // the spare buses (topology actions): the session's last n_spare_ buses. A plain row leaves them
     // empty, so its masks there change nothing the loops start from
     int n_spare_ = 0;
@@ -3421,6 +3441,7 @@ void DeviceOuterModel::load_rows(const std::vector<int>& slots_in, const std::ve
     if (n > 0) materialize_kernel<<<n, 128, 0, stream_>>>(dev_, raw(ld_slots_), n);
     check_cuda(cudaGetLastError(), "materialize");
     n_host_loads_ += n;
+    n_host_loads_run_ += n;
     if (prof_on_) {
         prof_ms_[3] += ms_since(t_up); prof_rows_ += n;
         prof_dif_ += static_cast<long long>(dif_i_pos_.size() + dif_u_pos_.size() + dif_f_pos_.size());
