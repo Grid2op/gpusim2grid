@@ -15,6 +15,10 @@ namespace top_lu {
 // kernels wait for that predecessor}. The first without the second would read unfinished results.
 std::pair<bool, bool> pdl_probe();
 
+// Free the symbolic templates kept per Jacobian pattern (TopLu::init), device memory included. The arrays
+// a live solver shares with a template stay alive with that solver.
+void clear_template_cache();
+
 }  // namespace top_lu
 
 #endif  // GPUSIM2GRID_FUSED_LU_TOP_LU_PROCESS_HPP

@@ -795,7 +795,24 @@ std::string top_env_string()
     }
     return s;
 }
+struct TopTemplateCache {
+    std::mutex mu;
+    std::list<std::pair<TopTemplateKey, TopLu*>> entries;   // most recent first
+};
+TopTemplateCache& template_cache()
+{
+    static TopTemplateCache c;
+    return c;
+}
 }  // namespace
+
+void clear_template_cache()
+{
+    TopTemplateCache& c = template_cache();
+    std::lock_guard<std::mutex> lock(c.mu);
+    for (auto& e : c.entries) delete e.second;   // the arrays a live solver shares stay alive with it
+    c.entries.clear();
+}
 
 void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, double eps, int max_top,
                  int split_chain, int split_items)
@@ -813,8 +830,8 @@ void TopLu::init(const own_lu::LuPlan& plan, int batch, cudaStream_t stream, dou
         key.max_top = max_top; key.split_chain = split_chain; key.split_items = split_items;
         OWN_LU_CHECK(cudaGetDevice(&key.device));
         key.env = top_env_string();
-        static std::mutex mu;
-        static std::list<std::pair<TopTemplateKey, TopLu*>> cache;   // most recent first
+        std::mutex& mu = template_cache().mu;
+        auto& cache = template_cache().entries;
         std::lock_guard<std::mutex> lock(mu);
         auto match = [&](const TopTemplateKey& k) {   // the cheap fields first, the vectors only then
             return k.n == key.n && k.nnz == key.nnz && k.n_ent == key.n_ent && k.max_top == key.max_top

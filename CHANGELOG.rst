@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [ADDED] ``gpusim2grid.clear_solver_cache()``: frees what ``linear_solver='own_lu'`` keeps per Jacobian pattern after
+  its sessions are gone (device memory with own_lu_top).
 - [FIXED] ``linear_solver='own_lu'``: ``ir_n_steps`` also refines a matrix with a pivot below 1e-10 of max|J| that was
   not clamped (or with the clamp off), whose solution it left spoilt.
 - [FIXED] own_lu_top: programmatic dependent launch only when the kernels were compiled for sm_90 or later. A build

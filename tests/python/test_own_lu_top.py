@@ -62,3 +62,46 @@ def test_no_early_start_without_the_wait():
     (CI's sm_75) run on a newer one starts early and reads unfinished factors."""
     allowed, waits = _cpp._own_lu_top_pdl_probe()
     assert allowed == waits
+
+
+def test_clear_solver_cache_gives_the_device_memory_back():
+    """The trailing blocks' index arrays are kept per Jacobian pattern after the solvers using them are gone;
+    clear_solver_cache() frees them."""
+    torch = pytest.importorskip("torch")
+    sp = pytest.importorskip("scipy.sparse")
+    import gpusim2grid
+
+    def solve(n, seed):
+        rng = np.random.default_rng(seed)
+        A = sp.coo_matrix((np.ones(3 * n), (rng.integers(0, n, 3 * n), rng.integers(0, n, 3 * n))), shape=(n, n))
+        A = (A + A.T + sp.diags([40.] * n)).tocsr()
+        A.sort_indices()
+        r = _cpp.benchmark_cudss_batch_raw(n, A.indptr.tolist(), A.indices.tolist(), A.data.tolist(), 4,
+                                           n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu)
+        assert r.n_nonfinite_slots == 0
+
+    def free_mb():
+        return torch.cuda.mem_get_info()[0] / 1e6
+
+    solve(100, 0)
+    gpusim2grid.clear_solver_cache()
+    before = free_mb()
+    solve(700, 1)
+    assert before - free_mb() > 10.           # kept for the next session on this pattern
+    gpusim2grid.clear_solver_cache()
+    assert abs(before - free_mb()) < 5.       # given back
+    solve(700, 1)                             # and built again when needed
+    gpusim2grid.clear_solver_cache()
+
+
+def test_clear_solver_cache_leaves_a_live_session_alone():
+    """A session alive when the cache is cleared keeps the arrays it shared with it."""
+    import gpusim2grid
+    ca = _n1("case118")
+    ca.compute(batch_size=64)
+    V = ca.V_results.to_numpy().copy()
+    gpusim2grid.clear_solver_cache()
+    ca.compute(batch_size=64)
+    ok = np.isfinite(V)
+    assert ok.any()
+    np.testing.assert_allclose(ca.V_results.to_numpy()[ok], V[ok], rtol=0, atol=parity_tol("state"))
