@@ -6,6 +6,7 @@
 // top_outside / top_factor / top_fwd / top_bwd are new.
 
 #include "top_lu.cuh"
+#include "top_lu_process.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -713,12 +714,47 @@ inline int split_for(int static_k, int count, int mc, int nb)
 
 
 
+// What the compiled kernels do in TOP_PDL_WAIT: 1 they wait, 0 they do not (pdl_probe)
+__global__ void pdl_waits_kernel(int* out)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    *out = 1;
+#else
+    *out = 0;
+#endif
+}
+
+// Whether the kernels loaded on the current device contain the wait of TOP_PDL_WAIT, i.e. were compiled
+// for sm_90 or later: both versions, since a build for an older GPU reaches a newer one as PTX (compiled
+// without the wait) translated to the newer binary.
+inline bool kernels_wait_for_pdl()
+{
+    thread_local int known = -1;   // the device the answer is for
+    thread_local bool waits = false;
+    int device = 0;
+    OWN_LU_CHECK(cudaGetDevice(&device));
+    if (device != known) {
+        cudaFuncAttributes a{};
+        OWN_LU_CHECK(cudaFuncGetAttributes(&a, pdl_waits_kernel));
+        waits = std::min(a.ptxVersion, a.binaryVersion) >= 90;
+        known = device;
+    }
+    return waits;
+}
+
+// Whether a kernel may start before its predecessor has finished: only when it waits for it.
+inline bool pdl_allowed()
+{
+    static const bool on = [] { const char* e = std::getenv("GPUSIM2GRID_TOP_LU_PDL"); return !(e && e[0] == '0'); }();
+    return on && kernels_wait_for_pdl();
+}
+
 // Every launch of TopLu, with programmatic dependent launch (GPUSIM2GRID_TOP_LU_PDL=0: off): the launch of a
 // kernel overlaps its predecessor's drain, the kernel waiting in TOP_PDL_WAIT for its results
 template <typename... KArgs, typename... Args>
 inline void pdl_launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
 {
-    static const bool on = [] { const char* e = std::getenv("GPUSIM2GRID_TOP_LU_PDL"); return !(e && e[0] == '0'); }();
+    const bool on = pdl_allowed();
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -1484,6 +1520,15 @@ void TopLu::flush()
     pdl_launch(lu_tr_out<T>, dim3(tgrid), dim3(tblock), 0, stream_, raw(d_xi_), raw(d_inv_), n_, B_, nb_, last_x_);
     out_pending_ = false;
     OWN_LU_CHECK(cudaGetLastError());
+}
+
+std::pair<bool, bool> pdl_probe()
+{
+    thrust::device_vector<int> out(1, -1);
+    pdl_waits_kernel<<<1, 1>>>(rawm(out));
+    OWN_LU_CHECK(cudaGetLastError());
+    OWN_LU_CHECK(cudaDeviceSynchronize());
+    return {pdl_allowed(), out[0] == 1};
 }
 
 int TopLu::batch_clamp_total() const

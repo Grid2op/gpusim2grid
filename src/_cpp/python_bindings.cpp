@@ -16,6 +16,9 @@
 #include "own_lu/lu_order.hpp"               // own_lu::check_config
 #include "raw_cudss_solve.hpp"               // solve_cudss_raw
 #include "warmup.hpp"                        // warmup
+#ifdef GPUSIM2GRID_HAVE_TOP_LU
+#include "fused_lu/top_lu_process.hpp"         // pdl_probe
+#endif
 
 #ifdef GPUSIM2GRID_HAVE_LS2G
 #include "ls2g_bridge.hpp"                   // make_*_session_from_lsgrid
@@ -4133,6 +4136,11 @@ PYBIND11_MODULE(_gpusim2grid, m)
         "n_active > 0 (own LU): the active-prefix check (active_max_rel_residual, "
         "n_inactive_touched, inactive_max_rel_residual).");
 
+#ifdef GPUSIM2GRID_HAVE_TOP_LU
+    m.def("_own_lu_top_pdl_probe", &top_lu::pdl_probe,
+        "Test only: (a kernel of own_lu_top may start before its predecessor has finished, the compiled "
+        "kernels wait for that predecessor), on the current device.");
+#endif
     m.def("warmup", &warmup,
         pybind11::call_guard<pybind11::gil_scoped_release>(),
         pybind11::arg("device") = -1,

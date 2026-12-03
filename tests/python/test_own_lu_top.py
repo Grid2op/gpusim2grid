@@ -54,3 +54,11 @@ def test_a_smaller_solver_does_not_lower_the_shared_memory_limit():
     assert np.isfinite(V).any()
     np.testing.assert_array_equal(np.isfinite(again), np.isfinite(V))
     np.testing.assert_allclose(again[np.isfinite(V)], V[np.isfinite(V)], rtol=0, atol=parity_tol("state"))
+
+
+def test_no_early_start_without_the_wait():
+    """Programmatic dependent launch lets a kernel start before its predecessor has finished: only right
+    when the kernel waits for it, which is compiled for sm_90 and later only. A build for older GPUs
+    (CI's sm_75) run on a newer one starts early and reads unfinished factors."""
+    allowed, waits = _cpp._own_lu_top_pdl_probe()
+    assert allowed == waits

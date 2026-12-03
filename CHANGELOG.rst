@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] own_lu_top: programmatic dependent launch only when the kernels were compiled for sm_90 or later. A build
+  for older GPUs has no in-kernel wait: on a newer GPU it could read unfinished factors.
 - [FIXED] own_lu_top: building a solver on a smaller grid no longer makes the next run of a larger one fail
   ("invalid argument"): the shared memory limit of the kernels is only ever raised.
 - [IMPROVED] ``outer_loops_backend='device'``: DistributedSlack's distribute() run by the slot's whole block (the
