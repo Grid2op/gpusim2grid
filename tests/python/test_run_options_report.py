@@ -9,6 +9,7 @@ origins, the resolved configs, the report built from a fake solver read-back, an
 diagnostics report built from fake entries. No GPU:
 these run on the GPU-less CI legs too (the GPU side is test_run_options_gpu.py)."""
 
+import os
 import pathlib
 import re
 from types import SimpleNamespace
@@ -527,3 +528,38 @@ def test_diagnostics_report_access_and_text():
     assert str(opt.DiagnosticsReport()) == "(no diagnostics)"
     # what timings.to_dict()["diagnostics"] holds reads back the same
     assert opt.DiagnosticsReport(rep.to_list()).to_list() == rep.to_list()
+
+
+# ------------------------------------------------------------ a run's configs (engines)
+def _engine(linear_solver):
+    """An engine as _push_run_options sees it: the mixin over a stand-in session."""
+    from gpusim2grid import _gpusim2grid as cpp
+    from gpusim2grid.contingency_analysis._scheduling import SchedulingEngineMixin
+
+    class _Engine(SchedulingEngineMixin):
+        _linear_solver_origin = "argument"
+
+    e = _Engine()
+    e._s = SimpleNamespace(linear_solver=getattr(cpp.LinearSolver, linear_solver),
+                           reordering_alg=cpp.ReorderingAlg.Default, matching_alg=cpp.MatchingAlg.NoMatching)
+    return e
+
+
+def test_a_cudss_run_reads_no_own_lu_variable(monkeypatch):
+    """The own LU options do nothing with linear_solver='cudss': their variables must not
+    refuse its runs (a stale one, a typo'd value) nor change its config -- the report warns."""
+    from gpusim2grid import _gpusim2grid as cpp
+    monkeypatch.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_K", "0")      # out of [1, 16]
+    monkeypatch.setenv("GPUSIM2GRID_TOP_LU_PDL", "2")             # not 0 / 1
+    monkeypatch.setenv("GPUSIM2GRID_OWN_LU_EPS", "1e-9")          # well formed: still not read
+    e = _engine("Cudss")
+    e._push_run_options()
+    assert e._s.own_lu_config == cpp.OwnLuConfig()
+    rep = build_report(RunContext(Resolved("cudss", "argument"), _applied()), environ=dict(os.environ))
+    assert rep["own_lu.low_rank_max_rows"].value == "invalid"
+    assert not any("a run refuses it" in w for w in rep.warnings), rep.warnings
+    assert any(w.startswith("GPUSIM2GRID_OWN_LU_LOWRANK_K='0'") and "ignored" in w for w in rep.warnings), rep.warnings
+    # the own LU still refuses them
+    e = _engine("OwnLu")
+    with pytest.raises(ValueError, match="GPUSIM2GRID_(OWN_LU_LOWRANK_K='0'|TOP_LU_PDL='2')"):
+        e._push_run_options()

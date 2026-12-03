@@ -1160,7 +1160,11 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                         r.origin, s.env or "", "-", "", list(r.overridden))
         if s.name in invalid:
             e.value, e.note = "invalid", invalid[s.name]
-            warnings.append(f"{invalid[s.name]} (a run refuses it)")
+            if s.name.startswith("own_lu.") and values.get("linear_solver") != "own_lu":
+                # a cuDSS run reads no own LU variable
+                warnings.append(f"{invalid[s.name]} (ignored: linear_solver is not 'own_lu')")
+            else:
+                warnings.append(f"{invalid[s.name]} (a run refuses it)")
             entries.append(e)
             continue
         if s.group == "solver":

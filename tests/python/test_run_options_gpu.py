@@ -269,6 +269,16 @@ def test_malformed_variable_is_refused_at_run(case118, clean_env):
         ca.compute(batch_size=64)
 
 
+def test_malformed_own_lu_variable_leaves_a_cudss_run_alone(case118, clean_env):
+    """The own LU variables do nothing with cuDSS: a stale malformed one is reported, not refused."""
+    clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_K", "abc")
+    ca = _n1(case118, "cudss")
+    ca.compute(batch_size=64)
+    rep = ca.effective_options()
+    assert rep["own_lu.low_rank_max_rows"].value == "invalid"
+    assert any("ignored: linear_solver is not 'own_lu'" in w for w in rep.warnings), rep.warnings
+
+
 def test_raw_benchmark_takes_a_config(case118, residual_atol):
     """A solver built without a session reads no variable: the raw benchmark takes the config."""
     from gpusim2grid import AcPfGPU

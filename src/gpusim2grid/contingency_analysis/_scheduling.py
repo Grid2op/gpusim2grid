@@ -286,8 +286,11 @@ class SchedulingEngineMixin:
         """Right before a run: every solver option resolved once (argument, then the
         environment as it is now, then the default) into the complete config the session
         takes -- a field changed since it was assigned included --, and the timers' mode
-        set. ValueError on a malformed variable or an out-of-range field."""
-        from .._gpusim2grid import set_async_timers
+        set. ValueError on a malformed variable or an out-of-range field. With
+        linear_solver='cudss' the own LU options do nothing: their variables are not read
+        (a stale or malformed one must not refuse the run; the report warns about it) and
+        the session gets the default OwnLuConfig."""
+        from .._gpusim2grid import OwnLuConfig, set_async_timers
         from .._options import (check_diagnostics, check_own_lu_options, process_default_values, resolve,
                                 resolve_diagnostics_config, resolve_own_lu_config)
         pd = process_default_values()
@@ -298,7 +301,8 @@ class SchedulingEngineMixin:
         opts = self._linear_solver_options
         if opts is not None:
             check_own_lu_options(opts)
-        self._s.own_lu_config = resolve_own_lu_config(opts, os.environ, pd)
+        self._s.own_lu_config = (resolve_own_lu_config(opts, os.environ, pd)
+                                 if self._s.linear_solver == _LinearSolver.OwnLu else OwnLuConfig())
         if self._diagnostics is not None:
             check_diagnostics(self._diagnostics)
         self._s.diagnostics_config = resolve_diagnostics_config(self._diagnostics, os.environ, pd)
