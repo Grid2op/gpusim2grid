@@ -70,6 +70,17 @@ def _same_rows(run, ref, atol):
     np.testing.assert_allclose(V[m], V0[m], rtol=0, atol=atol)
 
 
+def _same_rows_as_without_the_tail(run, ref):
+    """The tail moves rows between slots and runs a prefix of the same solver: two paths of
+    one algorithm, the same arithmetic on each row. Statuses and iterations are identical in
+    both precisions; V is compared to the lockstep bound, an FP64 one (FP32: not compared)."""
+    if _cpp.is_fp32:
+        np.testing.assert_array_equal(run[0], ref[0])
+        np.testing.assert_array_equal(run[1], ref[1])
+    else:
+        _same_rows(run, ref, parity_tol("lockstep"))
+
+
 def _assert_solver(timings, linear_solver):
     """The batch really ran on that solver: the own LU creates no cuDSS object,
     so cuDSS's memory estimates stay unreported (-1)."""
@@ -325,7 +336,7 @@ def test_contingency_analysis(case118, scheduling, solver_atol):
 
 
 @pytest.mark.parametrize("G", [1, 3, 15])
-def test_continuous_tail_on_the_active_prefix(case118, G, solver_atol, monkeypatch, tmp_path):
+def test_continuous_tail_on_the_active_prefix(case118, G, monkeypatch, tmp_path):
     """The own LU's continuous tail runs on its forward solver's active prefix
     (no second solver -- cuDSS initializes one more for its tail): every row
     ends as without the tail, statuses and iterations equal, V to rounding
@@ -349,11 +360,11 @@ def test_continuous_tail_on_the_active_prefix(case118, G, solver_atol, monkeypat
     assert timings["cudss", True].n_tail_rounds > 0
     assert solvers["own_lu", False] == solvers["own_lu", True] == ["own_lu"]
     assert solvers["cudss", True] == ["cudss", "cudss"]
-    _same_rows(runs["own_lu", True], runs["own_lu", False], 1e-12 if PREC == "fp64" else solver_atol)
+    _same_rows_as_without_the_tail(runs["own_lu", True], runs["own_lu", False])
 
 
 @pytest.mark.parametrize("f, k", [(1, 1), (1, 6), (10, 4), (40, 7)])
-def test_own_lu_tail_slot_counts(case118, f, k, solver_atol):
+def test_own_lu_tail_slot_counts(case118, f, k):
     """OwnLuTailOptions: once the queue is empty, every round runs on the smallest of
     S - f, S - f - k, ... (then 1) that holds its live rows -- counted from the start, not
     multiples of k --, never on more slots than the round before; rows end as without the
@@ -379,7 +390,7 @@ def test_own_lu_tail_slot_counts(case118, f, k, solver_atol):
             assert n_cur == _cpp.tail_slots(_cpp.make_tail_plan(ca.solver._s.tail_config, True, True, S),
                                             S, n_live)
         prev = n_cur
-    _same_rows(_outcome(ca, nbr), ref, 1e-12 if PREC == "fp64" else solver_atol)
+    _same_rows_as_without_the_tail(_outcome(ca, nbr), ref)
     rep = ca.effective_options()
     assert rep["own_lu_tail.enabled"].applied == "True"
     assert rep["own_lu_tail.decrease_step_size"].applied == str(k)

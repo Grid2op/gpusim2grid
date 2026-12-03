@@ -397,8 +397,9 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
     d3 = ca.diagnostic_data()
     phases = [e for e in d3.select("forward/low_rank") if e["name"].startswith("phase:")]
     assert phases and all(e["unit"] == "ms" and e["count"] > 0 for e in phases)
-    worst = d3["forward/low_rank", "check: worst residual, low-rank lanes"]
-    assert 0 <= worst < 1e-8
+    assert d3["forward/low_rank", "check: worst residual, low-rank lanes"] >= 0
+    # the check's own count against its threshold (top_lu.cu), not a bound of this test
+    assert d3["forward/low_rank", "check: low-rank lanes above 1e-8"] == 0
     rep = ca.effective_options()
     assert (rep["diag.profile"].origin, rep["diag.profile"].value) == ("argument", "True")
 
