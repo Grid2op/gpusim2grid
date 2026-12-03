@@ -53,7 +53,7 @@ struct BatchDriverConfig {
             && refactor_period == o.refactor_period && strategy == o.strategy
             && reordering_alg == o.reordering_alg && matching_alg == o.matching_alg
             && pivot_epsilon_alg == o.pivot_epsilon_alg && ir_n_steps == o.ir_n_steps
-            && linear_solver == o.linear_solver && own_lu == o.own_lu && diagnostics == o.diagnostics
+            && linear_solver == o.linear_solver && own_lu_part_equal(o)
             && scaling_max_voltage_change == o.scaling_max_voltage_change
             && max_dVa == o.max_dVa && max_dVm == o.max_dVm
             && mask_mode == o.mask_mode && fixed_batch_capacity == o.fixed_batch_capacity
@@ -62,6 +62,17 @@ struct BatchDriverConfig {
             && scheduling == o.scheduling;
     }
     bool operator!=(const BatchDriverConfig& o) const { return !(*this == o); }
+
+    // What only the own LU reads (its options, the low-rank residual check) decides nothing
+    // for a cuDSS driver: a change there must not rebuild it (a new ANALYSIS, the hot / warm
+    // paths lost). The rest of the diagnostics is read by both solvers.
+    bool own_lu_part_equal(const BatchDriverConfig& o) const {
+        const bool own = linear_solver == LinearSolver::OwnLu;
+        return (!own || (own_lu == o.own_lu && diagnostics.low_rank_check == o.diagnostics.low_rank_check))
+            && diagnostics.count_pivots == o.diagnostics.count_pivots
+            && diagnostics.profile == o.diagnostics.profile
+            && diagnostics.dump_j == o.diagnostics.dump_j && diagnostics.dump_j_max == o.diagnostics.dump_j_max;
+    }
 };
 
 #endif  // BATCH_DRIVER_CONFIG_HPP

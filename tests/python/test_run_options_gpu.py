@@ -224,6 +224,22 @@ def test_changing_a_field_takes_effect_on_the_next_run(case118, clean_env):
     assert ca.effective_options()["own_lu.pivot_eps"].origin == "default"
 
 
+def test_own_lu_only_settings_leave_a_cudss_driver_alone(case118, clean_env):
+    """What only the own LU reads (its options, the low-rank residual check) must not rebuild
+    a cuDSS driver (a new ANALYSIS, the hot path lost); what cuDSS reads still does."""
+    ca = _n1(case118, "cudss")
+    ca.compute(batch_size=64)
+    s = ca._inner._s
+    builds = s.driver_build_counter
+    ca.diagnostics.low_rank_check = True
+    ca.linear_solver_options.pivot_eps = 1e-9
+    ca.compute(batch_size=64)
+    assert s.driver_build_counter == builds                  # hot
+    ca.diagnostics.count_pivots = True                       # read by cuDSS too
+    ca.compute(batch_size=64)
+    assert s.driver_build_counter == builds + 1
+
+
 def test_invalid_field_is_refused_at_the_next_run(case118, clean_env):
     ca = _n1(case118, "own_lu")
     ca.linear_solver_options.low_rank_max_rows = 40
