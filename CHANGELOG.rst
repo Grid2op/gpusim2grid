@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a batch of more than 65535 rows no longer fails ("invalid
+  configuration argument").
 - [FIXED] own_lu_top: ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` refuses the strategy ``direct_refactor_every_n`` (``ValueError``):
   its solves mixed two Jacobians, V off by up to 6e-3 pu.
 - [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a bad value (NaN, infinite, absurd) in one row no longer spreads

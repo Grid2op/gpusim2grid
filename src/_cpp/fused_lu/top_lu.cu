@@ -785,16 +785,17 @@ __global__ void lr_sample(const T* __restrict__ values, const T* __restrict__ re
     if (d <= K) atomicAdd(tot, 1);
 }
 
-// The rows of matrix b that differ from the reference's (bitwise), for the matrices the samples kept: block = (256
-// rows, matrix); cnt[b] counts them, the first K go to rows (in no order: lr_capacitance sorts them)
+// The rows of matrix b that differ from the reference's (bitwise), for the matrices the samples kept: a block = 256
+// rows of one matrix, a matrix's blocks together; cnt[b] counts them, the first K go to rows (in no order: lr_capacitance sorts them)
 template <class T>
 __global__ void lr_diff(const T* __restrict__ values, const T* __restrict__ ref, const int* __restrict__ jptr, const int n,
                         const int nnz, const int K, const int* __restrict__ kind, int* __restrict__ cnt, int* __restrict__ rows)
 {
     TOP_PDL_WAIT();
-    const int b = blockIdx.y;
+    const int nr = (n + blockDim.x - 1) / blockDim.x;   // row blocks per matrix: one x dimension (y is capped at 65535)
+    const int b = blockIdx.x / nr;
     if (kind[b] < 0) return;
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = (blockIdx.x - b * nr) * blockDim.x + threadIdx.x;
     if (r >= n) return;
     const T* a = values + (size_t)b * nnz;
     bool d = false;
@@ -937,14 +938,15 @@ __global__ void lu_tr_out_lr(const T* __restrict__ src, const int* __restrict__ 
 
 constexpr int kLrMaxKf = 16;
 
-// The rows of a candidate's right-hand side that differ from the reference's (bitwise): block = (256 rows, candidate
-// lane c of matrix perm[c]); cntf[c] counts them, the first Kf go to frows (lr_coeff_cols sorts them)
+// The rows of a candidate's right-hand side that differ from the reference's (bitwise): a block = 256 rows of a
+// candidate (lane c, matrix perm[c]), a candidate's blocks together; cntf[c] counts them, the first Kf go to frows (lr_coeff_cols sorts them)
 template <class T>
 __global__ void lr_fdiff(const T* __restrict__ rhs, const T* __restrict__ fref, const int n, const int Kf,
                          const int* __restrict__ perm, int* __restrict__ cntf, int* __restrict__ frows)
 {
     TOP_PDL_WAIT();
-    const int c = blockIdx.y, r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nr = (n + blockDim.x - 1) / blockDim.x;   // row blocks per candidate, as lr_diff
+    const int c = blockIdx.x / nr, r = (blockIdx.x - c * nr) * blockDim.x + threadIdx.x;
     if (r >= n) return;
     if (!lr_same(rhs[(size_t)perm[c] * n + r], fref[r])) {
         const int i = atomicAdd(cntf + c, 1);
@@ -2015,7 +2017,7 @@ void TopLu::lr_classify(const cuda_real_type* values)
         if (lr_failed_) return;
     }
     LrPhase ph_diff("diff + capacitance", stream_, lr_stats_);
-    pdl_launch(lr_diff<T>, dim3((n_ + 255) / 256, nb), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_jptr_), n_, nnz_,
+    pdl_launch(lr_diff<T>, dim3(((n_ + 255) / 256) * nb), dim3(256), 0, stream_, values, d_jref_.data(), raw(d_jptr_), n_, nnz_,
                K, kind, cnt, rawm(d_lr_rows_));
     pdl_launch(lr_capacitance<T>, dim3((nb + 31) / 32), dim3(32), 0, stream_, values, d_jref_.data(), raw(d_jptr_),
                raw(d_jcol_), raw(d_inv_), d_winv_.data(), n_, nnz_, nb, K, static_cast<T>(lr_max_ratio_), kind, cnt, rawm(d_lr_rows_),
@@ -2074,7 +2076,7 @@ int TopLu::lr_prepare_rhs(const cuda_real_type* b)
     }
     int* cntf = rawm(d_lr_cntf_);
     OWN_LU_CHECK(cudaMemsetAsync(cntf, 0, sizeof(int) * nc_, stream_));
-    pdl_launch(lr_fdiff<T>, dim3((n_ + 255) / 256, nc_), dim3(256), 0, stream_, b, d_fref_.data(), n_, lr_Kf_,
+    pdl_launch(lr_fdiff<T>, dim3(((n_ + 255) / 256) * nc_), dim3(256), 0, stream_, b, d_fref_.data(), n_, lr_Kf_,
                raw(d_perm_) + nreg_, cntf, rawm(d_lr_frows_));
     h_cntf_.resize(static_cast<size_t>(nc_));
     OWN_LU_CHECK(cudaMemcpyAsync(h_cntf_.data(), cntf, sizeof(int) * nc_, cudaMemcpyDeviceToHost, stream_));

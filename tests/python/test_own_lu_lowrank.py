@@ -164,3 +164,21 @@ def test_refactor_every_n_on_cudss_ignores_the_low_rank_path(case118, monkeypatc
     sweep.set_injections(np.tile(S.real * sn, (4, 1)), np.tile(S.imag * sn, (4, 1)), sn)
     sweep.compute(batch_size=4)
     assert (np.asarray(sweep.last_residuals()) < CONV_TOL).all()
+
+
+# =============================================================================
+# Large batches
+# =============================================================================
+@pytest.mark.parametrize("n_rows", [65535, 66000])
+def test_more_rows_than_a_launch_dimension(monkeypatch, n_rows):
+    """CUDA caps a launch's y and z dimensions at 65535: a larger batch of small systems failed with "invalid
+    configuration argument" (rows compared one launch row per matrix)."""
+    from gpusim2grid import InjectionSweepGPU
+    monkeypatch.setenv(LOWRANK, "1")
+    grid = _grid("case14")
+    S, sn = grid.get_Sbus_solver(), grid.get_sn_mva()
+    scale = np.linspace(0.95, 1.05, n_rows)[:, None]
+    sweep = InjectionSweepGPU(grid, precision="fp64", nb_iter=5, linear_solver="own_lu")
+    sweep.set_injections(S.real * sn * scale, S.imag * sn * scale, sn)
+    sweep.compute(batch_size=n_rows)
+    assert (np.asarray(sweep.last_residuals()) < CONV_TOL).all()
