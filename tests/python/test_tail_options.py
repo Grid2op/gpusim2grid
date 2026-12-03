@@ -223,3 +223,38 @@ def test_report_before_the_first_run():
     rep = build_report(RunContext(Resolved("cudss", "default"), _ls_applied("cudss"),
                                   tail_applied=SimpleNamespace(valid=False)), environ={})
     assert rep["cudss_tail.enabled"].note == "not run yet"
+
+
+# ------------------------------------------------------------- the names that are gone
+_ENGINES = ("gpusim2grid.contingency_analysis._ContingencyAnalysisSolver",
+            "gpusim2grid.injection_sweep._InjectionSweepSolver",
+            "gpusim2grid.scenario_sweep._ScenarioSweepSolver")
+_FACADES = ("gpusim2grid.ContingencyAnalysisGPU", "gpusim2grid.InjectionSweepGPU", "gpusim2grid.ScenarioSweepGPU")
+
+
+def _bare(path):
+    """An instance of the class, its __init__ skipped (no grid, no GPU): only the class's
+    attributes are looked at."""
+    import importlib
+    mod, cls = path.rsplit(".", 1)
+    return object.__new__(getattr(importlib.import_module(mod), cls))
+
+
+@pytest.mark.parametrize("path", _ENGINES + _FACADES)
+@pytest.mark.parametrize("name, new", [("tail_max_groups", "cudss_tail"), ("tail_group_size", "cudss_tail")])
+def test_removed_tail_settings_raise(path, name, new):
+    """tail_max_groups / tail_group_size are gone: assigning one used to create a plain
+    attribute that nothing read (``ca.tail_max_groups = 0`` left the tail on, silently).
+    Reading or assigning it raises and names what replaced it."""
+    obj = _bare(path)
+    with pytest.raises(AttributeError, match=f"{new}.*own_lu_tail"):
+        setattr(obj, name, 0)
+    with pytest.raises(AttributeError, match=new):
+        getattr(obj, name)
+    assert name not in vars(obj)
+
+
+@pytest.mark.parametrize("path", _ENGINES + _FACADES)
+def test_removed_calibrate_tail_max_groups_raises(path):
+    with pytest.raises(AttributeError, match="calibrate_tail_cudss"):
+        _bare(path).calibrate_tail_max_groups()

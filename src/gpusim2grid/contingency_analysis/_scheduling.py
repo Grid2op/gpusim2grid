@@ -116,7 +116,44 @@ def resolve_scheduling(value):
     return _SCHEDULING_MAP[value]
 
 
-class SchedulingEngineMixin:
+class _Removed:
+    """A name this version removed: reading, assigning or calling it raises AttributeError
+    naming what replaced it, instead of an assignment silently creating a plain attribute
+    that nothing reads (``ca.tail_max_groups = 0`` left the tail on)."""
+
+    def __init__(self, replacement):
+        self.replacement = replacement
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def _error(self):
+        return AttributeError(f"{self.name} was removed: {self.replacement}")
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        raise self._error()
+
+    def __set__(self, obj, value):
+        raise self._error()
+
+
+_TAIL_SETTING_GONE = ("the continuous tail has one setting per linear solver, cudss_tail="
+                      "CudssTailOptions(enabled, group_size, nb_groups) and own_lu_tail="
+                      "OwnLuTailOptions(enabled, decrease_start_free_slots, decrease_step_size); "
+                      "e.g. ca.cudss_tail = {'nb_groups': mg, 'group_size': G}")
+_CALIBRATE_GONE = "use calibrate_tail_cudss() (cuDSS only; its result's max_groups is nb_groups)"
+
+
+class _RemovedTailNames:
+    """The tail settings this version replaced (both mixins)."""
+    tail_max_groups = _Removed(_TAIL_SETTING_GONE)
+    tail_group_size = _Removed(_TAIL_SETTING_GONE)
+    calibrate_tail_max_groups = _Removed(_CALIBRATE_GONE)
+
+
+class SchedulingEngineMixin(_RemovedTailNames):
     """For the engine classes (``_ContingencyAnalysisSolver`` & co): expects
     ``self._s`` to be the compiled session and ``self.strategy`` its strategy
     name."""
@@ -436,7 +473,7 @@ class SchedulingEngineMixin:
                 "record", RuntimeWarning, stacklevel=3)
 
 
-class SchedulingFacadeMixin:
+class SchedulingFacadeMixin(_RemovedTailNames):
     """For the ``*GPU`` facades: expects ``self._inner`` (an engine carrying
     :class:`SchedulingEngineMixin`)."""
 
