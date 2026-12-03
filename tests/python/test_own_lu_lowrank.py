@@ -1,0 +1,115 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""The low-rank first steps of own_lu_top (GPUSIM2GRID_OWN_LU_LOWRANK=1): where they must not change a result."""
+
+import warnings
+
+import numpy as np
+import pytest
+
+from conftest import parity_tol, requires_gpu
+import gpusim2grid._gpusim2grid as _cpp
+
+pytestmark = [
+    requires_gpu,
+    pytest.mark.skipif(bool(_cpp.is_fp32), reason="the low-rank first steps are FP64 only"),
+]
+
+LOWRANK = "GPUSIM2GRID_OWN_LU_LOWRANK"
+CONV_TOL = 1e-8   # an input of these tests: the residual (pu) under which a row counts as solved
+N_ROWS = 96
+
+
+@pytest.fixture(autouse=True)
+def own_lu_top(monkeypatch):
+    for name in ("", "_K", "_KF", "_MIN", "_MAX_MB", "_STATS", "_CHECK"):
+        monkeypatch.delenv(LOWRANK + name, raising=False)
+    monkeypatch.delenv("GPUSIM2GRID_OWN_LU_IR", raising=False)
+    monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
+
+
+def _grid(case):
+    import pandapower.networks as pn
+    from lightsim2grid.network import init_from_pandapower
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        grid = init_from_pandapower(getattr(pn, case)())
+    n = grid.get_bus_vn_kv().shape[0]
+    assert grid.ac_pf(np.ones(n, dtype=complex), 30, 1e-10).shape[0] > 0
+    return grid
+
+
+@pytest.fixture(scope="module")
+def case118():
+    return _grid("case118")
+
+
+# =============================================================================
+# A bad row among the three the reference right-hand side is built from
+# =============================================================================
+def _one_load_rows(grid, bad_rows=(), value=np.nan):
+    """(P, Q) of a sweep moving one load, a different value per row: the reference's three rows all differ there."""
+    S, sn = grid.get_Sbus_solver(), grid.get_sn_mva()
+    bus = int(np.flatnonzero(S.real < 0)[3])
+    P, Q = (np.tile(x * sn, (N_ROWS, 1)) for x in (S.real, S.imag))
+    P[:, bus] *= np.linspace(0.9, 1.1, N_ROWS)
+    for r in bad_rows:
+        P[r, bus] = value
+    return P, Q
+
+
+def _sweep(grid):
+    from gpusim2grid import InjectionSweepGPU
+    return InjectionSweepGPU(grid, precision="fp64", nb_iter=6, linear_solver="own_lu")
+
+
+def _run(sweep, grid, P, Q):
+    sweep.set_injections(P, Q, grid.get_sn_mva())
+    sweep.compute(batch_size=N_ROWS)
+    return np.asarray(sweep.last_residuals()).copy(), sweep.V_results.to_numpy().reshape(N_ROWS, -1).copy()
+
+
+def _check_healthy_rows(run, ref, bad_rows):
+    ok = np.ones(N_ROWS, dtype=bool)
+    ok[list(bad_rows)] = False
+    assert (ref[0][ok] < CONV_TOL).all()
+    assert (run[0][ok] < CONV_TOL).all(), f"{(run[0][ok] < CONV_TOL).sum()} of {ok.sum()} healthy rows solved"
+    np.testing.assert_allclose(run[1][ok], ref[1][ok], rtol=0, atol=parity_tol("state"))
+
+
+@pytest.mark.parametrize("bad_rows", [(0,), (N_ROWS // 2,), (N_ROWS - 1,), (0, N_ROWS // 2), (0, N_ROWS // 2, N_ROWS - 1)],
+                         ids=lambda r: "-".join(map(str, r)))
+@pytest.mark.parametrize("value", [np.nan, np.inf, -1e20], ids=["nan", "inf", "1e20"])
+def test_a_bad_row_leaves_the_others_alone(case118, monkeypatch, value, bad_rows):
+    """The reference right-hand side comes from the first, middle and last rows. A bad value in one of them (a missing
+    set-point, an absurd one) must fail its own row only -- it was spread to every row when the middle one had it --
+    and the next run of the same sweep, on good data, must solve every row."""
+    if value == -1e20 and len(bad_rows) > 1:
+        pytest.skip("two rows with the same finite value are that reference, as they should be")
+    monkeypatch.delenv(LOWRANK, raising=False)
+    plain = _sweep(case118)
+    ref_bad, ref_good = (_run(plain, case118, *_one_load_rows(case118, b, value)) for b in (bad_rows, ()))
+    monkeypatch.setenv(LOWRANK, "1")
+    sweep = _sweep(case118)
+    _check_healthy_rows(_run(sweep, case118, *_one_load_rows(case118, bad_rows, value)), ref_bad, bad_rows)
+    _check_healthy_rows(_run(sweep, case118, *_one_load_rows(case118)), ref_good, ())
+
+
+def test_the_columns_mode_comes_back_after_a_refused_reference(case118, monkeypatch, capfd):
+    """Two bad rows of the three leave no usable reference right-hand side: it is refused, and taken at a later solve."""
+    monkeypatch.setenv(LOWRANK, "1")
+    monkeypatch.setenv(LOWRANK + "_STATS", "1")
+    sweep = _sweep(case118)
+
+    def by_columns(bad_rows):
+        capfd.readouterr()
+        _run(sweep, case118, *_one_load_rows(case118, bad_rows))
+        err = capfd.readouterr().err
+        lines = [l for l in err.splitlines() if "by columns" in l]
+        assert lines, err[-2000:]          # the low-rank path was taken
+        return int(lines[0].split("on the reference,")[1].split("by columns")[0])
+
+    assert by_columns((0, N_ROWS // 2)) == 0
+    assert by_columns(()) == N_ROWS

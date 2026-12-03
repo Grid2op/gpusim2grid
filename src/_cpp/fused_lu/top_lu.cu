@@ -743,6 +743,30 @@ __global__ void lr_majority(const T* __restrict__ a, const T* __restrict__ b, co
     ref[i] = (lr_same(x, y) || lr_same(x, c[i])) ? x : y;
 }
 
+// The reference right-hand side, from three rows: the value two of them share (the base case's, where at most one
+// row changed it), else the middle one of the three values, so that one bad row (NaN, infinite, absurd) never sets it.
+// bad: how many entries are not finite all the same (two bad rows).
+template <class T>
+__global__ void lr_rhs_reference(const T* __restrict__ a, const T* __restrict__ b, const T* __restrict__ c, const int n,
+                                 T* __restrict__ ref, int* __restrict__ bad)
+{
+    TOP_PDL_WAIT();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const T x = a[i], y = b[i], z = c[i];
+    T r;
+    if (lr_same(x, y) || lr_same(x, z)) r = x;
+    else if (lr_same(y, z)) r = y;
+    else {
+        // the NaNs last, as +infinity: the middle value is finite unless two of the three are not
+        const T inf = T(INFINITY);
+        const T u = isnan(x) ? inf : x, v = isnan(y) ? inf : y, w = isnan(z) ? inf : z;
+        r = fmax(fmin(u, v), fmin(fmax(u, v), w));
+    }
+    ref[i] = r;
+    if (!isfinite(r)) atomicAdd(bad, 1);
+}
+
 // kind[b] = 0 when at most K of the sampled positions (one per sampled row) of matrix b differ from the reference
 // (it may be a candidate: lr_diff looks at every row), else -1; cnt[b] = 0; tot: how many were kept
 template <class T>
@@ -2022,8 +2046,8 @@ void TopLu::lr_classify(const cuda_real_type* values)
     lane_map_ = true;
 }
 
-// The columns mode's test and data: the reference right-hand side (the majority of the reference matrix's three
-// rows: set at the first solve) and its solution z_ref, then each candidate's rows off it. The
+// The columns mode's test and data: the reference right-hand side (lr_rhs_reference on the reference matrix's three
+// rows: set at the first solve that gives a finite one) and its solution z_ref, then each candidate's rows off it. The
 // candidates with more than lr_Kf_ of them are solved on the reference's factors: their lanes come first
 // (the candidates' lanes hold nothing yet), d_lr_cold_ keeping where each one was when compared.
 int TopLu::lr_prepare_rhs(const cuda_real_type* b)
@@ -2033,8 +2057,18 @@ int TopLu::lr_prepare_rhs(const cuda_real_type* b)
     if (!lr_f_ready_) {
         d_fref_.alloc(static_cast<size_t>(n_));
         d_zref_.alloc(static_cast<size_t>(n_));
-        pdl_launch(lr_majority<T>, dim3(blocks_for(n_)), dim3(kThreads), 0, stream_, b + static_cast<size_t>(lr_ref_[0]) * n_,
-                   b + static_cast<size_t>(lr_ref_[1]) * n_, b + static_cast<size_t>(lr_ref_[2]) * n_, n_, d_fref_.data());
+        int* bad = rawm(d_lr_cnt_) + B_;   // scratch (lr_sample's total: zeroed before each use)
+        OWN_LU_CHECK(cudaMemsetAsync(bad, 0, sizeof(int), stream_));
+        pdl_launch(lr_rhs_reference<T>, dim3(blocks_for(n_)), dim3(kThreads), 0, stream_, b + static_cast<size_t>(lr_ref_[0]) * n_,
+                   b + static_cast<size_t>(lr_ref_[1]) * n_, b + static_cast<size_t>(lr_ref_[2]) * n_, n_, d_fref_.data(), bad);
+        int n_bad = 0;
+        OWN_LU_CHECK(cudaMemcpyAsync(&n_bad, bad, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+        OWN_LU_CHECK(cudaStreamSynchronize(stream_));
+        if (n_bad != 0) {   // z_ref would spread them to every matrix: each one solved, another try at the next solve
+            if (lr_stats_) std::fprintf(stderr, "[top_lu] low rank: %d candidates solved on the reference, 0 by columns "
+                                        "(no finite reference right-hand side)\n", nc_);
+            return nc_;
+        }
         ref_->solve(d_fref_.data(), d_zref_.data());
         ref_->flush();
         lr_f_ready_ = true;

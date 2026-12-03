@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a bad value (NaN, infinite, absurd) in one row no longer spreads
+  to every row of the batch, nor to the next runs: it never sets the reference right-hand side.
 - [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not
   factorized, its step is one reference factorization corrected by the Woodbury identity (its J is the base
   case's but for a few rows). Results to rounding. PtFige N-1: 0.292 -> 0.255 s.
