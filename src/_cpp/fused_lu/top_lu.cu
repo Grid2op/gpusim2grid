@@ -587,17 +587,29 @@ top_bwd(const int m, const int n_top, const int* __restrict__ trows, const int* 
 }
 
 
-// J -> its interleaved copy (A positions, matrix fastest) and max |A_b| (bits of a non-negative double: their
-// order is the values'), grid-striding over column tiles so that a block adds one atomic per matrix
+// The bits of a non-negative real, as an integer of its size: their order is the values'
+template <class T> struct RealBits;
+template <> struct RealBits<double> {
+    using type = unsigned long long;
+    __device__ static type of(double x) { return static_cast<type>(__double_as_longlong(x)); }
+    __device__ static double back(type u) { return __longlong_as_double(static_cast<long long>(u)); }
+};
+template <> struct RealBits<float> {
+    using type = unsigned int;
+    __device__ static type of(float x) { return __float_as_uint(x); }
+    __device__ static float back(type u) { return __uint_as_float(u); }
+};
+
+// J -> its interleaved copy (A positions, matrix fastest) and max |A_b| (its RealBits), grid-striding over column tiles so that a block adds one atomic per matrix
 template <class T>
 __global__ void lu_tr_in_vals(const T* __restrict__ src, const int ncols, const int B, const int nb, T* __restrict__ dst,
-                              unsigned long long* __restrict__ amax)
+                              typename RealBits<T>::type* __restrict__ amax)
 {
     TOP_PDL_WAIT();
     __shared__ T t[32][33];
-    __shared__ double mx[8][32];
+    __shared__ T mx[8][32];
     const int b0 = blockIdx.y * 32;
-    double m = 0.;
+    T m = T(0);
     for (int j0 = blockIdx.x * 32; j0 < ncols; j0 += gridDim.x * 32) {
         for (int r = threadIdx.y; r < 32; r += 8) {
             const int b = b0 + r, j = j0 + threadIdx.x;
@@ -609,7 +621,7 @@ __global__ void lu_tr_in_vals(const T* __restrict__ src, const int ncols, const 
             if (b < nb && j < ncols) {
                 const T x = t[threadIdx.x][r];
                 dst[(size_t)j * B + b] = x;
-                m = fmax(m, fabs(static_cast<double>(x)));
+                m = fmax(m, fabs(x));
             }
         }
         __syncthreads();
@@ -618,20 +630,20 @@ __global__ void lu_tr_in_vals(const T* __restrict__ src, const int ncols, const 
     __syncthreads();
     if (threadIdx.y == 0 && b0 + threadIdx.x < nb) {
         for (int r = 1; r < 8; ++r) m = fmax(m, mx[r][threadIdx.x]);
-        atomicMax(amax + b0 + threadIdx.x, static_cast<unsigned long long>(__double_as_longlong(m)));
+        atomicMax(amax + b0 + threadIdx.x, RealBits<T>::of(m));
     }
 }
 
 template <class T>
-__global__ void lu_tol_from_max(const unsigned long long* __restrict__ amax, const double eps, const double weak,
+__global__ void lu_tol_from_max(const typename RealBits<T>::type* __restrict__ amax, const T eps, const T weak,
                                 const int B, const int nb, T* __restrict__ tol)
 {
     TOP_PDL_WAIT();
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= nb) return;
-    const double m = __longlong_as_double(static_cast<long long>(amax[b]));
-    tol[b] = static_cast<T>(eps * m);
-    tol[B + b] = static_cast<T>(weak * m);
+    const T m = RealBits<T>::back(amax[b]);
+    tol[b] = eps * m;
+    tol[B + b] = weak * m;
 }
 
 // b -> two interleaved copies (the right-hand side kept for the refinement, the one the solve overwrites)
@@ -919,7 +931,7 @@ void TopLu::alloc_batch(int batch)
     for (Top& t : tops_) t.d_tm_.assign(static_cast<size_t>(std::max(t.n_top_, 1)) * B_, T(0));
     d_bi_.alloc(static_cast<size_t>(n_) * B_);
     d_ri_.alloc(static_cast<size_t>(n_) * B_);
-    d_amax_.assign(B_, 0ULL);
+    d_amax_.assign(B_, AmaxBits(0));
     d_xi_.alloc(static_cast<size_t>(n_) * B_);
     d_tol_.assign(2 * static_cast<size_t>(B_), T(0));   // the clamps, then the weak cutoffs
     // clamped pivots then weak ones, each: the batch's total ([-1] in the kernels), then one count per matrix
@@ -1368,13 +1380,13 @@ void TopLu::factorize(const cuda_real_type* values)
     int* clamped = rawm(d_clamped_) + 1;   // per matrix; clamped[-1]: the batch's total
     OWN_LU_CHECK(cudaMemsetAsync(clamped - 1, 0, sizeof(int) * (nb + 1), stream_));
     OWN_LU_CHECK(cudaMemsetAsync(clamped + B, 0, sizeof(int) * (nb + 1), stream_));
-    OWN_LU_CHECK(cudaMemsetAsync(rawm(d_amax_), 0, sizeof(unsigned long long) * nb, stream_));
+    OWN_LU_CHECK(cudaMemsetAsync(rawm(d_amax_), 0, sizeof(AmaxBits) * nb, stream_));
     {   // J -> interleaved A + max |A_b|, then the clamps
         const int tiles = (nnz_ + 31) / 32;
         dim3 grid(std::min(tiles, 1024), (nb + 31) / 32), block(32, 8);
         pdl_launch(lu_tr_in_vals<T>, dim3(grid), dim3(block), 0, stream_, values, nnz_, B, nb, ai, rawm(d_amax_));
-        pdl_launch(lu_tol_from_max<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, raw(d_amax_), eps_,
-                   std::max(eps_, own_lu::weak_pivot_cutoff()), B, nb, tol);
+        pdl_launch(lu_tol_from_max<T>, dim3((nb + 255) / 256), dim3(256), 0, stream_, raw(d_amax_), static_cast<T>(eps_),
+                   static_cast<T>(std::max(eps_, own_lu::weak_pivot_cutoff())), B, nb, tol);
     }
     const int* tgt = raw(d_tgt_); const int* src = raw(d_src_); const int* cptr = raw(d_cptr_);
     const int* dg = raw(d_dg_); const int* cl = raw(d_cl_); const int* cu = raw(d_cu_);

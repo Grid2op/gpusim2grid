@@ -31,6 +31,7 @@
 
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -121,7 +122,8 @@ private:
         const cuda_real_type* data() const { return p; }
     };
     RawBuf d_ai_, d_bi_, d_ri_, d_xi_;
-    thrust::device_vector<unsigned long long> d_amax_;
+    using AmaxBits = std::conditional_t<sizeof(cuda_real_type) == 4, unsigned int, unsigned long long>;
+    thrust::device_vector<AmaxBits> d_amax_;   // max|A_b| per matrix, as the bits of a non-negative real
     SharedDev<int> d_src_, d_ra_ptr_, d_ra_p_, d_ra_col_;
     long long fact_gen_ = 0, solve_gen_ = -1;
     bool interleaved_ok_ = false, out_pending_ = false;
