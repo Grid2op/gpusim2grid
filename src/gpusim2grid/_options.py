@@ -499,8 +499,9 @@ class CudssTailOptions:
     - ``nb_groups`` (int >= 0) [None: ``floor((slots / 2) / group_size)``]: the tail starts
       once the live rows fit in this many groups (``slots`` = the batch's, ``min(batch_size,
       rows)``). The default starts it once half the batch is free; below ``2 * group_size``
-      slots it is 0: no tail. :meth:`calibrate_tail_cudss` measures a value for a grid on a
-      GPU (never done automatically: a run must not depend on timings).
+      slots it is 0: no tail. More groups than the batch holds: as soon as a group is free
+      (the report shows the clamped value). :meth:`calibrate_tail_cudss` measures a value
+      for a grid on a GPU (never done automatically: a run must not depend on timings).
 
     Only with ``strategy='direct_refactor_every'``. A moved row's result is its own up to
     rounding. :meth:`effective_options` shows what a run did (``applied``)."""

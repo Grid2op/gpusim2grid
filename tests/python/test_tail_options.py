@@ -71,6 +71,20 @@ def test_own_lu_tail_off(cfg, own, refactor_every, n_slots, reason):
     assert _cpp.tail_slots(plan, n_slots, 1) == 0
 
 
+@pytest.mark.parametrize("nb_groups", [35, 1000, 2**30, 2**31 - 1])
+def test_cudss_huge_nb_groups_means_whenever_the_rows_fit(nb_groups):
+    """nb_groups larger than the batch holds (a natural way to say "no limit") starts the tail
+    as soon as a group is free -- nb_groups * group_size overflowed an int, and a negative
+    `first` never started it while the report said enabled."""
+    cfg = _cpp.TailConfig()
+    cfg.cudss.nb_groups = nb_groups
+    plan = _cpp.make_tail_plan(cfg, False, True, 512)
+    assert plan.on and plan.first >= 500, (plan.first, plan.nb_groups)
+    assert _cpp.tail_slots(plan, 512, 500) == 510
+    cfg.cudss.nb_groups = 35                         # ceil(512 / 15): every group
+    assert _sizes(plan, 512) == _sizes(_cpp.make_tail_plan(cfg, False, True, 512), 512)
+
+
 def test_cudss_default_starts_half_empty_in_groups_of_15():
     cfg = _cpp.TailConfig()
     assert (cfg.cudss.enabled, cfg.cudss.group_size, cfg.cudss.nb_groups) == (1, 15, -1)

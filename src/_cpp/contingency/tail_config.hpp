@@ -5,6 +5,7 @@
 #ifndef TAIL_CONFIG_HPP
 #define TAIL_CONFIG_HPP
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -120,6 +121,10 @@ inline TailPlan make_tail_plan(const TailConfig& c, bool own_lu_prefix, bool ref
     const CudssTailConfig& d = c.cudss;
     p.step      = d.group_size;
     p.nb_groups = d.nb_groups < 0 ? default_cudss_tail_nb_groups(n_slots, d.group_size) : d.nb_groups;
+    // more groups than the batch holds = whenever the live rows fit in fewer: clamped before the
+    // product (a large nb_groups, "no limit", overflowed it into a negative `first`)
+    if (d.group_size >= 1 && n_slots >= 0)
+        p.nb_groups = std::min(p.nb_groups, n_slots / d.group_size + (n_slots % d.group_size != 0 ? 1 : 0));
     p.first     = p.nb_groups * d.group_size;
     if (!d.enabled)                    p.reason = "cudss_tail.enabled is False";
     else if (!refactor_every)          p.reason = "strategy is not 'direct_refactor_every'";
