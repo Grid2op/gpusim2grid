@@ -23,7 +23,7 @@
 //     in shared memory, a barrier per column.
 // On PtFige's J the trailing ~100 pivots each sit alone on their level: ~400 of
 // the ~766 dependent launches of a factorization + solve + refinement step.
-// Prototype (untracked): kernels copied from own_lu/batched_lu.cu.
+// Prototype: kernels copied from own_lu/batched_lu.cu.
 // =============================================================================
 
 #ifndef GPUSIM2GRID_FUSED_LU_TOP_LU_CUH
@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -94,11 +95,11 @@ private:
     // shared: the low-rank first steps), over `nb` lanes of the interleaved x
     struct Factors { const cuda_real_type* v; const cuda_real_type* tm; bool shared; int nb; };
     void run_solve(const Sched& s, bool forward, cuda_real_type* xi, const int* mask, const Factors& f);
-    // solve() on the matrices `mask` selects (clamp counts > 0; nullptr: all): refine()'s, as own_lu's
+    // solve() on the matrices `mask` selects (weak pivot counts > 0; nullptr: all): refine()'s, as own_lu's
     // with_lowrank: the main solve (the low-rank lanes too); false: a refinement's correction (factorized lanes)
     void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, bool with_lowrank);
     bool refine_all_ = false;   // own_lu::own_lu_refine_all()
-    int batch_clamp_total() const;   // d_clamped_[0], host-synchronizing
+    int batch_weak_total() const;   // the batch's weak pivots, host-synchronizing
 
     int n_ = 0, nnz_ = 0, n_ent_ = 0, B_ = 0, nb_ = 0;
     double eps_ = 0.;
@@ -126,7 +127,8 @@ private:
         const cuda_real_type* data() const { return p; }
     };
     RawBuf d_ai_, d_bi_, d_ri_, d_xi_;
-    thrust::device_vector<unsigned long long> d_amax_;
+    using AmaxBits = std::conditional_t<sizeof(cuda_real_type) == 4, unsigned int, unsigned long long>;
+    thrust::device_vector<AmaxBits> d_amax_;   // max|A_b| per matrix, as the bits of a non-negative real
     SharedDev<int> d_src_, d_ra_ptr_, d_ra_p_, d_ra_col_;
     long long fact_gen_ = 0, solve_gen_ = -1;
     bool interleaved_ok_ = false, out_pending_ = false;

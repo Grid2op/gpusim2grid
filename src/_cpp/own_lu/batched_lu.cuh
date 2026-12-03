@@ -58,9 +58,18 @@ constexpr double default_pivot_eps()
     return sizeof(cuda_real_type) == 4 ? 1e-5 : 1e-12;
 }
 
-// What refine() refines: by default only the matrices whose last factorization clamped a pivot -- the
-// others' factors are those of their own matrix, a refinement step changes their solution by rounding
-// only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of 0.354 s for 17
+// The relative size under which a pivot spoils the solution, clamped or not (refine()'s cutoff, never below
+// the clamp): the elimination loses about 1e-16 / cutoff of the digits. Well below the pivots of a sound
+// Jacobian -- a French snapshot's N-1 has none under 1e-9, every matrix some under 1.5e-8 -- so that a batch
+// without a bad pivot refines nothing. FP32: the clamp's own 1e-5, its precision leaves no room between.
+constexpr double weak_pivot_cutoff()
+{
+    return sizeof(cuda_real_type) == 4 ? 1e-5 : 1e-10;
+}
+
+// What refine() refines: by default only the matrices whose last factorization met a weak pivot
+// (weak_pivot_cutoff, the clamped ones included) -- a refinement step changes the others' solution by
+// rounding only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of 0.354 s for 17
 // clamped pivots in ~21 000 factorizations). GPUSIM2GRID_OWN_LU_IR=all: every matrix, as before.
 inline bool own_lu_refine_all()
 {
@@ -138,7 +147,7 @@ private:
 
     thrust::device_vector<cuda_real_type> d_v_;    // factors, interleaved [n_ent × B]
     thrust::device_vector<cuda_real_type> d_xi_;   // solve work, interleaved [n × B]
-    thrust::device_vector<cuda_real_type> d_tol_;  // per matrix clamp
+    thrust::device_vector<cuda_real_type> d_tol_;  // per matrix: [B] the clamps, then [B] the weak cutoffs
     thrust::device_vector<int>            d_clamped_;
     thrust::device_vector<cuda_real_type> d_r_, d_d_;  // refinement scratch [B × n] (the prefix used)
 };
