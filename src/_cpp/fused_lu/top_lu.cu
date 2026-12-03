@@ -17,6 +17,7 @@
 #include <array>
 #include <utility>
 #include <list>
+#include <map>
 #include <mutex>
 
 namespace top_lu {
@@ -818,14 +819,33 @@ void TopLu::copy_symbolic_from(const TopLu& o)
     last_b_ = nullptr; last_values_ = nullptr; last_x_ = nullptr;
 }
 
+namespace {
+// Raises a kernel's dynamic shared memory limit, never lowers it: the limit is the kernel's for the whole
+// process (per device), and a live solver of a larger grid still launches with its own, larger size.
+template <typename... KArgs>
+void raise_smem_limit(void (*kernel)(KArgs...), int bytes)
+{
+    if (bytes <= 0) return;
+    static std::mutex mu;
+    static std::map<std::pair<int, const void*>, int> limit;   // (device, kernel) -> bytes
+    std::lock_guard<std::mutex> lock(mu);
+    int device = 0;
+    OWN_LU_CHECK(cudaGetDevice(&device));
+    int& cur = limit[{device, reinterpret_cast<const void*>(kernel)}];
+    if (bytes <= cur) return;
+    OWN_LU_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    cur = bytes;
+}
+}  // namespace
+
 void TopLu::set_smem_attributes() const
 {
     using T = cuda_real_type;
     const int sf = std::max(tops_[0].sf, tops_[1].sf), sw = std::max(tops_[0].sw, tops_[1].sw),
               sb = std::max(tops_[0].sb, tops_[1].sb);
-    if (sf > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_factor<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, sf));
-    if (sw > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_fwd<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, sw));
-    if (sb > 0) OWN_LU_CHECK(cudaFuncSetAttribute(top_bwd<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, sb));
+    raise_smem_limit(top_factor<T>, sf);
+    raise_smem_limit(top_fwd<T>, sw);
+    raise_smem_limit(top_bwd<T>, sb);
 }
 
 void TopLu::alloc_batch(int batch)

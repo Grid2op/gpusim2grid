@@ -3,6 +3,8 @@ Change Log
 
 [0.3.1] (unreleased)
 --------------------
+- [FIXED] own_lu_top: building a solver on a smaller grid no longer makes the next run of a larger one fail
+  ("invalid argument"): the shared memory limit of the kernels is only ever raised.
 - [IMPROVED] ``outer_loops_backend='device'``: DistributedSlack's distribute() run by the slot's whole block (the
   ``redistribute_slack`` share by the row's warp), the ordered sums on one thread (bit-identical). PtFige N-1: 0.294 -> 0.293 s.
 - [IMPROVED] Batch Newton: the residual norm and the step limiter's max|dx| taken on the integer pipe (bit
