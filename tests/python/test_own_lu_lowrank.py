@@ -269,3 +269,60 @@ def test_the_tables_are_built_only_when_the_path_is_on(case118, monkeypatch):
     monkeypatch.setenv(LOWRANK, "1")
     np.testing.assert_allclose(_n1_one_iteration(case118, 0)[ok], V_off[ok], rtol=0, atol=parity_tol("state"))
     assert count() == 1                                   # on from the start
+
+
+# =============================================================================
+# The same results as with every matrix factorized
+# =============================================================================
+def _same_V(V, ref):
+    ok = np.isfinite(ref)
+    assert ok.any()
+    np.testing.assert_array_equal(np.isfinite(V), ok)
+    np.testing.assert_allclose(V[ok], ref[ok], rtol=0, atol=parity_tol("state"))
+
+
+@pytest.mark.parametrize("batch_size", [64, 186], ids=["several_chunks", "one_chunk"])
+@pytest.mark.parametrize("strategy", ["direct_refactor_every", "direct_iter0_only", "direct_base_case_factors"])
+def test_every_accepted_strategy(case118, monkeypatch, strategy, batch_size):
+    """The strategies whose J at the solve is the one that was factorized: the same V, at a fixed number of iterations
+    (so before convergence hides a wrong step)."""
+    ref = _n1(case118, strategy, batch_size=batch_size)
+    monkeypatch.setenv(LOWRANK, "1")
+    monkeypatch.setenv(LOWRANK + "_MIN", "1")
+    _same_V(_n1(case118, strategy, batch_size=batch_size), ref)
+
+
+def test_new_injections_on_a_reused_driver(case118, monkeypatch):
+    """The references are taken at the first run: later ones on other injections must not use them wrongly."""
+    P, Q = _one_load_rows(case118)
+    inputs = [(P, Q), (P * 1.05, Q * 0.95), (P, Q)]
+    plain = _sweep(case118)
+    refs = [_run(plain, case118, *pq) for pq in inputs]
+    monkeypatch.setenv(LOWRANK, "1")
+    monkeypatch.setenv(LOWRANK + "_MIN", "1")
+    sweep = _sweep(case118)
+    for pq, ref in zip(inputs, refs):
+        _check_healthy_rows(_run(sweep, case118, *pq), ref, ())
+
+
+@pytest.mark.parametrize("tail_max_groups", [0, 16], ids=["no_tail", "tail"])
+@pytest.mark.parametrize("batch_size", [8, 60])
+def test_continuous_schedule(case118, monkeypatch, tail_max_groups, batch_size):
+    """Slots refilled while others go on (both kinds of rows in a factorization), and the tail's active prefix."""
+    from gpusim2grid import ContingencyAnalysisGPU
+    n_br = len(case118.get_lines()) + len(case118.get_trafos())
+    out = {}
+    for name in ("off", "on"):
+        if name == "on":
+            monkeypatch.setenv(LOWRANK, "1")
+            monkeypatch.setenv(LOWRANK + "_MIN", "1")
+        ca = ContingencyAnalysisGPU(case118, precision="fp64", nb_iter=10, scheduling="continuous",
+                                    handle_disconnected_grid=True, linear_solver="own_lu")
+        ca.tail_max_groups = tail_max_groups
+        ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
+        ca.compute(batch_size=batch_size)
+        out[name] = (np.asarray(ca.get_row_status()).copy(), np.asarray(ca.get_row_iterations()).copy(),
+                     ca.V_results.to_numpy().reshape(n_br, -1).copy())
+    np.testing.assert_array_equal(out["on"][0], out["off"][0])
+    np.testing.assert_array_equal(out["on"][1], out["off"][1])
+    _same_V(out["on"][2], out["off"][2])
