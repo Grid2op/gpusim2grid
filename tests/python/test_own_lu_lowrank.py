@@ -182,3 +182,61 @@ def test_more_rows_than_a_launch_dimension(monkeypatch, n_rows):
     sweep.set_injections(S.real * sn * scale, S.imag * sn * scale, sn)
     sweep.compute(batch_size=n_rows)
     assert (np.asarray(sweep.last_residuals()) < CONV_TOL).all()
+
+
+# =============================================================================
+# Iterative refinement
+# =============================================================================
+@pytest.mark.parametrize("kf", [None, "0"], ids=["by_columns", "solved"])
+@pytest.mark.parametrize("ir_env", [None, "all"], ids=["clamped", "all"])
+def test_refine_all_refines_the_low_rank_rows(case118, monkeypatch, ir_env, kf):
+    """GPUSIM2GRID_OWN_LU_IR=all refines every matrix, the low-rank ones too (they were left out); by default only a
+    matrix with a weak pivot, so none of case118's. Seen on an N-1 whose every row takes the low-rank path, one Newton
+    iteration: a refinement step moves V by rounding, and leaves no bit changed where nothing is refined."""
+    monkeypatch.setenv(LOWRANK, "1")
+    monkeypatch.setenv(LOWRANK + "_MIN", "1")
+    if kf is not None:
+        monkeypatch.setenv(LOWRANK + "_KF", kf)
+    if ir_env is not None:
+        monkeypatch.setenv("GPUSIM2GRID_OWN_LU_IR", ir_env)
+    V = {ir: _n1_one_iteration(case118, ir) for ir in (0, 1, 2)}
+    ok = np.isfinite(V[0])
+    assert ok.any()
+    for ir in (1, 2):
+        np.testing.assert_allclose(V[ir][ok], V[0][ok], rtol=0, atol=parity_tol("state"))
+        moved = (V[ir] != V[0]) & ok
+        if ir_env is None:
+            assert not moved.any()
+        else:
+            # most rows, not all: a correction of a few last bits may leave a row as it was
+            assert moved.any(axis=1).sum() > 0.9 * ok.any(axis=1).sum()
+
+
+def _n1_one_iteration(grid, ir_n_steps):
+    from gpusim2grid import ContingencyAnalysisGPU
+    n_br = len(grid.get_lines()) + len(grid.get_trafos())
+    ca = ContingencyAnalysisGPU(grid, precision="fp64", nb_iter=1, linear_solver="own_lu", ir_n_steps=ir_n_steps)
+    ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
+    ca.compute(batch_size=n_br)
+    return ca.V_results.to_numpy().reshape(n_br, -1).copy()
+
+
+def test_refine_all_with_low_rank_and_factorized_rows(case118, monkeypatch, capfd):
+    """Both kinds of rows in one batch (a row moving more rows of J than GPUSIM2GRID_OWN_LU_LOWRANK_K is factorized):
+    refined together, each one's solution stays its own."""
+    monkeypatch.setenv("GPUSIM2GRID_OWN_LU_IR", "all")
+    V = {}
+    for name in ("off", "on"):
+        if name == "on":
+            monkeypatch.setenv(LOWRANK, "1")
+            monkeypatch.setenv(LOWRANK + "_K", "3")
+            monkeypatch.setenv(LOWRANK + "_MIN", "1")
+            monkeypatch.setenv(LOWRANK + "_STATS", "1")
+        capfd.readouterr()
+        V[name] = _n1_one_iteration(case118, 2)
+    line = next(l for l in capfd.readouterr().err.splitlines() if "candidates, by rows" in l)
+    n_cand = int(line.split("kept by the samples,")[1].split("candidates")[0])
+    assert 0 < n_cand < V["on"].shape[0], line
+    ok = np.isfinite(V["off"])
+    np.testing.assert_array_equal(np.isfinite(V["on"]), ok)
+    np.testing.assert_allclose(V["on"][ok], V["off"][ok], rtol=0, atol=parity_tol("state"))

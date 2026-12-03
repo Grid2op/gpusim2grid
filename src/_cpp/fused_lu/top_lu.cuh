@@ -96,8 +96,14 @@ private:
     struct Factors { const cuda_real_type* v; const cuda_real_type* tm; bool shared; int nb; };
     void run_solve(const Sched& s, bool forward, cuda_real_type* xi, const int* mask, const Factors& f);
     // solve() on the matrices `mask` selects (weak pivot counts > 0; nullptr: all): refine()'s, as own_lu's
-    // with_lowrank: the main solve (the low-rank lanes too); false: a refinement's correction (factorized lanes)
-    void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, bool with_lowrank);
+    // lr: the low-rank lanes of this solve
+    enum class LrLanes {
+        Main,       // the main solve: by columns where the right-hand side allows it, else on the reference's factors
+        Solved,     // a refinement's correction of every matrix: all on the reference's factors (a residual is no
+                    // right-hand side to compare with, or to take, the reference one)
+        None        // a refinement's correction of the factorized lanes alone
+    };
+    void solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, LrLanes lr);
     bool refine_all_ = false;   // own_lu::own_lu_refine_all()
     int batch_weak_total() const;   // the batch's weak pivots, host-synchronizing
 

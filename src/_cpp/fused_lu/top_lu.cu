@@ -1134,15 +1134,14 @@ __global__ void lr_dbg_residual(const T* __restrict__ values, const int* __restr
     }
 }
 
-// mask by matrix of a refinement with a lane map: the factorized lanes' weak counts (1 without them: every one),
-// 0 for the low-rank lanes
+// mask by matrix of a refinement of the factorized lanes, with a lane map: their weak counts, 0 for the low-rank lanes
 __global__ void lr_slot_mask(const int* __restrict__ perm, const int* __restrict__ weak, const int nreg, const int nb,
                              int* __restrict__ slot_mask)
 {
     TOP_PDL_WAIT();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= nb) return;
-    slot_mask[perm[c]] = c < nreg ? (weak != nullptr ? weak[c] : 1) : 0;
+    slot_mask[perm[c]] = c < nreg ? weak[c] : 0;
 }
 
 // Warps per item when few matrices are active: the GPU is mostly idle, so a level whose items carry a real chain
@@ -2283,19 +2282,21 @@ void TopLu::solve_core(const Top& t, cuda_real_type* xi, const int* mask, const 
 
 #undef TOP_LAUNCH_SH
 
-void TopLu::solve(const cuda_real_type* b, cuda_real_type* x) { solve_impl(b, x, nullptr, true); }
+void TopLu::solve(const cuda_real_type* b, cuda_real_type* x) { solve_impl(b, x, nullptr, LrLanes::Main); }
 
-void TopLu::solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, bool with_lowrank)
+void TopLu::solve_impl(const cuda_real_type* b, cuda_real_type* x, const int* mask, LrLanes lr)
 {
     using T = cuda_real_type;
     const int B = B_, nb = nb_;
     T* xi = rawm(d_xi_);
     const int* perm = lane_map_ ? raw(d_perm_) : nullptr;
     int nB = 0, nA = 0;   // the low-rank lanes: solved on the reference's factors, by columns
-    if (with_lowrank && nc_ > 0) {
+    if (lr == LrLanes::Main && nc_ > 0) {
         LrPhase ph_("solve: rhs rows", stream_, lr_stats_);
         nB = lr_prepare_rhs(b);
         nA = nc_ - nB;
+    } else if (lr == LrLanes::Solved) {
+        nB = nc_;
     }
     const int nin = nreg_ + nB;   // the lanes whose right-hand side is solved on
     if (nin > 0) {
@@ -2357,14 +2358,16 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
         throw std::invalid_argument("top_lu::TopLu::refine: x aliases b");
     // No weak pivot anywhere in the batch (the usual case): nothing to refine, and not even the masked
     // correction's launch chain (~160 nearly empty kernels a round) -- one 4-byte read of the batch's weak
-    // total, after a host sync the round needs soon anyway. The low-rank lanes are never refined (nothing of
-    // theirs was factorized: no pivot of their own, and the reference has no weak one).
-    if (nreg_ == 0 || (!refine_all_ && batch_weak_total() == 0)) { flush(); return; }
+    // total, after a host sync the round needs soon anyway. The low-rank lanes have no weak pivot (nothing of
+    // theirs was factorized, and the reference has none): only refine_all_ refines them.
+    const bool refine_lr = refine_all_ && nc_ > 0;
+    if (!refine_all_ && (nreg_ == 0 || batch_weak_total() == 0)) { flush(); return; }
     const int B = B_, nb = nreg_;
     const long long mi = static_cast<long long>(n_) * nb;
     // only the lanes whose factorization met a weak pivot (the others' x is left as solve() gave it)
     const int* mask = refine_all_ ? nullptr : raw(d_clamped_) + B_ + 2;
-    if (interleaved_ok_ && b == last_b_ && x == last_x_ && values == last_values_) {
+    if (!refine_lr && interleaved_ok_ && b == last_b_ && x == last_x_ && values == last_values_) {
+        // (the interleaved copy of A holds the factorized lanes alone)
         // in the interleaved layout: r = b - A x on the copy of A the factorization transposed, the correction
         // solved in place, x + d written back by the last transpose
         T* xi = rawm(d_xi_);
@@ -2387,13 +2390,13 @@ void TopLu::refine(const cuda_real_type* values, const int* indptr, const int* i
     }
     const long long mm = static_cast<long long>(n_) * nb_;
     const int* smask = mask;   // by matrix: the lanes' through the map
-    if (lane_map_) {
+    if (lane_map_ && !refine_lr) {
         pdl_launch(lr_slot_mask, dim3((nb_ + 255) / 256), dim3(256), 0, stream_, raw(d_perm_), mask, nreg_, nb_, rawm(d_slot_mask_));
         smask = raw(d_slot_mask_);
     }
     for (int s = 0; s < steps; ++s) {
         pdl_launch(lu_residual<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, values, indptr, indices, n_, nnz_, nb_, b, x, rawm(d_r_), smask);
-        solve_impl(rawm(d_r_), rawm(d_d_), mask, false);
+        solve_impl(rawm(d_r_), rawm(d_d_), mask, refine_lr ? LrLanes::Solved : LrLanes::None);
         flush();
         pdl_launch(lu_axpy<T>, dim3(blocks_for(mm)), dim3(kThreads), 0, stream_, mm, n_, raw(d_d_), x, smask);
     }
