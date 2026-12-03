@@ -1958,6 +1958,7 @@ void TopLu::take_diagnostics(std::vector<DiagnosticEntry>& out, const std::strin
         add_diag(out, l, "matrices classified", static_cast<double>(dg_matrices_));
         add_diag(out, l, "kept by the samples", static_cast<double>(dg_kept_));
         add_diag(out, l, "candidates", static_cast<double>(dg_cand_));
+        add_diag(out, l, "candidates factorized (fewer than low_rank_min_matrices)", static_cast<double>(dg_cand_short_));
         for (int k = 0; k <= kLrMaxK; ++k)
             if (dg_hist_[k] > 0)
                 add_diag(out, l, "candidates with " + std::to_string(k) + " modified rows", static_cast<double>(dg_hist_[k]));
@@ -1972,7 +1973,8 @@ void TopLu::take_diagnostics(std::vector<DiagnosticEntry>& out, const std::strin
             add_diag(out, l, "check: low-rank lanes above 1e-8", static_cast<double>(chk_bad_[1]), chk_lanes_[1]);
         }
     }
-    dg_fact_ = dg_matrices_ = dg_kept_ = dg_cand_ = dg_solved_ref_ = dg_by_cols_ = dg_no_rhs_ref_ = 0;
+    dg_fact_ = dg_matrices_ = dg_kept_ = dg_cand_ = dg_cand_short_ = dg_solved_ref_ = dg_by_cols_ = dg_no_rhs_ref_ = 0;
+    lr_run_closed_ = true;   // the report's counts (fill_applied) restart at the next run's first factorization
     for (long long& h : dg_hist_) h = 0;
     lr_phase_.clear();
     chk_calls_ = 0;
@@ -2139,10 +2141,13 @@ void TopLu::lr_classify(const cuda_real_type* values)
     OWN_LU_CHECK(cudaStreamSynchronize(stream_));
     int nc = 0;
     for (int b = 0; b < nb; ++b) nc += h_kind_[static_cast<size_t>(b)] >= 0;
-    dg_cand_ += nc;   // diagnostics: the candidates, by modified rows
+    if (nc < lr_min_) {   // too few to be worth the path: every matrix factorized
+        dg_cand_short_ += nc;
+        return;
+    }
+    dg_cand_ += nc;   // diagnostics: the candidates that took the path (= lr_taken_), by modified rows
     for (int b = 0; b < nb; ++b)
         if (h_kind_[static_cast<size_t>(b)] >= 0) ++dg_hist_[std::min(h_kind_[static_cast<size_t>(b)], kLrMaxK)];
-    if (nc < lr_min_) return;
     h_perm_.resize(static_cast<size_t>(nb));
     int r = 0, c = nb - nc;
     for (int b = 0; b < nb; ++b) h_perm_[static_cast<size_t>(h_kind_[static_cast<size_t>(b)] >= 0 ? c++ : r++)] = b;
@@ -2256,6 +2261,10 @@ void TopLu::write_out(cuda_real_type* x, const cuda_real_type* add, const int* m
 void TopLu::factorize(const cuda_real_type* values)
 {
     using T = cuda_real_type;
+    if (lr_run_closed_) {   // a new run: the report counts this one only (diagnostics.take closed the last)
+        lr_n_fact_ = lr_seen_ = lr_taken_ = 0;
+        lr_run_closed_ = false;
+    }
     lane_map_ = false;
     nreg_ = nb_;
     nc_ = 0;

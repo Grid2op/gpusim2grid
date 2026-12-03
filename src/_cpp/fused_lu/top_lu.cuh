@@ -217,7 +217,10 @@ private:
     bool lr_requested_ = false;   // GPUSIM2GRID_OWN_LU_LOWRANK set when init() ran
     std::string lr_reason_;       // why the path is off ("" while it is on): the report's note
     double lr_max_mb_ = 4096.;
-    long long lr_n_fact_ = 0, lr_seen_ = 0, lr_taken_ = 0;   // lr_classify calls, matrices, candidates kept
+    // lr_classify calls, matrices, candidates that took the path: the last run's (the run options report), reset at
+    // the first factorization after take_diagnostics closed a run
+    long long lr_n_fact_ = 0, lr_seen_ = 0, lr_taken_ = 0;
+    bool lr_run_closed_ = false;
     int max_top_used_ = 0, cap_large_used_ = 104;           // init_symbolic's trailing block caps
     bool plan_cache_used_ = true;
     bool pdl_ = true;             // every launch with programmatic dependent launch (OwnLuOptions.pdl)
@@ -228,6 +231,7 @@ private:
     // columns --, its phase times (profile: name -> ms, calls) and the residual check
     long long dg_fact_ = 0, dg_matrices_ = 0, dg_kept_ = 0, dg_cand_ = 0, dg_solved_ref_ = 0, dg_by_cols_ = 0;
     long long dg_no_rhs_ref_ = 0;   // lr_prepare_rhs found no finite reference right-hand side
+    long long dg_cand_short_ = 0;   // candidates of a factorization with fewer than lr_min_ of them (factorized)
     long long dg_hist_[17] = {};
     std::vector<std::pair<std::string, std::pair<double, long long>>> lr_phase_;   // in first-run order
     long long chk_calls_ = 0, chk_lanes_[2] = {0, 0}, chk_bad_[2] = {0, 0};

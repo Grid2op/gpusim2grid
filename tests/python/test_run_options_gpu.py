@@ -384,9 +384,14 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
     assert lr["candidates"] == ap.low_rank_matrices_taken > 0
     assert lr["matrices classified"] == ap.low_rank_matrices_seen
     assert not any(k.startswith("phase:") or k.startswith("check:") for k in lr)
+    note1 = ca.effective_options()["own_lu.low_rank"].note
     ca.compute(batch_size=64)                                   # hot: same driver, its own counts
     assert ca.solver._s.driver_build_counter == 1
     assert ca.diagnostic_data()["forward/low_rank", "candidates"] == lr["candidates"]
+    ap2 = ca.solver._s.get_linear_solver_applied()             # the report's too: this run's, not the driver's life
+    assert (ap2.low_rank_matrices_taken, ap2.low_rank_matrices_seen, ap2.low_rank_factorizations) == \
+        (ap.low_rank_matrices_taken, ap.low_rank_matrices_seen, ap.low_rank_factorizations)
+    assert ca.effective_options()["own_lu.low_rank"].note == note1   # "N of M matrices took the path ..."
     ca.diagnostics = {"profile": True, "low_rank_check": True}    # a new driver
     ca.compute(batch_size=64)
     d3 = ca.diagnostic_data()
@@ -396,6 +401,21 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
     assert 0 <= worst < 1e-8
     rep = ca.effective_options()
     assert (rep["diag.profile"].origin, rep["diag.profile"].value) == ("argument", "True")
+
+
+def test_low_rank_candidates_are_the_matrices_taken(case118, clean_env):
+    """"candidates" counts the matrices that took the path, as the report does; a factorization
+    with fewer than low_rank_min_matrices of them factorizes them, counted apart."""
+    if _cpp.is_fp32:
+        pytest.skip("the low-rank path is FP64 only")
+    ca = _n1(case118, "own_lu", linear_solver_options={"top": True, "low_rank": True,
+                                                       "low_rank_min_matrices": 10 ** 6})
+    ca.compute(batch_size=64)
+    if not _top_built(ca):
+        pytest.skip("own LU top not compiled in")
+    d = ca.diagnostic_data()
+    assert d["forward/low_rank", "candidates"] == 0 == ca.solver._s.get_linear_solver_applied().low_rank_matrices_taken
+    assert d["forward/low_rank", "candidates factorized (fewer than low_rank_min_matrices)"] > 0
 
 
 def test_count_pivots_by_argument_or_variable(case118, clean_env):
