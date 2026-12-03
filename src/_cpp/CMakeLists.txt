@@ -2,14 +2,8 @@
 project(_gpusim2grid LANGUAGES CXX CUDA)
 # No version in find_package: cuDSS's version file only accepts a request of its own
 # major version, so `find_package(cudss 0.8.0)` would reject 1.x. Check the floor here.
-# NVIDIA's tarball / apt packages ship a CMake config; the pip wheel
-# (nvidia-cudss-cuXX) does not, ci/cmake/cudss is a shim for it (picks the wheel
-# matching nvcc's CUDA major in the building Python, or CUDSS_WHEEL_ROOT).
-find_package(cudss QUIET)
-if(NOT cudss_FOUND)
-    find_package(cudss REQUIRED PATHS "${CMAKE_SOURCE_DIR}/ci/cmake/cudss"
-                 NO_DEFAULT_PATH)
-endif()
+set(GPUSIM2GRID_CUDSS_SHIM "${CMAKE_SOURCE_DIR}/ci/cmake/cudss")
+include("${CMAKE_CURRENT_LIST_DIR}/find_cudss.cmake")
 if(cudss_VERSION AND cudss_VERSION VERSION_LESS 0.8.0)
     message(FATAL_ERROR "cuDSS >= 0.8.0 required, found ${cudss_VERSION}")
 endif()

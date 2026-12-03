@@ -35,6 +35,8 @@ Change Log
   ``GPUSIM2GRID_*_STATS`` do nothing; the diagnostic variables are parsed strictly, like the solver ones.
 - [IMPROVED] own_lu_top: the index tables of ``GPUSIM2GRID_OWN_LU_LOWRANK`` are built only where it is on
   (case9241pegase, a new pattern: setup 46.5 -> 44 ms without it).
+- [FIXED] Build: PyPI's cuDSS is taken before any cuDSS CMake happens to find (a ``~/bin`` in ``PATH`` made it pick
+  a ``~/cudss-*`` of another CUDA major); ``cudss_DIR`` / ``cudss_ROOT`` still win.
 - [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: ``GPUSIM2GRID_OWN_LU_IR=all`` refines the low-rank rows too.
 - [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a batch of more than 65535 rows no longer fails ("invalid
   configuration argument").

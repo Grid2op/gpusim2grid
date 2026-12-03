@@ -106,7 +106,8 @@ The CUDA 13 wheels put the whole toolkit, and cuDSS, under one prefix
 (rpath ``$ORIGIN/../nvidia/cu13/lib``), so ``LD_LIBRARY_PATH`` is only needed
 when gpusim2grid and the wheels are not installed side by side. With no
 ``CUDACXX`` / ``CUDAToolkit_ROOT`` set, CMake uses that prefix by itself, and
-``cudss_DIR`` may be left unset: the shim is the fallback.
+``cudss_DIR`` may be left unset: the wheel is taken before any other cuDSS
+CMake could find (``cudss_DIR`` / ``cudss_ROOT`` still win).
 
 From source, CUDA 12
 --------------------
