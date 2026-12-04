@@ -27,7 +27,10 @@
 //   segment per ACTIVE row (patch_seg_)
 // =============================================================================
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
+#include <stdexcept>
 #include <complex>
 #include <thrust/device_vector.h>
 #include <vector>
@@ -68,6 +71,8 @@ struct ContingencyBatch {
     // needs none keeps the shared buffer, bit-identical.
     // -------------------------------------------------------------------------
     int sbus_stride(int n_bus) const { return (slack_.has_dp() || slot_sbus_) ? n_bus : 0; }
+    // Each slot's Ybus is patched by its own row (tripped branches).
+    static constexpr bool ybus_same_in_every_slot() { return false; }
     // The outer loops correct each row's Sbus (moved targets, frozen Q): every slot
     // then gets its own Sbus row too. Set BEFORE the source is handed to its driver.
     bool slot_sbus_ = false;
@@ -105,6 +110,16 @@ struct ContingencyBatch {
     thrust::device_vector<cuda_real_type> d_flat_delta_re;
     thrust::device_vector<cuda_real_type> d_flat_delta_im;
     SegmentGather                         patch_gather_;
+    // Per-row |V| reseeds (Contingency::vm_reseed: a bus a strategy row holds PV -- a generator
+    // moved onto it -- at its set-point, its Q row pinned), one segment per ACTIVE row
+    std::vector<int>                      h_vr_bus_;
+    std::vector<cuda_real_type>           h_vr_vm_;
+    RowSegments                           vr_seg_;
+    thrust::device_vector<int>            d_vr_bus;
+    thrust::device_vector<cuda_real_type> d_vr_vm;
+    SegmentGather                         vr_gather_;
+    thrust::device_vector<int>            b_vr_bus;
+    thrust::device_vector<cuda_real_type> b_vr_vm;
     thrust::device_vector<int>            b_flat_k;
     thrust::device_vector<cuda_real_type> b_flat_delta_re;
     thrust::device_vector<cuda_real_type> b_flat_delta_im;
@@ -123,8 +138,32 @@ struct ContingencyBatch {
     // unconditionally (cheap: O(n_active + total_trips) ints) so it costs
     // nothing when nobody enables compute_limit_violations.
     // -------------------------------------------------------------------------
+    // -------------------------------------------------------------------------
+    // Starting voltages by group (ContingencyAnalysisGPU.strategy_warm_start): a
+    // row of group g >= 0 starts from row g of d_V_groups_ (a contingency's
+    // converged V, owned by the session), its non-finite entries (masked buses)
+    // from the base case; group -1 starts from the base case. d_group_of_active
+    // is per ACTIVE row. Off (has_v_groups_ false) = today's base-case start.
+    // -------------------------------------------------------------------------
+    const cudaComplexType*     d_V_groups_   = nullptr;
+    const cudaComplexType*     d_V_fallback_ = nullptr;
+    thrust::device_vector<int> d_group_of_active;
+    bool                       has_v_groups_ = false;
+
+    // group_of_orig: one group per ORIGINAL row (-1 = base case), < n_groups
+    void set_v_groups(const cudaComplexType* d_groups, int n_groups,
+                      const std::vector<int>& group_of_orig,
+                      const cudaComplexType* d_fallback, cudaStream_t cs);
+    void clear_v_groups() { has_v_groups_ = false; }
+
     std::vector<int> h_trip_branch_flat_, h_trip_start_, h_trip_count_;
     thrust::device_vector<int> d_trip_branch_flat, d_trip_start, d_trip_count;
+    // the rows' own branch blocks (Contingency::own_branches), see TrippedBranchTable
+    std::vector<int> h_trip_own_;
+    std::vector<RowBranchBlock> h_own_;
+    thrust::device_vector<int> d_trip_own, d_own_ft;
+    thrust::device_vector<cudaComplexType> d_own_y;
+    thrust::device_vector<cuda_real_type> d_own_base;
 
     // -------------------------------------------------------------------------
     // Per-row distributed slack (redistribute_slack, see
@@ -151,6 +190,11 @@ struct ContingencyBatch {
     //   max_batch_size: upper bound on systems per chunk (the user batch_size).
     //                   The effective per-chunk size is rebalanced over the
     //                   ACTIVE (connected) count and exposed via used_batch_size().
+    //   n_spare       : spare buses of the union pattern (the last n_spare of Ybus_rm's,
+    //                   topology actions' bus moves): left out of the connectivity graph;
+    //                   every row's empty buses (Contingency::empty_effective) are masked.
+    //   union_pattern : Ybus_rm is a union pattern (spare buses or merge entries): its
+    //                   explicit zeros are no edges of the connectivity graph.
     // -------------------------------------------------------------------------
     ContingencyBatch(std::vector<Contingency>& contingencies,
                      const int*                Ybus_rm_outer,
@@ -158,7 +202,9 @@ struct ContingencyBatch {
                      const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm,
                      int                       max_batch_size,
                      const MaskConfig*         mask_cfg = nullptr,
-                     bool                      mask_mode = true)
+                     bool                      mask_mode = true,
+                     int                       n_spare = 0,
+                     bool                      union_pattern = false)
     {
         auto t_start = std::chrono::steady_clock::now();
         n_total_ = static_cast<int>(contingencies.size());
@@ -170,10 +216,23 @@ struct ContingencyBatch {
         // mask_cfg without mask_mode: no largest-component masking, only the
         // per-row pins (lightsim2grid's held controllers) need its positions
         mask_mode_ = (mask_cfg != nullptr) && mask_mode;
+        const int n_graph = static_cast<int>(Ybus_rm.rows()) - n_spare;
         if (mask_mode_)
-            compute_component_masks(contingencies, Ybus_rm, *mask_cfg);
+            compute_component_masks(contingencies, Ybus_rm, *mask_cfg, n_graph, union_pattern);
         else
-            check_connectivity(contingencies, Ybus_rm);
+            check_connectivity(contingencies, Ybus_rm, n_graph, union_pattern);
+        // empty buses (no element in the row): masked whatever the mode, with the islands
+        bool any_empty = false;
+        for (auto& ctg : contingencies) {
+            if (ctg.disconnected || ctg.empty_effective.empty()) continue;
+            any_empty = true;
+            std::vector<int> merged;
+            std::set_union(ctg.masked_buses.begin(), ctg.masked_buses.end(),
+                           ctg.empty_effective.begin(), ctg.empty_effective.end(), std::back_inserter(merged));
+            ctg.masked_buses.swap(merged);
+        }
+        if (any_empty && mask_cfg == nullptr)
+            throw std::runtime_error("ContingencyBatch: rows with empty buses need the mask configuration");
 
         // Rebalance the chunk size over the ACTIVE (simulated) contingencies —
         // the ones actually solved — rather than the full input count.  This
@@ -197,14 +256,38 @@ struct ContingencyBatch {
         bool any_pins = false;
         for (const auto& ctg : contingencies)
             if (!ctg.pinned_buses.empty() || !ctg.vc_pinned_ctrl.empty()) { any_pins = true; break; }
-        if (mask_mode_ || (mask_cfg != nullptr && any_pins))
+        if (mask_mode_ || (mask_cfg != nullptr && (any_pins || any_empty)))
             build_mask_entries(contingencies, active_to_orig_, /*batch_size=*/1,
                                *mask_cfg, mask_.h);
 
         build_tripped_branch_table(contingencies, active_to_orig_,
-                                   h_trip_branch_flat_, h_trip_start_, h_trip_count_);
+                                   h_trip_branch_flat_, h_trip_start_, h_trip_count_,
+                                   &h_trip_own_, &h_own_);
+        _build_vm_reseed(contingencies);
 
         t_preprocess_ms = cb_ms_since(t_start);
+    }
+
+    // Flatten the rows' Contingency::vm_reseed into the per-row h_vr_* stream (one segment
+    // per ACTIVE row), as ScenarioSweepBatch.
+    void _build_vm_reseed(const std::vector<Contingency>& contingencies)
+    {
+        h_vr_bus_.clear(); h_vr_vm_.clear(); vr_seg_.clear();
+        bool any = false;
+        for (int o : active_to_orig_)
+            if (!contingencies[static_cast<size_t>(o)].vm_reseed.empty()) { any = true; break; }
+        if (!any) return;
+        std::vector<ChunkPatchRange> ranges(active_to_orig_.size(), ChunkPatchRange{0, 0});
+        for (size_t a = 0; a < active_to_orig_.size(); ++a) {
+            const int start = static_cast<int>(h_vr_bus_.size());
+            for (const auto& bv : contingencies[static_cast<size_t>(active_to_orig_[a])].vm_reseed) {
+                if (bv.first < 0) throw std::runtime_error("[contingency_batch] vm_reseed: negative bus");
+                h_vr_bus_.push_back(bv.first);
+                h_vr_vm_.push_back(static_cast<cuda_real_type>(bv.second));
+            }
+            ranges[a] = ChunkPatchRange{start, static_cast<int>(h_vr_bus_.size()) - start};
+        }
+        vr_seg_.from_ranges(ranges);
     }
 
     // Effective per-chunk size (rebalanced over the active/simulated count).
@@ -277,6 +360,27 @@ struct ContingencyBatch {
                 upload_h2d(d_trip_branch_flat, h_trip_branch_flat_.data(),
                            h_trip_branch_flat_.size(), cs);
         }
+        if (!h_own_.empty()) {
+            const size_t n_own = h_own_.size();
+            std::vector<cudaComplexType> y(4 * n_own);
+            std::vector<int> ft(2 * n_own);
+            std::vector<cuda_real_type> base(2 * n_own);
+            for (size_t k = 0; k < n_own; ++k) {
+                const RowBranchBlock& ob = h_own_[k];
+                for (int q = 0; q < 4; ++q)
+                    y[4 * k + q] = CudaFunHelper::my_make_cuComplex(static_cast<cuda_real_type>(ob.y[q].real()),
+                                                                    static_cast<cuda_real_type>(ob.y[q].imag()));
+                ft[2 * k] = ob.from;
+                ft[2 * k + 1] = ob.to;
+                base[2 * k] = static_cast<cuda_real_type>(ob.base_or_A);
+                base[2 * k + 1] = static_cast<cuda_real_type>(ob.base_ex_A);
+            }
+            upload_h2d(d_trip_own, h_trip_own_.data(), h_trip_own_.size(), cs);
+            upload_h2d(d_own_y, y.data(), y.size(), cs);
+            upload_h2d(d_own_ft, ft.data(), ft.size(), cs);
+            upload_h2d(d_own_base, base.data(), base.size(), cs);
+            cudaStreamSynchronize(cs);   // the staging vectors die here
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -302,10 +406,17 @@ struct ContingencyBatch {
     // to skip branches tripped by the contingency it is currently checking.
     // -------------------------------------------------------------------------
     TrippedBranchTable tripped_branch_table() const {
-        return TrippedBranchTable{
+        TrippedBranchTable t{
             thrust::raw_pointer_cast(d_trip_start.data()),
             thrust::raw_pointer_cast(d_trip_count.data()),
             thrust::raw_pointer_cast(d_trip_branch_flat.data())};
+        if (!h_own_.empty()) {
+            t.d_own = thrust::raw_pointer_cast(d_trip_own.data());
+            t.d_own_y = thrust::raw_pointer_cast(d_own_y.data());
+            t.d_own_ft = thrust::raw_pointer_cast(d_own_ft.data());
+            t.d_own_base = thrust::raw_pointer_cast(d_own_base.data());
+        }
+        return t;
     }
 
     // -------------------------------------------------------------------------

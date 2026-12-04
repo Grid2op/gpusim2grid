@@ -2,12 +2,13 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""The tail of a continuous run (``tail_max_groups`` / ``tail_group_size``,
-docs/dev_notes/outer_loops_performance.md, step 3).
+"""The tail of a continuous run with cuDSS (``cudss_tail``,
+docs/dev_notes/outer_loops_performance.md, step 3; the own LU's, ``own_lu_tail``,
+in test_own_lu.py).
 
-Once the queue is empty and the live rows fit in ``tail_max_groups`` groups of
-``tail_group_size`` slots, they are moved into the first slots and the rounds
-run on those groups only, the linear solve on a small cuDSS handle cycled over
+Once the queue is empty and the live rows fit in ``nb_groups`` groups of
+``group_size`` slots, they are moved into the first slots and the rounds run
+on those groups only, the linear solve on a small cuDSS handle cycled over
 them. Only where the rows sit and which handle factorizes them change, so every
 row ends as without the tail: same status, same iteration count, same V up to
 cuDSS's rounding. Small groups (1, 3) make the rows move and the groups cycle
@@ -82,10 +83,11 @@ def test_contingency_analysis(case118, solver_atol):
     grid = case118
     nbr = len(grid.get_lines()) + len(grid.get_trafos())
     runs, timings = {}, {}
-    for mg, G in ((0, 15), (16, 15), (10 ** 6, 3), (10 ** 6, 1)):
+    # (nb_groups, group_size); (None, 15) is the default: floor((64 / 2) / 15) = 2 groups
+    for mg, G in ((0, 15), (None, 15), (10 ** 6, 3), (10 ** 6, 1)):
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous",
                                     handle_disconnected_grid=True)
-        ca.tail_max_groups, ca.tail_group_size = mg, G
+        ca.cudss_tail = {"nb_groups": mg, "group_size": G}
         ca.add_contingencies_by_branch_id([[i] for i in range(nbr)])
         ca.compute(batch_size=64)
         runs[(mg, G)] = _outcome(ca, nbr)
@@ -138,7 +140,7 @@ def test_injection_sweep(case118, solver_atol):
     runs = {}
     for mg, G in ((0, 15), (10 ** 6, 3), (10 ** 6, 1)):
         sw = InjectionSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous")
-        sw.tail_max_groups, sw.tail_group_size = mg, G
+        sw.cudss_tail = {"nb_groups": mg, "group_size": G}
         sw.set_injections(p, q, sn)
         sw.compute(batch_size=16)
         runs[(mg, G)] = _outcome(sw, n_rows)
@@ -186,7 +188,7 @@ def test_scenario_sweep(solver_atol):
     for mg, G in ((0, 15), (10 ** 6, 3), (10 ** 6, 1)):
         sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=10, handle_disconnected_grid=True,
                               redistribute_slack=True, scheduling="continuous")
-        sw.tail_max_groups, sw.tail_group_size = mg, G
+        sw.cudss_tail = {"nb_groups": mg, "group_size": G}
         sw.set_injections_from_elements(lp, lq, gp)
         sw.set_topology(topo)
         sw.set_contingency_gens(gen_off)
@@ -232,7 +234,7 @@ def test_outer_loops(solver_atol):
         from gpusim2grid import ScenarioSweepGPU
         sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=T.MAX_IT, init_from_n_powerflow=False,
                               tol=T.TOL_MVA / grid.get_sn_mva(), keep_outer_trace=True)
-        sw.tail_max_groups, sw.tail_group_size = mg, G
+        sw.cudss_tail = {"nb_groups": mg, "group_size": G}
         sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
         sw.set_topology(rows["lines"])
         sw.compute(batch_size=8)
@@ -257,43 +259,77 @@ def test_outer_loops(solver_atol):
 # Settings
 # =============================================================================
 def test_settings_and_when_the_tail_stays_off(case118):
-    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid import ContingencyAnalysisGPU, CudssTailOptions, OwnLuTailOptions
     grid = case118
     ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous")
-    assert (ca.tail_max_groups, ca.tail_group_size) == (16, 15)
-    with pytest.raises(ValueError):
-        ca.tail_max_groups = -1
-    with pytest.raises(ValueError):
-        ca.tail_group_size = 0
+    assert ca.cudss_tail == CudssTailOptions() and ca.own_lu_tail == OwnLuTailOptions()
+    cfg = ca.solver._resolved_tail_config()
+    assert (cfg.cudss.enabled, cfg.cudss.group_size, cfg.cudss.nb_groups) == (1, 15, -1)
+    assert (cfg.own_lu.enabled, cfg.own_lu.decrease_start_free_slots, cfg.own_lu.decrease_step_size) == (1, 1, 1)
+    for bad in ({"nb_groups": -1}, {"group_size": 0}):
+        with pytest.raises(ValueError):
+            ca.cudss_tail = bad
+    for bad in ({"decrease_start_free_slots": 0}, {"decrease_step_size": 0}):
+        with pytest.raises(ValueError):
+            ca.own_lu_tail = bad
+    with pytest.raises(ValueError, match="unknown cudss_tail options"):
+        ca.cudss_tail = {"max_groups": 3}
     ca.add_contingencies_by_branch_id([[i] for i in range(40)])
-    ca.tail_group_size = 2
+    ca.cudss_tail.group_size = 2            # the kept object: next run
     # S <= group size: nothing to gain
     ca.compute(batch_size=2)
     assert ca.timings.n_tail_rounds == 0
+    assert "group_size >= the batch's 2 slots" in ca.effective_options()["cudss_tail.enabled"].note
     # a policy keeping its factors across iterations: no tail
     ca.strategy = "direct_base_case_factors"
     ca.compute(batch_size=16)
     assert ca.timings.n_tail_rounds == 0
+    assert ca.effective_options()["cudss_tail.enabled"].applied == "False"
     # a chunked run: no tail
     ca.strategy = "direct_refactor_every"
     ca.scheduling = "chunked"
     ca.compute(batch_size=16)
     assert ca.timings.n_tail_rounds == 0
+    assert ca.effective_options()["cudss_tail.enabled"].note == "scheduling='chunked'"
+    # the default nb_groups: floor((16 / 2) / 2) = 4 groups
     ca.scheduling = "continuous"
     ca.compute(batch_size=16)
     assert ca.timings.n_tail_rounds > 0
+    rep = ca.effective_options()
+    assert (rep["cudss_tail.nb_groups"].value, rep["cudss_tail.nb_groups"].applied) == ("None", "4")
+    assert rep["cudss_tail.group_size"].origin == "argument"
+    assert all(n % 2 == 0 and n <= 8 for n in ca.timings.round_records["n_cur"] if n < 16)
+    # below 2 * group_size slots the default is no tail
+    ca.cudss_tail = {"group_size": 9}
+    ca.compute(batch_size=16)
+    assert ca.timings.n_tail_rounds == 0
+    assert "= 0" in ca.effective_options()["cudss_tail.enabled"].note
+    ca.cudss_tail = {"group_size": 2, "enabled": False}
+    ca.compute(batch_size=16)
+    assert ca.timings.n_tail_rounds == 0
+    # the own LU's settings have no effect with cuDSS: reported, not raised
+    ca.cudss_tail = None
+    ca.own_lu_tail = {"decrease_step_size": 3}
+    ca.compute(batch_size=16)
+    rep = ca.effective_options()
+    assert rep["own_lu_tail.decrease_step_size"].applied == "-"
+    assert any("own_lu_tail.decrease_step_size is given but has no effect" in w for w in rep.warnings)
 
 
-def test_calibrate_tail_max_groups(case118):
+def test_calibrate_tail_cudss(case118):
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(case118, precision=PREC, nb_iter=10, scheduling="continuous")
-    ca.tail_group_size = 4
-    c = ca.calibrate_tail_max_groups(n_repeat=2, batch_size=32)
+    ca.cudss_tail.group_size = 4
+    c = ca.calibrate_tail_cudss(n_repeat=2, batch_size=32)
     assert (c.batch_size, c.group_size, c.n_repeat) == (32, 4, 2)
     assert c.t_full_ms > 0 and c.t_group_ms > 0
-    assert c.max_groups == int(np.floor(c.t_full_ms / c.t_group_ms))
-    assert ca.tail_max_groups == 16          # measured, not set
-    assert ca.calibrate_tail_max_groups(n_repeat=1, batch_size=4).max_groups == 0
+    assert c.nb_groups == int(np.floor(c.t_full_ms / c.t_group_ms))
+    assert ca.cudss_tail.nb_groups is None          # measured, not set
+    assert ca.calibrate_tail_cudss(n_repeat=1, batch_size=4).nb_groups == 0
+    assert ca.calibrate_tail_cudss(n_repeat=1, batch_size=32, group_size=8).group_size == 8
+    # cuDSS whatever the linear solver
+    ca.linear_solver = "own_lu"
+    assert ca.calibrate_tail_cudss(n_repeat=1, batch_size=32).t_group_ms > 0
 
 
 # =============================================================================
@@ -327,7 +363,7 @@ def test_pivot_counters_count_the_tail(case118, monkeypatch):
     reads = {}
     for mg in (0, 10 ** 6):
         ca = _pivot_ca(case118, monkeypatch, scheduling="continuous")
-        ca.tail_max_groups, ca.tail_group_size = mg, 3
+        ca.cudss_tail = {"nb_groups": mg, "group_size": 3}
         ca.compute(batch_size=64)
         t = ca.timings
         assert (t.n_tail_rounds > 0) == (mg > 0)

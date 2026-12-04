@@ -15,25 +15,38 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "dtypes.hpp"
 #include "gen_contingency_data.hpp"
 #include "ledger_data.hpp"
+#include "slack_weight_rows.hpp"
 
 namespace gen_contingency {
 
+// The elements one row takes out: generators, storage units, hvdc lines (any order, duplicates
+// allowed, ids out of range ignored).
+struct RowOff {
+    std::vector<int> gens, stos, hvdcs;
+    void clear() { gens.clear(); stos.clear(); hvdcs.clear(); }
+};
+
+// `row_off(r, off)`: fills `off` (cleared) with what row r takes out.
 // `required`: the buses some row takes their LAST local voltage controller off
 // and that own no Vm unknown / Q equation in the base ledger (they need a
 // reserved pair, see ledger_extend.hpp's add_switchable_vm_buses), sorted;
 // `row_pv_to_pq`: per row, the buses it releases (sorted); `row_slack_off`: per
-// row, the participating generators it takes out of the distributed slack.
-template <class GenOff, class StoOff, class HvdcOff>
-void prepare_rows(const GenContingencyData& gd, int n_rows, GenOff gen_off, StoOff sto_off, HvdcOff hvdc_off,
+// row, the participating generators it takes out of the distributed slack (sorted).
+// A row only visits the buses of the elements it takes out: most rows take out none
+// (a contingency analysis of branch trips with a few generator rows among them).
+template <class RowOffFn>
+void prepare_rows(const GenContingencyData& gd, int n_rows, RowOffFn row_off,
                   const LedgerData* base_ledger,
                   std::vector<int>& required,
                   std::vector<std::vector<int>>& row_pv_to_pq,
@@ -64,20 +77,43 @@ void prepare_rows(const GenContingencyData& gd, int n_rows, GenOff gen_off, StoO
             if (b >= 0) controllers[b].hvdcs.push_back(h);
         }
 
+    const auto sorted_ids = [](std::vector<int>& v, int n) {
+        v.erase(std::remove_if(v.begin(), v.end(), [n](int x) { return x < 0 || x >= n; }), v.end());
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    };
+    const auto has = [](const std::vector<int>& v, int x) { return std::binary_search(v.begin(), v.end(), x); };
     std::set<int> req;
+    RowOff off;
+    std::vector<int> cand;   // the buses of the row's elements that hold a local controller
     for (int r = 0; r < n_rows; ++r) {
-        for (const auto& kv : controllers) {
+        off.clear();
+        row_off(r, off);
+        sorted_ids(off.gens, n_gen);
+        sorted_ids(off.stos, gd.n_storage);
+        sorted_ids(off.hvdcs, gd.n_hvdc);
+        if (off.gens.empty() && off.stos.empty() && off.hvdcs.empty()) continue;
+        cand.clear();
+        for (int g : off.gens) cand.push_back(gd.bus[g]);
+        for (int s : off.stos) cand.push_back(gd.storage_vreg_bus[static_cast<size_t>(s)]);
+        for (int h : off.hvdcs)
+            for (int side = 0; side < 2; ++side) cand.push_back(gd.station_vreg_bus[static_cast<size_t>(2 * h + side)]);
+        std::sort(cand.begin(), cand.end());
+        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+        for (int b : cand) {
+            const auto it = controllers.find(b);
+            if (it == controllers.end()) continue;
             bool all_off = true;
-            for (int g : kv.second.gens) if (!gen_off(r, g)) { all_off = false; break; }
-            if (all_off) for (int s : kv.second.stos) if (!sto_off(r, s)) { all_off = false; break; }
-            if (all_off) for (int h : kv.second.hvdcs) if (!hvdc_off(r, h)) { all_off = false; break; }
+            for (int g : it->second.gens) if (!has(off.gens, g)) { all_off = false; break; }
+            if (all_off) for (int s : it->second.stos) if (!has(off.stos, s)) { all_off = false; break; }
+            if (all_off) for (int h : it->second.hvdcs) if (!has(off.hvdcs, h)) { all_off = false; break; }
             if (all_off) {
-                row_pv_to_pq[static_cast<size_t>(r)].push_back(kv.first);
-                req.insert(kv.first);
+                row_pv_to_pq[static_cast<size_t>(r)].push_back(b);
+                req.insert(b);
             }
         }
-        for (int g = 0; g < n_gen; ++g)
-            if (gen_off(r, g) && gd.status[g] && gd.slack_participant[g])
+        for (int g : off.gens)
+            if (gd.status[g] && gd.slack_participant[g])
                 row_slack_off[static_cast<size_t>(r)].push_back(g);
     }
 
@@ -115,6 +151,7 @@ inline std::vector<int> tripped_controllers(const LedgerData& ld, const std::vec
                                             const std::vector<int>& svcs, const std::vector<int>& hvdcs)
 {
     std::vector<int> out;
+    if (gens.empty() && svcs.empty() && hvdcs.empty()) return out;
     const auto named = [](const std::vector<int>& ids, int id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); };
     for (size_t c = 0; c < ld.vc_kind.size() && c < ld.vc_elem_id.size(); ++c) {
         const int kind = ld.vc_kind[c], id = ld.vc_elem_id[c];
@@ -199,15 +236,22 @@ inline std::vector<std::pair<int, double>> held_by_value(const LedgerData& ld, c
 // the participating generators each row takes out (row_slack_off), on the base
 // participant layout (`slack_bus`: the bus of each slack index). The storage
 // units taking part in the slack keep their share on every row (no row
-// disconnects one). Empty when no row takes anything out. `ref_bus` takes the
-// whole share of a row that leaves no participant.
-template <class StoOff>
+// disconnects one). Empty when no row takes anything out nor gives weights of its own.
+// `ref_bus` takes the whole share of a row that leaves no participant.
+// `over` (nullable): the raw weights rows give some units (ScenarioSweep
+// set_gen_slack_weights / set_storage_slack_weights, lightsim2grid PR #303) -- a
+// positive one makes a connected unit a participant, 0 takes it out; `gen_off(r, g)`
+// says whether row r disconnects generator g (a unit only the row's weight brings in
+// is not in row_slack_off: one the row disconnects takes no share all the same).
+template <class StoOff, class GenOff = std::nullptr_t>
 std::vector<cuda_real_type> row_slack_weights(const GenContingencyData& gd,
                                                      const std::vector<std::vector<int>>& row_slack_off,
                                                      int n_rows, int n_bus,
                                                      const std::vector<int>& slack_bus,
                                                      const std::vector<cuda_real_type>& base_w,
-                                                     int ref_bus, const std::string& who, StoOff sto_off)
+                                                     int ref_bus, const std::string& who, StoOff sto_off,
+                                                     const SlackWeightRows* over = nullptr,
+                                                     GenOff gen_off = nullptr)
 {
     std::vector<cuda_real_type> out;
     const int n_slack = static_cast<int>(slack_bus.size());
@@ -218,9 +262,14 @@ std::vector<cuda_real_type> row_slack_weights(const GenContingencyData& gd,
             if (gd.storage_bus[static_cast<size_t>(s)] >= 0 && sto_off(r, s)) return true;
         return false;
     };
+    const auto row_weighted = [&](int r) { return over != nullptr && over->has_row(r); };
+    const auto gen_off_row = [&](int r, int g) {
+        if constexpr (std::is_same_v<GenOff, std::nullptr_t>) { (void)r; (void)g; return false; }
+        else return static_cast<bool>(gen_off(r, g));
+    };
     bool any = false;
     for (const auto& v : row_slack_off) if (!v.empty()) { any = true; break; }
-    for (int r = 0; r < n_rows && !any; ++r) any = row_sto_off(r);
+    for (int r = 0; r < n_rows && !any; ++r) any = row_sto_off(r) || row_weighted(r);
     if (!any) return out;
 
     out.assign(static_cast<size_t>(n_rows) * n_slack, static_cast<cuda_real_type>(0.));
@@ -229,7 +278,8 @@ std::vector<cuda_real_type> row_slack_weights(const GenContingencyData& gd,
     for (int r = 0; r < n_rows; ++r) {
         cuda_real_type* row = out.data() + static_cast<ptrdiff_t>(r) * n_slack;
         const bool sto_out = row_sto_off(r);
-        if (row_slack_off[static_cast<size_t>(r)].empty() && !sto_out) {
+        const bool weighted = row_weighted(r);
+        if (row_slack_off[static_cast<size_t>(r)].empty() && !sto_out && !weighted) {
             std::copy(base_w.begin(), base_w.end(), row);
             continue;
         }
@@ -238,7 +288,24 @@ std::vector<cuda_real_type> row_slack_weights(const GenContingencyData& gd,
         std::fill(w.begin(), w.end(), 0.0);
         double sum = 0.0;
         const std::vector<double>& sto_w = gd.storage_slack_weight_bus;
-        if (!sto_out) {
+        if (weighted && !over->sto.empty()) {
+            // per unit: the row's weight where it gives one (any connected unit), its own otherwise
+            for (int s = 0; s < gd.n_storage; ++s) {
+                double ws;
+                int b;
+                if (over->sto.has(r, s)) {
+                    ws = over->sto.of(r, s);
+                    b = static_cast<size_t>(s) < gd.storage_any_bus.size() ? gd.storage_any_bus[static_cast<size_t>(s)] : -1;
+                    if (!(ws >= slack_weight_rows::MIN_WEIGHT)) continue;
+                } else {
+                    b = gd.storage_bus[static_cast<size_t>(s)];
+                    ws = gd.storage_slack_weight[static_cast<size_t>(s)];
+                }
+                if (b < 0 || sto_off(r, s)) continue;
+                w[static_cast<size_t>(b)] += ws;
+                sum += ws;
+            }
+        } else if (!sto_out) {
             for (int b = 0; b < n_bus && b < static_cast<int>(sto_w.size()); ++b) {
                 w[static_cast<size_t>(b)] = sto_w[static_cast<size_t>(b)];
                 sum += sto_w[static_cast<size_t>(b)];
@@ -252,11 +319,18 @@ std::vector<cuda_real_type> row_slack_weights(const GenContingencyData& gd,
             }
         }
         for (int g = 0; g < gd.n_gen; ++g) {
-            if (!gd.status[g] || !gd.slack_participant[g] || off[static_cast<size_t>(g)]) continue;
+            if (!gd.status[g] || off[static_cast<size_t>(g)]) continue;
+            double wg = gd.slack_weight[g];
+            if (weighted && over->gen.has(r, g)) {
+                wg = over->gen.of(r, g);
+                if (!(wg >= slack_weight_rows::MIN_WEIGHT) || gen_off_row(r, g)) continue;
+            } else if (!gd.slack_participant[g]) {
+                continue;
+            }
             const int b = gd.bus[g];
             if (b < 0) continue;
-            w[static_cast<size_t>(b)] += gd.slack_weight[g];
-            sum += gd.slack_weight[g];
+            w[static_cast<size_t>(b)] += wg;
+            sum += wg;
         }
         if (std::abs(sum) < 1e-12) {
             // Every participant off: the reference bus keeps the whole share
@@ -272,7 +346,8 @@ std::vector<cuda_real_type> row_slack_weights(const GenContingencyData& gd,
             w[static_cast<size_t>(b)] = 0.0;   // consumed
         }
         // A survivor bus that is not a base participant cannot exist (the
-        // survivors are a subset of the base participants); the degenerate
+        // survivors are a subset of the base participants, and a row's own
+        // weights are checked against the slack buses before); the degenerate
         // "reference gets 1" case can, when the reference carries no base
         // weight (several slacks) -- refuse rather than silently drop it.
         for (int b = 0; b < n_bus; ++b)

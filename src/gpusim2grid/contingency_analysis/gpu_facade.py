@@ -10,12 +10,18 @@ CPU base-case (N) power flow, and runs the batched contingencies on the GPU.
 It is a thin, batch-oriented facade over :class:`_ContingencyAnalysisSolver`.
 """
 
+from __future__ import annotations
+
+import dataclasses
 import warnings
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ._scheduling import check_linear_solver_args
+from ._scheduling import RowStatus, check_linear_solver_args
 from . import (
+    DeviceBuffer,
     LimitViolationsFacadeMixin,
     _ContingencyAnalysisSolver,
     PhysicalChecksFacadeMixin,
@@ -34,8 +40,20 @@ from .._ls2g_utils import (
     _validate_precision,
 )
 from .. import _gpusim2grid as _cpp
-from .._outer_loops import _check_outer_loops_args
+from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
 from ._reactive_limits import ReactiveLimitsStatus
+from ..actions import current_buses, element_substations
+from ._strategies import (BranchY, ResultRows, RowBranch, RowMap, StrategyCondition, TopologyContext, TrafoScratch, UnionPlan,
+                          compile_action, gc_paused, plan_union,
+                          strategy_row, topology_context)
+from ._violation_threshold import ViolationThresholdFacadeMixin
+
+if TYPE_CHECKING:
+    from ..actions import Action
+    from ._limit_violations import LimitViolation
+    from ._strategies import CompiledAction, CtgElements, Strategy
+
+#: what ``compute(rows=...)`` runs
 
 
 def _check_reactive_limits_outer_loop(value):
@@ -115,7 +133,8 @@ def optimize_reference_slack(grid, contingency_branch_ids, *, Vinit=None,
 
 
 class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin,
-                             SchedulingFacadeMixin, LimitViolationsFacadeMixin):
+                             SchedulingFacadeMixin, LimitViolationsFacadeMixin,
+                             ViolationThresholdFacadeMixin):
     """Batch N-k contingency analysis on the GPU, seeded from a CPU solve.
 
     By default (``use_bridge=None`` auto-detects the compiled lightsim2grid
@@ -182,14 +201,37 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         the iteration lightsim2grid's does, and a hard one (e.g. after
         TransformerVoltageControl releases a held remote voltage controller)
         can diverge without refinement where lightsim2grid's KLU converges.
-        One step costs one more residual and solve per Newton iteration. Mutable:
+        One step costs one more residual and solve per Newton iteration. With
+        ``linear_solver='own_lu'`` only the matrices whose factorization clamped
+        a pivot are refined (the others' factors are their own matrix's), and
+        nothing when none was (``linear_solver_options={'refine': 'all'}``: every one). Mutable:
         takes effect on the next :meth:`compute` (the base case keeps the
         construction value).
-    linear_solver : {'cudss', 'own_lu'}, default 'cudss'
+    linear_solver : {'cudss', 'own_lu'} or None, default None ('cudss')
         Who factorizes and solves the batch Jacobians (forward, continuous tail,
         adjoint); ``'own_lu'`` is the batched LU of our own, its order chosen on
         the host from ``reordering_alg`` (lightsim2grid's constrained order by
         default). See :attr:`linear_solver`; mutable, next run.
+    linear_solver_options : OwnLuOptions, dict or None, default None
+        Options of ``linear_solver='own_lu'`` (own LU top, its low-rank first
+        steps, the pivot clamp, ...); a field not given falls back to its
+        ``GPUSIM2GRID_*`` variable. See :attr:`linear_solver_options`;
+        mutable, next run. :meth:`effective_options` reports what each run used.
+    diagnostics : Diagnostics, dict or None, default None
+        The diagnostics that cost something (pivot counts, profiles, the
+        low-rank residual check, the J dump); a field not given falls back to
+        its ``GPUSIM2GRID_*`` variable. See :attr:`diagnostics`; mutable, next
+        run. :meth:`diagnostic_data` gives what each run measured.
+    cudss_tail : CudssTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='cudss'``: whole groups of
+        ``group_size`` slots (15), once the live rows fit in ``nb_groups``
+        groups (``floor((slots / 2) / group_size)``). See :attr:`cudss_tail`;
+        mutable, next run.
+    own_lu_tail : OwnLuTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='own_lu'``: the batch starts
+        decreasing once ``decrease_start_free_slots`` slots are free (1), then
+        by ``decrease_step_size`` slots (1). See :attr:`own_lu_tail`; mutable,
+        next run.
     debug_base_case : bool, default False
         Only meaningful with ``init_from_n_powerflow=True`` and a MultiSlack/
         VoltageControl extension active (bridge path). By default, that
@@ -289,7 +331,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         the warm start, fewer usually suffice; a row that does not converge
         is ``DIVERGED`` and keeps its first pass. Mutable.
     scheduling : {"chunked", "continuous"} or None, default None
-        ``None``: ``"chunked"``, or ``"continuous"`` with ``outer_loops``.
+        ``None``: ``"chunked"``, or ``"continuous"`` with ``outer_loops`` or with strategies
+        released by their contingency (``strategy_condition``, ``strategy_warm_start``).
         How the rows go through the batch. ``"chunked"``: ``ceil(n_rows /
         batch_size)`` chunks, every row runs exactly ``nb_iter`` Newton
         iterations. ``"continuous"``: ``batch_size`` slots; every
@@ -325,6 +368,31 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         ``ir_n_steps=1`` with it (see there). Each contingency keeps the grid's targets. With
         ``init_from_n_powerflow`` (default) the rows resume from where the
         grid's own solve left its loops. :meth:`get_outer_results`.
+    outer_loops_backend : OuterLoopsBackend or {"host", "device"}, default OuterLoopsBackend.HOST
+        Where the outer loops run with ``outer_loops=True`` (docs/outer_loops_on_device.md):
+        ``"host"`` is lightsim2grid's loops ported on the host, ``"device"`` CUDA kernels. A grid
+        whose loops use a feature ``"device"`` does not implement yet (see
+        :func:`gpusim2grid.outer_device_census`) raises ``NotImplementedError`` at construction,
+        for the whole batch. Construction-time only.
+    violation_threshold : float in ``]0, 1]``, default 1.0
+        lightsim2grid's knob of the same name and semantics: every checked limit moves towards a
+        healthy anchor, ``t * limit + (1 - t) * anchor`` (0 for currents, the bus nominal voltage
+        clamped into ``[vmin, vmax]`` for voltages); records keep the configured limit.
+    strategy_condition : StrategyCondition, default StrategyCondition.TRUE
+        When a contingency's strategies (:meth:`add_strategies`) run, pypowsybl's condition:
+        all of them, or only when the contingency violates a limit (``ANY_VIOLATION``:
+        ``compute_limit_violations`` on, ``violation_threshold`` applied), checked on the device
+        as the contingency finishes. Its string value converts.
+    strategy_warm_start : bool, default True
+        A strategy row starts from its own contingency's converged state, in the same
+        :meth:`compute` (the contingency finishing first): its voltages and, with
+        ``outer_loops``, where its loops ended (moved targets, frozen buses, switched SVCs, hvdc
+        regimes, taps and sections), as a second solve on the grid with the contingency applied
+        whose loss its DistributedSlack does not share again. A contingency that did not
+        converge (or whose loops did not end stable) leaves its strategies the base start.
+        False: every strategy from the base case. ``"ANY_VIOLATION"`` and the warm start
+        release a strategy when its contingency finishes: they need
+        ``scheduling="continuous"`` (``None`` picks it when there are strategies).
 
     Examples
     --------
@@ -349,23 +417,37 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
                  use_bridge=None, handle_disconnected_grid=False,
                  compute_limit_violations=False, reordering_alg=None,
                  matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver="cudss", debug_base_case=False,
+                 linear_solver=None, linear_solver_options=None, diagnostics=None,
+                 cudss_tail=None, own_lu_tail=None, debug_base_case=False,
                  scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                  use_distributed_slack=True,
                  compute_physical_violations=False, redistribute_slack=False,
                  reference_slack="auto", reactive_limits_outer_loop=False,
                  outer_loop_min_last_chunk=250, outer_loop_warm_start=True,
                  outer_loop_nb_iter=None, scheduling=None, nb_iter_per_round=1,
-                 tol=None, outer_loops=False, keep_outer_trace=False):
+                 tol=None, outer_loops=False, keep_outer_trace=False, violation_threshold=1.0,
+                 outer_loops_backend=OuterLoopsBackend.HOST,
+                 strategy_condition=StrategyCondition.TRUE, strategy_warm_start=True):
         _validate_precision(precision)
         check_linear_solver_args(linear_solver, reordering_alg, matching_alg)
+        self._init_violation_threshold(violation_threshold)
+        strategy_condition = StrategyCondition(strategy_condition)   # ValueError if not one
         self._outer_loops = bool(outer_loops)
+        # a strategy released by its contingency (the condition, the warm start) needs the slots:
+        # scheduling=None picks them, at the constructor for the condition, at the first compute()
+        # with strategies for the warm start (a plain N-1 keeps its chunked default)
+        self._scheduling_auto: bool = scheduling is None
         if scheduling is None:
-            scheduling = "continuous" if self._outer_loops else "chunked"
+            scheduling = ("continuous" if self._outer_loops or strategy_condition is not StrategyCondition.TRUE
+                          else "chunked")
+        if strategy_condition is not StrategyCondition.TRUE and scheduling != "continuous":
+            raise ValueError("strategy_condition=ANY_VIOLATION releases a contingency's strategies as it "
+                             "finishes: it needs scheduling='continuous'")
         if self._outer_loops:
             _check_outer_loops_args(grid, use_bridge, scheduling, nb_iter_per_round,
                                     compute_physical_violations=compute_physical_violations,
                                     reactive_limits_outer_loop=reactive_limits_outer_loop)
+        self._outer_loops_backend = _resolve_outer_loops_backend(outer_loops_backend, self._outer_loops)
         # the second pass of reactive_limits_outer_loop is a ScenarioSweepGPU
         # built (lazily) from the same grid with the same construction options
         self._rl_ctor_kwargs = dict(
@@ -458,7 +540,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
                         -1 if scaling_max_voltage_change is None
                         else int(bool(scaling_max_voltage_change))),
                     max_dVa_override=-1.0 if max_dVa is None else float(max_dVa),
-                    max_dVm_override=-1.0 if max_dVm is None else float(max_dVm))
+                    max_dVm_override=-1.0 if max_dVm is None else float(max_dVm),
+                    outer_backend=self._outer_loops_backend.value)
                 self._inner = _ContingencyAnalysisSolver._wrap_session(
                     session, max_iter_base=max_iter_base, tol_base=tol_base,
                     reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -550,6 +633,10 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         # Who factorizes / solves the batch Jacobians, see
         # SchedulingFacadeMixin.linear_solver (the base case stays on cuDSS).
         self._inner.linear_solver = linear_solver
+        self._inner.linear_solver_options = linear_solver_options
+        self._inner.diagnostics = diagnostics
+        self._inner.cudss_tail = cudss_tail
+        self._inner.own_lu_tail = own_lu_tail
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)
@@ -565,6 +652,23 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         self._init_from_n_powerflow = bool(init_from_n_powerflow)
         self._last_residuals = None
 
+        # topology actions (docs/dev_notes/topology_actions_plan.md, step A): actions,
+        # strategies (contingency index, action indices), the condition and warm start that
+        # release them, and the map from the rows the session solved to the caller's
+        self._actions: list[Action] = []
+        self._compiled: list[CompiledAction] = []
+        self._strategies: list[Strategy] = []
+        self._rowmap: RowMap | None = None
+        # the rows changed since the last compute() (strategies, actions, contingencies): its
+        # results no longer line up with them and are not read (_check_results)
+        self._results_stale: bool = False
+        self._flows_done: bool = False
+        self._strategy_warm_start: bool = bool(strategy_warm_start)
+        self._strategy_condition: StrategyCondition = strategy_condition
+        # the union pattern the session holds for the bus moves (None: the base pattern)
+        self._union: UnionPlan | None = None
+        self._branch_args: tuple[Any, ...] | None = None
+
     # ------------------------------------------------------------------ spec
     def set_branch_data(self, branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
                         bus_vn_kv, sn_mva):
@@ -577,6 +681,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         self._inner.set_branch_data(branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
                                     bus_vn_kv, sn_mva)
         self._n_branches = len(branch_from)
+        # kept for what needs them without a grid (violation_threshold's voltage anchor)
+        self._branch_data_args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
 
     def set_limits(self, bus_vmin_kv, bus_vmax_kv, branch_limit_a1_ka,
                   branch_limit_a2_ka, n_lines):
@@ -606,6 +712,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         # a branch named twice is tripped once (the session does the same)
         self._ctg_branch_ids = [list(dict.fromkeys(map(int, ids))) for ids in branch_ids_per_ctg]
         self._ctg_elements = [(list(ids),) + tuple([] for _ in range(9)) for ids in self._ctg_branch_ids]
+        if self._strategies:   # the session's rows are no longer the last run's
+            self._invalidate_results()
 
     # ------------------------------------- shunts, loads and generators tripped
     @staticmethod
@@ -697,6 +805,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
                 raise ValueError("a contingency must trip something (every list is empty)")
             new.append(cont)
         self._push_contingencies(self._ctg_elements + new)
+        if self._strategies:   # the session's rows are no longer the last run's
+            self._invalidate_results()
 
     def add_contingency(self, branch_ids=(), shunt_ids=(), load_ids=(), gen_ids=(),
                         branch_ids_side1=(), branch_ids_side2=(), sgen_ids=(), storage_ids=(),
@@ -737,13 +847,26 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
     def get_batch_unsupported_reasons(self):
         """list[str], per contingency: why the batch left it out (``""``: it did not), after
         :meth:`compute`. Such a row has NaN voltages and a ``BATCH_UNSUPPORTED`` violation."""
-        return self._inner.get_batch_unsupported_reasons()
+        self._check_results()
+        if self._rowmap is None:
+            return self._inner.get_batch_unsupported_reasons()
+        rm = self._rowmap
+        out = list(rm.reasons)
+        if len(rm.session_rows):
+            for i, why in enumerate(self._inner.get_batch_unsupported_reasons()):
+                out[int(rm.session_rows[i])] = why
+        return out
 
     def get_contingencies(self):
         """Every contingency registered, in row order: ``(branch_ids, shunt_ids,
         load_ids, gen_ids, branch_ids_side1, branch_ids_side2, sgen_ids, storage_ids,
         svc_ids, hvdc_ids)``."""
         return [tuple(list(el) for el in c) for c in (getattr(self, "_ctg_elements", None) or [])]
+
+    @property
+    def outer_loops_backend(self):
+        """str: where the outer loops run, ``"host"`` or ``"device"`` (construction-time only)."""
+        return self._outer_loops_backend
 
     @property
     def outer_loops(self):
@@ -757,9 +880,21 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         :meth:`ScenarioSweepGPU.get_outer_results`). Needs ``outer_loops=True``."""
         if not self._outer_loops:
             raise RuntimeError("get_outer_results() needs outer_loops=True")
-        return self._inner._s.get_outer_results()
+        return self._session_rows_or_empty(self._inner._s.get_outer_results, lambda: None)
 
-    def compute(self, batch_size=512):
+    def get_row_status(self) -> np.ndarray:
+        """(n_rows,) int ndarray of :class:`RowStatus` codes of the last :meth:`compute`, on
+        its rows (contingencies, then strategies); NOT_SIMULATED for a strategy not run (its
+        contingency failed :attr:`strategy_condition`, or unsupported: see
+        :meth:`get_batch_unsupported_reasons`)."""
+        return self._session_array(self._inner.get_row_status, int(RowStatus.NOT_SIMULATED))
+
+    def get_row_iterations(self) -> np.ndarray:
+        """(n_rows,) int ndarray: the Newton iterations each row of the last :meth:`compute`
+        ran, on its rows; 0 for a strategy not run."""
+        return self._session_array(self._inner.get_row_iterations, 0)
+
+    def compute(self, batch_size: int = 512) -> Any:
         """Solve every contingency and return the batched voltages.
 
         Returns a DLPack capsule of shape ``(n_contingencies, n_bus)``,
@@ -770,7 +905,21 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         With :attr:`reactive_limits_outer_loop`, the contingencies it re-solves
         have their second-pass voltages and residuals in these buffers (see
         :meth:`get_outer_loop_status`).
+
+        With strategies (:meth:`add_strategies`), one call runs the contingencies and their
+        strategies: a contingency releases its strategies when it finishes, if
+        :attr:`strategy_condition` holds, each starting from the contingency's state with
+        :attr:`strategy_warm_start` (both need ``scheduling="continuous"``). The results cover
+        the contingencies, then the strategies (NaN for a strategy that did not run), and the
+        voltages come back as :attr:`V_results` (``(n_rows * n_bus,)``, copied to the host only
+        by its ``to_numpy()``).
         """
+        self._push_effective_limits()
+        self._flows_done = False
+        self._results_stale = False
+        if self._strategies:
+            return self._compute_rows(int(batch_size))
+        self._rowmap = None
         self._inner.batch_size = int(batch_size)
         self._rl_result = None
         self._inner.run()
@@ -778,6 +927,367 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         if self._reactive_limits_outer_loop:
             self._run_outer_loop(int(batch_size))
         return self._inner.v_results_dlpack()
+
+
+    # ------------------------------------------------------ topology actions
+    # docs/dev_notes/topology_actions_plan.md, step A: strategy rows (a contingency and
+    # actions), streamed after their contingency, max loading, violation_threshold
+    def set_actions(self, actions: Sequence[Action]) -> None:
+        """The actions strategies refer to (:class:`gpusim2grid.actions.Action`, by index).
+        Validated against the grid; replaces the previous list (the strategies keep their
+        indices, which must stay in range)."""
+        from ..actions import Action
+
+        if self._grid is None:
+            raise RuntimeError("set_actions needs a grid-mode instance (a lightsim2grid grid)")
+        actions = list(actions)
+        subs = element_substations(self._grid)  # once: it walks every element end of the grid
+        for i, a in enumerate(actions):
+            if not isinstance(a, Action):
+                raise TypeError(f"actions[{i}] is a {type(a).__name__}, not a gpusim2grid.actions.Action")
+            a.validate(self._grid, subs)
+        n_lines: int = len(self._grid.get_lines())
+        if any(max(acts, default=-1) >= len(actions) for _, acts in self._strategies):
+            raise ValueError("a strategy refers to an action index the new list does not have")
+        self._actions = actions
+        current = current_buses(self._grid)
+        scratch = TrafoScratch(self._grid)  # one copy of the grid for every transformer value
+        self._compiled = [compile_action(self._grid, a, n_lines, current, scratch) for a in actions]
+        # branch ends (solver numbering), nominal voltages, sn_mva: row triplets and flow fix-ups
+        self._branch_args = extract_branch_data(self._grid)[0]
+        self._invalidate_results()
+
+    def add_strategies(
+        self,
+        strategies: Sequence[tuple[int, Sequence[int]]] | np.ndarray,
+        action_idx: np.ndarray | Sequence[int] | None = None,
+    ) -> None:
+        """Append strategies: ``[(ctg_index, [action indices]), ...]``, or two arrays
+        ``(ctg_idx, action_idx)`` of one action each (the product without a Python call per
+        row). A strategy's row is its contingency's plus its actions' disconnections."""
+        if action_idx is not None:
+            c = np.asarray(strategies, dtype=np.int64).ravel()
+            a = np.asarray(action_idx, dtype=np.int64).ravel()
+            if c.shape != a.shape:
+                raise ValueError("ctg_idx and action_idx must have the same length")
+            new: list[Strategy] = [(int(ci), (int(ai),)) for ci, ai in zip(c, a)]
+        else:
+            new = [(int(ci), tuple(int(x) for x in acts)) for ci, acts in strategies]
+        n_ctg: int = len(self._ctg_elements or [])
+        for ci, acts in new:
+            if not 0 <= ci < n_ctg:
+                raise ValueError(f"contingency index {ci} out of range [0, {n_ctg})")
+            if not acts or not all(0 <= x < len(self._actions) for x in acts):
+                raise ValueError(f"action indices {list(acts)} out of range [0, {len(self._actions)})")
+        self._strategies += new
+        self._invalidate_results()
+
+    @property
+    def n_strategies(self) -> int:
+        """int: the strategies registered (:meth:`add_strategies`)."""
+        return len(self._strategies)
+
+    @property
+    def n_spare_buses(self) -> int:
+        """int: buses the batch adds for bus moves (0: the base pattern, today's path)."""
+        return self._union.n_spare if self._union is not None else 0
+
+    @property
+    def batch_bus_ids(self) -> np.ndarray:
+        """(n_bus,) int ndarray: the global (lightsim2grid) bus id of every voltage column."""
+        if self._grid is None:
+            return np.arange(self.n_bus)
+        base = np.asarray(self._grid.id_ac_solver_to_me(), dtype=np.int64)
+        if self._union is None:
+            return base
+        return np.concatenate([base, np.asarray(self._union.spare_global, dtype=np.int64)])
+
+    def get_strategy_ran(self) -> np.ndarray:
+        """(n_strategies,) bool: the strategies the last run solved."""
+        self._check_results()
+        if self._rowmap is None:
+            raise RuntimeError("no strategy run yet")
+        return self._rowmap.ran[self._rowmap.n_out - len(self._strategies):]
+
+    @property
+    def strategy_condition(self) -> StrategyCondition:
+        """StrategyCondition: when a contingency's strategies run (the constructor's)."""
+        return self._strategy_condition
+
+    @property
+    def strategy_warm_start(self) -> bool:
+        """bool: a strategy starts from its own contingency's converged state (the constructor's
+        ``strategy_warm_start``)."""
+        return self._strategy_warm_start
+
+    def get_iterations(self) -> np.ndarray:
+        """(n_rows,) int: Newton iterations of every row of the last run (-1: not run)."""
+        self._check_results()
+        it = np.asarray(self._inner._s.get_row_iterations(), dtype=np.int64) \
+            if self._rowmap is None or len(self._rowmap.session_rows) else np.zeros(0, dtype=np.int64)
+        return it if self._rowmap is None else self._rowmap.expand(it, -1)
+
+    def get_max_loading(self) -> tuple[np.ndarray, np.ndarray]:
+        """Per row of the last run: ``(rho, branch)``, the highest ``|I| / limit`` over the
+        branches and their two sides (the grid's current limits, not the threshold's; NaN
+        limits ignored) and the branch reaching it (lines then transformers). NaN / -1 for a
+        row that was not solved (did not run, skipped as islanded, unsupported, NaN residual)
+        or has no limit."""
+        self._check_results()
+        if self._last_residuals is None:
+            raise RuntimeError("Call compute() before get_max_loading().")
+        _, _, lim1, lim2, _ = self._configured_limits()
+        if self.n_branches is None:
+            raise RuntimeError("get_max_loading needs branch data (set_branch_data in array mode)")
+        rm = self._rowmap
+        residuals: DeviceBuffer = self._last_residuals
+        # reduce the rows the session solved only, then expand the two per-row results: the flows
+        # of the caller's rows that did not run would be n_rows x n_branches of NaN
+        n_session: int = len(rm.session_rows) if rm is not None else int(residuals.shape[0])
+        if n_session == 0:
+            assert rm is not None
+            return np.full(rm.n_out, np.nan), np.full(rm.n_out, -1, dtype=np.int64)
+        # reduced on the device (one rho and one branch per row come back), the branches whose
+        # values or ends a row changes at the row's own admittance and buses (set_row_branch_blocks)
+        lim1_a: np.ndarray = np.where(np.asarray(lim1, dtype=float) > 0, np.asarray(lim1, dtype=float), np.nan)
+        lim2_a: np.ndarray = np.where(np.asarray(lim2, dtype=float) > 0, np.asarray(lim2, dtype=float), np.nan)
+        rho_d, branch_d = self._inner._s.compute_max_loading(lim1_a, lim2_a)
+        rho: np.ndarray = np.asarray(rho_d, dtype=float)
+        branch: np.ndarray = np.asarray(branch_d, dtype=np.int64)
+        # a row not solved (skipped, unsupported, NaN residual) has no loading
+        bad: np.ndarray = ~np.isfinite(residuals.to_numpy())
+        rho[bad] = np.nan
+        branch[bad | ~np.isfinite(rho)] = -1
+        if rm is None:
+            return rho, branch
+        return rm.expand(rho, np.nan), rm.expand(branch, -1)
+
+    # ------------------------------------------------- topology actions, inside
+    def _compute_rows(self, batch_size: int) -> DeviceBuffer:
+        """Run the contingency rows and the supported strategy rows through the session in one
+        run; map them back. A strategy that depends on its contingency (the warm start, a
+        condition) is released by it as it finishes (the session's feed, continuous schedule)."""
+        # the rows are millions of small Python objects, all alive until handed to the session:
+        # the cyclic collector would walk them again and again for nothing
+        # NOTE (RalfC) : we could modify how the actions are handled to avoid pausing the GC ...
+        # Would add a lot of lines though so maybe later
+        with gc_paused():
+            stream: bool = self._push_strategy_rows(batch_size)
+        self._inner.run()
+        self._last_residuals = self._inner.residuals
+        if stream:   # a strategy whose contingency failed the condition did not run
+            self._rowmap.released = np.asarray(self._inner._s.streamed_rows, dtype=bool)
+        return self.V_results
+
+    def _push_strategy_rows(self, batch_size: int) -> bool:
+        """Hand the session the contingency rows and the supported strategy rows (``_compute_rows``);
+        True when the strategies are streamed (released by their contingency)."""
+        if self._reactive_limits_outer_loop:
+            raise NotImplementedError("strategies with reactive_limits_outer_loop (deprecated): "
+                                      "use outer_loops=True")
+        stream: bool = self._strategy_warm_start or self._strategy_condition is not StrategyCondition.TRUE
+        if stream and self.scheduling != "continuous":
+            if not self._scheduling_auto:
+                raise ValueError("strategy_warm_start (default True) / strategy_condition=ANY_VIOLATION "
+                                 "release a strategy as its contingency finishes: they need "
+                                 "scheduling='continuous' (or strategy_warm_start=False)")
+            self.scheduling = "continuous"
+        ctg: list[CtgElements] = list(self._ctg_elements or [])
+        if not ctg:
+            raise RuntimeError("add contingencies before compute()")
+        n_lines: int = len(self._grid.get_lines()) if self._grid is not None else 0
+        topo: TopologyContext | None = self._prepare_union(n_lines)
+        n_ctg: int = len(ctg)
+        n_out: int = n_ctg + len(self._strategies)
+        reasons: list[str] = [""] * n_out
+        # the contingencies are session rows 0..n_ctg-1: a strategy's start is its contingency's row
+        session_rows: list[int] = list(range(n_ctg))
+        session_list: list[CtgElements] = list(ctg)
+        # per session row, its Ybus value changes (the contingency rows have none)
+        session_triplets: list[list[tuple[int, int, float, float]]] = [[] for _ in ctg]
+        # per session row, the buses it leaves empty (always masked; the session masks the spares
+        # a row does not use) and its Sbus moves
+        session_empty: list[list[int]] = [[] for _ in ctg]
+        session_sbus: list[list[tuple[int, complex]]] = [[] for _ in ctg]
+        # per session row, the voltage control of its moved generators
+        session_release: list[list[int]] = [[] for _ in ctg]
+        session_pv: list[list[tuple[int, float]]] = [[] for _ in ctg]
+        session_gen_bus: list[list[tuple[int, int]]] = [[] for _ in ctg]
+        # the branches whose block or ends a session row changes (its own block: the current
+        # check, the flows and the max loading use it): session row, branch, y, from, to
+        own_row: list[int] = []
+        own_branch: list[int] = []
+        own_y: list[BranchY] = []
+        own_ends: list[tuple[int, int]] = []
+        # per session row, the session row of its contingency (-1: a contingency row)
+        session_parent: list[int] = [-1] * n_ctg
+        off: int = n_ctg
+        for k, (ci, acts) in enumerate(self._strategies):
+            assert self._branch_args is not None  # set by set_actions
+            bf, bt = self._branch_args[0], self._branch_args[1]
+            row = strategy_row(ctg[ci], [self._compiled[a] for a in acts], n_lines, bf, bt, topo)
+            if row.elements is None:
+                reasons[off + k] = row.reason
+                continue
+            session_rows.append(off + k)
+            session_list.append(row.elements)
+            session_triplets.append(row.triplets)
+            session_empty.append(row.empty_buses)
+            session_sbus.append(row.sbus)
+            session_release.append(row.pv_release)
+            session_pv.append(row.pv_set)
+            session_gen_bus.append(row.gen_bus)
+            session_parent.append(ci)
+            changed: dict[int, RowBranch] = {b: (y, int(bf[b]), int(bt[b])) for b, y in row.branch_y.items()}
+            if row.branch_ends:
+                assert topo is not None  # moves run on the union pattern
+                changed.update({b: (row.branch_ends_y.get(b, topo.branch_y[b]), f2, t2)
+                                for b, (f2, t2) in row.branch_ends.items()})
+            for b, (y, f2, t2) in changed.items():
+                own_row.append(len(session_rows) - 1)
+                own_branch.append(b)
+                own_y.append(y)
+                own_ends.append((f2, t2))
+        self._rowmap = RowMap(n_out, np.asarray(session_rows, dtype=np.int64), reasons)
+        self._rl_result = None
+        session = self._inner._s
+        self._push_rows(session_list)
+        if any(session_triplets):
+            session.add_row_triplets(session_triplets)
+        if own_row:
+            self._push_branch_blocks(own_row, own_branch, own_y, own_ends)
+        if any(session_empty):
+            session.set_row_empty_buses(session_empty)
+        if any(session_sbus):
+            session.add_row_sbus_deltas(session_sbus)
+        if any(session_release) or any(session_pv) or any(session_gen_bus):
+            session.set_row_pv_moves(session_release, session_pv, session_gen_bus)
+        self._inner.batch_size = int(batch_size)
+        if stream:
+            # the condition and the warm start on the device: each strategy from its own
+            # contingency's converged voltages and, with the outer loops, where its loops ended
+            # (a second solve on the grid with the contingency applied: its loss shared once)
+            session.set_streaming(session_parent, self._strategy_condition.code, self._strategy_warm_start)
+        else:
+            session.clear_streaming()
+        return stream
+
+    def _prepare_union(self, n_lines: int) -> TopologyContext | None:
+        """The union pattern of every registered strategy's bus moves, set on the session when it
+        changes; None: no move, the base
+        pattern (today's path). Built once, upfront, for the whole run: see plan_union for why,
+        and for streaming it while the GPU works (a join of patterns)."""
+        if self._grid is None or not any(a.moves for a in self._compiled):
+            return self._prepare_union_none()
+        assert self._branch_args is not None  # set by set_actions
+        bf, bt = self._branch_args[0], self._branch_args[1]
+        combos = {acts for _, acts in self._strategies}
+        plan = plan_union(self._grid, self._compiled, combos, n_lines, bf, bt)
+        if plan.is_empty():
+            # moves the base pattern already holds (no spare bus, no new entry): the base
+            # pattern, but the rows still need the context to place them
+            self._prepare_union_none()
+            return topology_context(self._grid, plan, n_lines, bf, bt)
+        if self._union is None or (plan.parents, plan.entries) != (self._union.parents, self._union.entries):
+            self._inner._s.set_spare_buses(plan.parents, plan.entries, plan.spare_global)
+        self._union = plan
+        return topology_context(self._grid, plan, n_lines, bf, bt)
+
+    def _prepare_union_none(self) -> None:
+        """Back to the base pattern (today's path) if the session holds a union."""
+        if self._union is not None:
+            self._inner._s.set_spare_buses([], [])
+            self._union = None
+        return None
+
+    def _push_rows(self, elements: Sequence[CtgElements]) -> None:
+        """Hand the session these rows (the ten lists each) without changing the
+        contingencies registered by the caller."""
+        saved = (self._ctg_elements, self._ctg_branch_ids)
+        try:
+            self._push_contingencies(list(elements))
+        finally:
+            self._ctg_elements, self._ctg_branch_ids = saved
+
+    def _flow_buffer(self, buf: DeviceBuffer, side: int) -> DeviceBuffer:
+        """The amps of one side on the caller's rows (a row's own branch blocks included: the
+        session computes them, set_row_branch_blocks)."""
+        nb: int | None = self.n_branches
+        if nb is None:
+            return buf
+        return self._expanded_buffer(buf, nb, np.nan)
+
+    def _push_branch_blocks(self, rows: list[int], branches: list[int], y: list[BranchY],
+                            ends: list[tuple[int, int]]) -> None:
+        """Hand the session the branches whose block or ends a session row changes (its own
+        block, ends and current bases: what compute_branch_flows_kernel would use), as arrays."""
+        assert self._branch_args is not None  # set by set_actions
+        bus_vn_kv, sn_mva = self._branch_args[6], self._branch_args[7]
+        ft: np.ndarray = np.asarray(ends, dtype=np.int64).reshape(-1, 2)
+        vn: np.ndarray = self._with_spare_buses(np.asarray(bus_vn_kv, dtype=float))
+        # a side's base: the nominal voltage of its bus, the other end's when it is Kron-reduced
+        # (its current is 0 then), as BatchPfDriver::upload_branch_admittances
+        base = np.zeros(ft.shape, dtype=float)
+        for s_, (own, other) in enumerate(((ft[:, 0], ft[:, 1]), (ft[:, 1], ft[:, 0]))):
+            bus = np.where(own >= 0, own, other)
+            ok = bus >= 0
+            base[ok, s_] = float(sn_mva) * 1e6 / (np.sqrt(3.0) * vn[bus[ok]] * 1e3)
+        self._inner._s.set_row_branch_blocks(
+            np.asarray(rows, dtype=np.int32), np.asarray(branches, dtype=np.int32),
+            ft.astype(np.int32).ravel(), np.asarray(y, dtype=np.complex128).ravel(), base.ravel())
+
+    def _with_spare_buses(self, bus_values: np.ndarray) -> np.ndarray:
+        """A per-bus array over the base solver buses extended to the spare ones, each with its
+        parent's value (a busbar of the same substation); as it is otherwise."""
+        u = self._union
+        bus_values = np.asarray(bus_values)
+        if u is None or not u.n_spare or len(bus_values) != u.n_solver:
+            return bus_values
+        return np.concatenate([bus_values, bus_values[np.asarray(u.parents, dtype=np.int64)]])
+
+    def _expanded_buffer(self, buf: DeviceBuffer, width: int, fill: Any) -> DeviceBuffer:
+        """``buf`` (session rows x width, flat) on the caller's rows when a row map is live."""
+        self._check_results()
+        rm = self._rowmap
+        if rm is None:
+            return buf
+
+        def fetch() -> np.ndarray:
+            vals = buf.to_numpy().reshape(-1, width) if len(rm.session_rows) else \
+                np.zeros((0, width), dtype=np.asarray(fill).dtype)
+            return rm.expand(vals, fill).ravel()
+
+        return DeviceBuffer(fetch, (rm.n_out * width,), buf.dtype)
+
+    def _invalidate_results(self) -> None:
+        """The rows changed: the last run's results are dropped (every result query raises
+        until the next compute())."""
+        self._results_stale = True
+        self._rowmap = None
+        self._last_residuals = None
+        self._rl_result = None
+        self._flows_done = False
+
+    def _check_results(self) -> None:
+        if self._results_stale:
+            raise RuntimeError("the contingencies, actions or strategies changed since the last compute(): "
+                               "call compute() again before reading results")
+
+    def _session_array(self, getter: Callable[[], np.ndarray], fill: Any) -> np.ndarray:
+        self._check_results()
+        if self._rowmap is None:
+            return getter()
+        rm = self._rowmap
+        vals = getter() if len(rm.session_rows) else np.zeros(0, dtype=np.asarray(fill).dtype)
+        return rm.expand(vals, fill)
+
+    def _session_rows_or_empty(self, getter: Callable[[], list[Any]], fill: Callable[[], Any]) -> list[Any]:
+        self._check_results()
+        if self._rowmap is None:
+            return getter()
+        rm = self._rowmap
+        vals = getter() if len(rm.session_rows) else []
+        return rm.expand_list(vals, fill)
 
     # --------------------------------------------- reactive_limits_outer_loop
     @property
@@ -930,12 +1440,15 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         dst.strategy = src.strategy
         dst.refactor_period = src.refactor_period
         dst.nb_iter_per_round = src.nb_iter_per_round
-        dst.tail_max_groups = src.tail_max_groups
-        dst.tail_group_size = src.tail_group_size
+        dst.cudss_tail = dataclasses.replace(src.cudss_tail)
+        dst.own_lu_tail = dataclasses.replace(src.own_lu_tail)
         dst.tol = src.tol
         dst.scheduling = src.scheduling
         dst.ir_n_steps = src.ir_n_steps
         dst.linear_solver = src.linear_solver
+        dst._linear_solver_origin = src._linear_solver_origin   # the report: a copy, not an argument
+        dst.linear_solver_options = dataclasses.replace(src.linear_solver_options)
+        dst.diagnostics = dataclasses.replace(src.diagnostics)
         dst.handle_disconnected_grid = src.handle_disconnected_grid
         # the limits this analysis checks, not the (copied) grid's: the second
         # pass' records replace the first pass' of the rows it re-solves
@@ -1024,13 +1537,19 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
 
     def last_residuals(self):
         """``‖F‖∞`` per contingency from the most recent :meth:`compute`."""
+        self._check_results()
         if self._last_residuals is None:
             raise RuntimeError("Call compute() before last_residuals().")
+        if self._rowmap is not None:
+            return self._rowmap.expand(self._last_residuals.to_numpy(), np.nan)
         return self._last_residuals.to_numpy()
 
     def compute_flows(self):
         """Compute branch currents (``or_amps`` / ``ex_amps``) after compute()."""
-        self._inner.compute_flows()
+        self._check_results()
+        if self._rowmap is None or len(self._rowmap.session_rows):
+            self._inner.compute_flows()
+        self._flows_done = True
 
     # ------------------------------------------------- compute_limit_violations
     def _extract_limits_arrays(self):
@@ -1045,7 +1564,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
                 "an explicit-array tuple); use set_limits() instead.")
         grid = self._grid
         n_lines = len(grid.get_lines())
-        n_bus_solver = self._inner._s.n_bus
+        # the base solver buses: the session gives a spare bus its parent's limits
+        n_bus_solver = self._inner._s.n_bus - self.n_spare_buses
         if _have_bridge():
             bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka = \
                 _cpp._extract_limits_from_lsgrid(grid, n_bus_solver)
@@ -1095,44 +1615,89 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
     def compute_limit_violations(self, value):
         self._inner.compute_limit_violations = value
 
-    def get_violations(self):
-        """list[list[LimitViolation]]: one entry per contingency (row order
-        matches add_contingencies_by_branch_id). Requires compute() with
-        compute_limit_violations=True. With reactive_limits_outer_loop, a
-        RECOMPUTED contingency's entry is its second pass'."""
-        out = self._inner.get_violations()
+    def _result_rows(self, rows: ResultRows) -> np.ndarray:
+        """The caller rows ``rows`` covers (without strategies: every row is a contingency)."""
+        rows = ResultRows(rows)
+        self._check_results()
+        if self._last_residuals is None:
+            raise RuntimeError("Call compute() first.")
+        n_out: int = self._rowmap.n_out if self._rowmap is not None else int(self._last_residuals.shape[0])
+        n_ctg: int = n_out - (self.n_strategies if self._rowmap is not None else 0)
+        lo, hi = {ResultRows.ALL: (0, n_out), ResultRows.CONTINGENCIES: (0, n_ctg),
+                  ResultRows.STRATEGIES: (n_ctg, n_out)}[rows]
+        return np.arange(lo, hi)
+
+    def _violation_records(self, picked: np.ndarray) -> dict[int, list[LimitViolation]]:
+        """The device's records of the caller rows ``picked`` (only those built), the second
+        pass' for a RECOMPUTED one. A row that did not run gets one GRID record, as a contingency
+        row the batch leaves out -- BATCH_UNSUPPORTED when it cannot run, NOT_SIMULATED otherwise
+        (islanded, or its contingency did not release it) --, never the empty entry of a
+        secure row."""
+        from ._limit_violations import LimitViolation, LimitViolationType, ViolationElementType
+
+        rm = self._rowmap
+        if rm is None:
+            out = dict(zip(picked.tolist(), self._inner.get_violations(picked.tolist())))
+        else:
+            pos: np.ndarray = rm.session_pos(picked)
+            run: np.ndarray = pos >= 0
+            built = self._inner.get_violations(pos[run].tolist()) if run.any() else []
+            out = {}
+            if not run.all():
+                reasons: list[str] = self.get_batch_unsupported_reasons()
+                for r in picked[~run].tolist():
+                    kind = LimitViolationType.BATCH_UNSUPPORTED if reasons[r] else LimitViolationType.NOT_SIMULATED
+                    out[r] = [LimitViolation(ViolationElementType.GRID, -1, 0, kind, float("nan"), float("nan"))]
+            out.update(zip(picked[run].tolist(), built))
         if self._rl_result is not None:
             for r, v in self._rl_result["viol"].items():
-                out[r] = v
+                if r in out:
+                    out[r] = v
         return out
 
-    def get_violations_truncated(self):
-        """(n_ctg,) bool ndarray: True where more than violation_capacity
-        violations were found for that contingency (clamped)."""
-        out = self._inner.get_violations_truncated()
+    def get_violations(self, rows: ResultRows = ResultRows.ALL) -> list[list[LimitViolation]]:
+        """list[list[LimitViolation]]: one entry per row ``rows`` covers (:class:`ResultRows`:
+        every row, the contingencies -- the N-1 results --, or the strategies), in row order;
+        only those rows' records are built. Requires compute() with
+        compute_limit_violations=True. With reactive_limits_outer_loop, a RECOMPUTED
+        contingency's entry is its second pass'."""
+        picked: np.ndarray = self._result_rows(rows)
+        records = self._violation_records(picked)
+        return self._restore_limits([records[int(r)] for r in picked])
+
+    def get_violations_truncated(self, rows: ResultRows = ResultRows.ALL) -> np.ndarray:
+        """bool ndarray, one per row ``rows`` covers: True where more than violation_capacity
+        violations were found for that row (clamped)."""
+        out = self._session_array(self._inner.get_violations_truncated, False)
         if self._rl_result is not None:
             for r, v in self._rl_result["viol_trunc"].items():
                 out[r] = v
-        return out
+        return out[self._result_rows(rows)]
 
-    def get_violation_counts(self):
-        """dict of (n_ctg,) int ndarrays with keys 'low_voltage',
-        'high_voltage', 'current': the TRUE, uncapped count of violations of
-        each type per contingency (-1 = not simulated). Unlike
-        get_violations()'s records (capped at violation_capacity), these
-        totals stay exact even when get_violations_truncated() is True."""
-        out = self._inner.get_violation_counts()
+    def get_violation_counts(self, rows: ResultRows = ResultRows.ALL) -> dict[str, np.ndarray]:
+        """dict of int ndarrays, one entry per row ``rows`` covers, with keys 'low_voltage',
+        'high_voltage', 'current': the TRUE, uncapped count of violations of each type per row
+        (-1 = not simulated). Unlike get_violations()'s records (capped at
+        violation_capacity), these totals stay exact even when get_violations_truncated() is
+        True."""
+        picked: np.ndarray = self._result_rows(rows)
+        if self._rowmap is None:
+            out = self._inner.get_violation_counts()
+        else:
+            raw = self._inner.get_violation_counts() if len(self._rowmap.session_rows) else None
+            out = {k: self._rowmap.expand(raw[k] if raw else np.zeros(0, dtype=np.int64), -1)
+                   for k in ("low_voltage", "high_voltage", "current")}
         if self._rl_result is not None:
             for r, cnt in self._rl_result["viol_counts"].items():
                 for k, v in cnt.items():
                     out[k][r] = v
-        return out
+        return {k: v[picked] for k, v in out.items()}
 
     def get_physical_violations(self):
         """See :meth:`PhysicalChecksEngineMixin.get_physical_violations`. With
         reactive_limits_outer_loop, a RECOMPUTED contingency's entry is its
         second pass' (with the new labels, see ``_reactive_limits.py``)."""
-        out = self._inner.get_physical_violations()
+        out = self._session_rows_or_empty(self._inner.get_physical_violations, list)
         if self._rl_result is not None:
             for r, v in self._rl_result["phys"].items():
                 out[r] = v
@@ -1141,7 +1706,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
     def get_physical_violations_truncated(self):
         """(n_ctg,) bool ndarray: True where one of the physical checks kept
         only its most severe records on that row."""
-        out = self._inner.get_physical_violations_truncated()
+        out = self._session_array(self._inner.get_physical_violations_truncated, False)
         if self._rl_result is not None:
             for r, v in self._rl_result["phys_trunc"].items():
                 out[r] = v
@@ -1150,6 +1715,11 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
     def converged(self, tol=None):
         """(n_ctg,) bool ndarray: residual <= tol (defaults to violation_tol).
         Independent of compute_limit_violations -- requires compute()."""
+        self._check_results()
+        if self._rowmap is not None:
+            t = self._inner.violation_tol if tol is None else tol
+            res = self.last_residuals()
+            return np.isfinite(res) & (res <= t)
         return self._inner.converged(tol)
 
     def converged_n(self, tol=None):
@@ -1182,27 +1752,32 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva = branch_args
         V_n = grid.get_V_solver()
 
-        return compute_violations_n(
-            V_n, bus_vn_kv, bus_vmin_kv, bus_vmax_kv,
-            branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
-            limit_a1_ka, limit_a2_ka, sn_mva, n_lines,
-            rel_tol=self._inner.violation_rel_tol)
+        def compute_n(vmin: np.ndarray | None, vmax: np.ndarray | None,
+                      a1: np.ndarray | None, a2: np.ndarray | None) -> list:
+            return compute_violations_n(
+                V_n, bus_vn_kv, vmin, vmax,
+                branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
+                a1, a2, sn_mva, n_lines,
+                rel_tol=self._inner.violation_rel_tol)
+
+        return self._threshold_violations_n(
+            compute_n, bus_vn_kv, (bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka), len(branch_from))
 
     # ----------------------------------------------------------- pass-through
     @property
     def or_amps(self):
         """DeviceBuffer: (n_ctg * n_branches,) origin terminal amps."""
-        return self._inner.or_amps
+        return self._flow_buffer(self._inner.or_amps, side=1)
 
     @property
     def ex_amps(self):
         """DeviceBuffer: (n_ctg * n_branches,) extremity terminal amps."""
-        return self._inner.ex_amps
+        return self._flow_buffer(self._inner.ex_amps, side=2)
 
     @property
     def V_results(self):
         """DeviceBuffer: (n_ctg * n_bus,) complex voltages (lazy D->H)."""
-        return self._inner.V_results
+        return self._expanded_buffer(self._inner.V_results, self.n_bus, np.nan + 1j * np.nan)
 
     @property
     def strategy(self):
@@ -1265,7 +1840,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         return self._inner.timings
 
     @property
-    def n_branches(self):
+    def n_branches(self) -> int | None:
+        """int: branches (lines then transformers); None in array mode before set_branch_data()."""
         return self._n_branches
 
     @property

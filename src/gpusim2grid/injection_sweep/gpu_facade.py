@@ -32,7 +32,7 @@ from .._ls2g_utils import (
     _validate_precision,
 )
 from .. import _gpusim2grid as _cpp
-from .._outer_loops import _check_outer_loops_args
+from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
 
 __all__ = ["InjectionSweepGPU"]
 
@@ -98,14 +98,37 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         the iteration lightsim2grid's does, and a hard one (e.g. after
         TransformerVoltageControl releases a held remote voltage controller)
         can diverge without refinement where lightsim2grid's KLU converges.
-        One step costs one more residual and solve per Newton iteration. Mutable:
+        One step costs one more residual and solve per Newton iteration. With
+        ``linear_solver='own_lu'`` only the matrices whose factorization clamped
+        a pivot are refined (the others' factors are their own matrix's), and
+        nothing when none was (``linear_solver_options={'refine': 'all'}``: every one). Mutable:
         takes effect on the next :meth:`compute` (the base case keeps the
         construction value).
-    linear_solver : {'cudss', 'own_lu'}, default 'cudss'
+    linear_solver : {'cudss', 'own_lu'} or None, default None ('cudss')
         Who factorizes and solves the batch Jacobians (forward, continuous tail,
         adjoint); ``'own_lu'`` is the batched LU of our own, its order chosen on
         the host from ``reordering_alg`` (lightsim2grid's constrained order by
         default). See :attr:`linear_solver`; mutable, next run.
+    linear_solver_options : OwnLuOptions, dict or None, default None
+        Options of ``linear_solver='own_lu'`` (own LU top, its low-rank first
+        steps, the pivot clamp, ...); a field not given falls back to its
+        ``GPUSIM2GRID_*`` variable. See :attr:`linear_solver_options`;
+        mutable, next run. :meth:`effective_options` reports what each run used.
+    diagnostics : Diagnostics, dict or None, default None
+        The diagnostics that cost something (pivot counts, profiles, the
+        low-rank residual check, the J dump); a field not given falls back to
+        its ``GPUSIM2GRID_*`` variable. See :attr:`diagnostics`; mutable, next
+        run. :meth:`diagnostic_data` gives what each run measured.
+    cudss_tail : CudssTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='cudss'``: whole groups of
+        ``group_size`` slots (15), once the live rows fit in ``nb_groups``
+        groups (``floor((slots / 2) / group_size)``). See :attr:`cudss_tail`;
+        mutable, next run.
+    own_lu_tail : OwnLuTailOptions, dict or None, default None
+        The continuous tail with ``linear_solver='own_lu'``: the batch starts
+        decreasing once ``decrease_start_free_slots`` slots are free (1), then
+        by ``decrease_step_size`` slots (1). See :attr:`own_lu_tail`; mutable,
+        next run.
     debug_base_case : bool, default False
         Only meaningful with ``init_from_n_powerflow=True`` and a MultiSlack/
         VoltageControl extension active (bridge path). By default, that
@@ -193,6 +216,12 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         ``ir_n_steps=1`` with it (see there). Each row's generator targets are the ones :meth:`set_injections_from_elements` gives. With
         ``init_from_n_powerflow`` (default) the rows resume from where the
         grid's own solve left its loops. :meth:`get_outer_results`.
+    outer_loops_backend : OuterLoopsBackend or {"host", "device"}, default OuterLoopsBackend.HOST
+        Where the outer loops run with ``outer_loops=True`` (docs/outer_loops_on_device.md):
+        ``"host"`` is lightsim2grid's loops ported on the host, ``"device"`` CUDA kernels. A grid
+        whose loops use a feature ``"device"`` does not implement yet (see
+        :func:`gpusim2grid.outer_device_census`) raises ``NotImplementedError`` at construction,
+        for the whole batch. Construction-time only.
 
     Examples
     --------
@@ -221,11 +250,13 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
                  nb_iter=4, max_iter_base=10, tol_base=1e-8, device=None,
                  auto_branch_data=True, use_bridge=None, reordering_alg=None,
                  matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver="cudss", debug_base_case=False,
+                 linear_solver=None, linear_solver_options=None, diagnostics=None,
+                 cudss_tail=None, own_lu_tail=None, debug_base_case=False,
                  scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                  use_distributed_slack=True,
                  compute_physical_violations=False, scheduling=None,
-                 nb_iter_per_round=1, tol=None, outer_loops=False, keep_outer_trace=False):
+                 nb_iter_per_round=1, tol=None, outer_loops=False, keep_outer_trace=False,
+                 outer_loops_backend=OuterLoopsBackend.HOST):
         _validate_precision(precision)
         check_linear_solver_args(linear_solver, reordering_alg, matching_alg)
         self._outer_loops = bool(outer_loops)
@@ -234,6 +265,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         if self._outer_loops:
             _check_outer_loops_args(grid, use_bridge, scheduling, nb_iter_per_round,
                                     compute_physical_violations=compute_physical_violations)
+        self._outer_loops_backend = _resolve_outer_loops_backend(outer_loops_backend, self._outer_loops)
 
         # Single source of truth, resolved once here and applied at
         # construction time to BOTH the base-case solve and the batch solver
@@ -285,7 +317,8 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
                         -1 if scaling_max_voltage_change is None
                         else int(bool(scaling_max_voltage_change))),
                     max_dVa_override=-1.0 if max_dVa is None else float(max_dVa),
-                    max_dVm_override=-1.0 if max_dVm is None else float(max_dVm))
+                    max_dVm_override=-1.0 if max_dVm is None else float(max_dVm),
+                    outer_backend=self._outer_loops_backend.value)
                 self._inner = _InjectionSweepSolver._wrap_session(
                     session, max_iter_base=max_iter_base, tol_base=tol_base,
                     reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -359,6 +392,10 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         # Who factorizes / solves the batch Jacobians, see
         # SchedulingFacadeMixin.linear_solver (the base case stays on cuDSS).
         self._inner.linear_solver = linear_solver
+        self._inner.linear_solver_options = linear_solver_options
+        self._inner.diagnostics = diagnostics
+        self._inner.cudss_tail = cudss_tail
+        self._inner.own_lu_tail = own_lu_tail
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)
@@ -440,6 +477,11 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         # ReactiveLimits' capability curves)
         if self._outer_loops:
             self._inner._s.set_outer_gen_p_rows(np.ascontiguousarray(self._gen_p_rows))
+
+    @property
+    def outer_loops_backend(self):
+        """str: where the outer loops run, ``"host"`` or ``"device"`` (construction-time only)."""
+        return self._outer_loops_backend
 
     @property
     def outer_loops(self):

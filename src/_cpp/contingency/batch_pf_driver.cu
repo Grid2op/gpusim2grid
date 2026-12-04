@@ -20,6 +20,8 @@
 #include "violation_kernels.cuh"            // check_limit_violations_kernel
 #include "../outer/outer_kernels.cuh"       // the outer loops' per-slot controls
 #include "slot_ranges.hpp"                  // slot_upload_ranges
+#include "../nvtx_range.hpp"                // nsys ranges of the continuous round
+#include "../outer/device_outer_model.hpp"  // outer_loops_backend='device'
 
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
@@ -138,7 +140,9 @@ BatchPfDriver<BatchSource>::BatchPfDriver(
     BatchScheduling       scheduling,
     int                   nb_iter_per_round,
     double                tol,
-    LinearSolver          linear_solver)
+    LinearSolver          linear_solver,
+    const OwnLuConfig&    own_lu,
+    const DiagnosticsConfig& diagnostics)
     : base(base_state)
     , source_(std::move(source))
     , n_contingencies(n_contingencies_in)
@@ -156,12 +160,16 @@ BatchPfDriver<BatchSource>::BatchPfDriver(
     , pivot_epsilon_alg_(pivot_epsilon_alg)
     , ir_n_steps_(ir_n_steps)
     , linear_solver_kind_(linear_solver)
+    , own_lu_cfg_(own_lu)
+    , diag_cfg_(diagnostics)
     , scheduling_(scheduling)
     , nb_iter_per_round_(nb_iter_per_round)
     , tol_(tol)
 {
     // Pin this driver's stream and allocations to the same device as base.
     CHK_CUDA_BPF(cudaSetDevice(base.device_id_));
+
+    check_low_rank_strategy(linear_solver, strategy_type, own_lu);
 
     // The continuous schedule's refusals, before any allocation / ANALYSIS.
     if (scheduling_ == BatchScheduling::Continuous) {
@@ -224,17 +232,23 @@ BatchPfDriver<BatchSource>::BatchPfDriver(
     {
         auto t_alloc_start = std::chrono::steady_clock::now();
 
-        const long long n_batch_outer = static_cast<long long>(batch_size_) * n_bus + 1;
-        const long long n_batch_inner = static_cast<long long>(batch_size_) * nnz_Y;
-        d_Ybus_batch_outer.resize(static_cast<size_t>(n_batch_outer));
-        d_Ybus_batch_inner.resize(static_cast<size_t>(n_batch_inner));
-        blockdiag_csr_kernel<<<nr_grid_size(std::max(n_batch_outer, n_batch_inner), BS), BS, 0, cs>>>(
-            n_bus, nnz_Y, batch_size_,
-            thrust::raw_pointer_cast(base.d_Ybus_outer.data()),
-            thrust::raw_pointer_cast(base.d_Ybus_inner.data()),
-            thrust::raw_pointer_cast(d_Ybus_batch_outer.data()),
-            thrust::raw_pointer_cast(d_Ybus_batch_inner.data()));
-        CHK_CUDA_BPF(cudaGetLastError());
+        // The block-diagonal CSR only serves cuSPARSE's SpMV, i.e. a ledger the fused
+        // SpMV + mismatch kernel cannot take (AcPfNrState::fused_F_ok false); the
+        // fused path never reads it (batch × nnz_Y ints: ~1 GB at a 10k batch on a
+        // 7k-bus grid). Built with spmv_batch below.
+        if (!base.fused_F_ok) {
+            const long long n_batch_outer = static_cast<long long>(batch_size_) * n_bus + 1;
+            const long long n_batch_inner = static_cast<long long>(batch_size_) * nnz_Y;
+            d_Ybus_batch_outer.resize(static_cast<size_t>(n_batch_outer));
+            d_Ybus_batch_inner.resize(static_cast<size_t>(n_batch_inner));
+            blockdiag_csr_kernel<<<nr_grid_size(std::max(n_batch_outer, n_batch_inner), BS), BS, 0, cs>>>(
+                n_bus, nnz_Y, batch_size_,
+                thrust::raw_pointer_cast(base.d_Ybus_outer.data()),
+                thrust::raw_pointer_cast(base.d_Ybus_inner.data()),
+                thrust::raw_pointer_cast(d_Ybus_batch_outer.data()),
+                thrust::raw_pointer_cast(d_Ybus_batch_inner.data()));
+            CHK_CUDA_BPF(cudaGetLastError());
+        }
 
         d_V_batch.resize(static_cast<size_t>(batch_size_) * n_bus);
         d_Ybus_values_batch.resize(static_cast<size_t>(batch_size_) * nnz_Y);
@@ -265,6 +279,20 @@ BatchPfDriver<BatchSource>::BatchPfDriver(
         h_move_.resize(static_cast<size_t>(2) * batch_size_);
         d_move_.resize(static_cast<size_t>(2) * batch_size_);
         d_slot_res_.resize(static_cast<size_t>(batch_size_));
+        h_check0_.resize(static_cast<size_t>(batch_size_));
+        h_skip0_.resize(static_cast<size_t>(batch_size_));
+        d_check0_.resize(static_cast<size_t>(batch_size_));
+        d_skip0_.resize(static_cast<size_t>(batch_size_));
+        d_res0_.resize(static_cast<size_t>(batch_size_));
+        // F once per round: only the continuous schedule binds it (_solve_continuous's
+        // bind_f_cache), and the schedule is fixed for this driver's life. A chunked
+        // driver would carry batch_size × n_bus × 2 reals for nothing (~1 GB at a
+        // 10k batch on a 7k-bus grid in FP64).
+        if (base.fused_F_ok && scheduling_ == BatchScheduling::Continuous) {
+            d_F_raw_.resize(static_cast<size_t>(batch_size_) * base.n_bus * 2);
+            h_fclean_.resize(static_cast<size_t>(batch_size_));
+            d_fclean_.resize(static_cast<size_t>(batch_size_));
+        }
         sched_done_.record(cs);
 
         cs.synchronize();
@@ -274,9 +302,11 @@ BatchPfDriver<BatchSource>::BatchPfDriver(
     // -------------------------------------------------------------------------
     // cuSPARSE block-diagonal SpMV descriptor (for the maximum batch_size).
     // The last chunk may be smaller, but the descriptor stays valid since the
-    // block structure is identical within each block.
+    // block structure is identical within each block. Only without the fused
+    // kernel (see the block-diagonal CSR above): nr_spmv_fill_F, the one caller
+    // of an SpMV, takes the fused path whenever the buffers carry the row maps.
     // -------------------------------------------------------------------------
-    _build_spmv(spmv_batch, batch_size_);
+    if (!base.fused_F_ok) _build_spmv(spmv_batch, batch_size_);
 
     // -------------------------------------------------------------------------
     // cuDSS uniform-batch context + ANALYSIS + policy init
@@ -297,7 +327,9 @@ BatchPfDriver<BatchSource>::BatchPfDriver(
         pivot_epsilon_alg,
         ir_n_steps,
         _solver_perm(),             // prototype: ReorderingAlg::Ls2gConstrained; own LU's order
-        linear_solver_kind_);
+        linear_solver_kind_,
+        &own_lu_cfg_,
+        &diag_cfg_);
 
     std::visit([&](auto& policy) {
         policy.initialize_from_base(
@@ -951,6 +983,34 @@ void BatchPfDriver<BatchSource>::upload_gen_p_no_share(const std::vector<unsigne
 }
 
 template <typename BatchSource>
+void BatchPfDriver<BatchSource>::upload_gen_p_row_weights(const SlackWeightRows& w)
+{
+    auto t_start = std::chrono::steady_clock::now();
+    auto put = [&](const SlackWeightRows::Family& fam, thrust::device_vector<int>& d_col,
+                   thrust::device_vector<cuda_real_type>& d_w, int& n, int& stride) {
+        if (fam.empty()) {
+            d_col.clear(); d_col.shrink_to_fit();
+            d_w.clear(); d_w.shrink_to_fit();
+            n = stride = 0;
+            return;
+        }
+        if (fam.w.rows() != n_contingencies)
+            throw std::runtime_error("BatchPfDriver::upload_gen_p_row_weights: the weights must have one row per "
+                                     "scenario (ORIGINAL order).");
+        std::vector<cuda_real_type> h(static_cast<size_t>(fam.w.size()));
+        for (Eigen::Index k = 0; k < fam.w.size(); ++k) h[static_cast<size_t>(k)] = static_cast<cuda_real_type>(fam.w.data()[k]);
+        upload_h2d(d_col, fam.col_of_el.data(), fam.col_of_el.size(), cs);
+        upload_h2d(d_w, h.data(), h.size(), cs);
+        n = static_cast<int>(fam.col_of_el.size());
+        stride = static_cast<int>(fam.w.cols());
+        cs.synchronize();   // the staging vector dies here
+    };
+    put(w.gen, d_gp_rw_gen_col, d_gp_rw_gen, gen_p_rw_gen_n_, gen_p_rw_gen_stride_);
+    put(w.sto, d_gp_rw_sto_col, d_gp_rw_sto, gen_p_rw_sto_n_, gen_p_rw_sto_stride_);
+    t_gen_p_setup_ms_ += bpf_ms_since(t_start);
+}
+
+template <typename BatchSource>
 void BatchPfDriver<BatchSource>::run_gen_p_check_n()
 {
     if (!_gen_p_enabled)
@@ -992,6 +1052,7 @@ void BatchPfDriver<BatchSource>::run_gen_p_check_n()
         /*d_gen_off=*/nullptr, /*n_gen=*/0,
         /*d_targets=*/nullptr, /*target_stride=*/0,
         /*d_no_share_gen=*/nullptr, 0, /*d_no_share_sto=*/nullptr, 0,
+        /*d_rw_gen_col=*/nullptr, 0, /*d_rw_gen=*/nullptr, 0, /*d_rw_sto_col=*/nullptr, 0, /*d_rw_sto=*/nullptr, 0,
         gen_p_sn_mva_, gen_p_tol_mw_,
         base.n_bus, base.nnz_Y,
         /*c_start=*/0, /*actual_batch=*/1, gen_p_capacity_,
@@ -1306,7 +1367,7 @@ BatchTimings BatchPfDriver<BatchSource>::solve()
     // (n_active_ < n_contingencies), the chunk loop only writes the connected
     // result slots.  Pre-fill the full result buffers with NaN so the dropped
     // (disconnected) slots are reported as NaN, matching the historic contract.
-    if (n_active_ < n_contingencies) {
+    if (n_active_ < n_contingencies || row_feed_ != nullptr) {   // a feed may never load some rows
         static const cuda_real_type nan_r =
             std::numeric_limits<cuda_real_type>::quiet_NaN();
         const cudaComplexType nan_c = { nan_r, nan_r };
@@ -1329,6 +1390,11 @@ BatchTimings BatchPfDriver<BatchSource>::solve()
     if (continuous) {
         _solve_continuous(t);
     } else {
+        tail_applied_ = TailApplied{};
+        tail_applied_.valid   = true;
+        tail_applied_.solver  = linear_solver_.has_active_prefix() ? "own_lu" : "cudss";
+        tail_applied_.reason  = "scheduling='chunked'";
+        tail_applied_.n_slots = batch_size_;
         for (int chunk = 0; chunk < n_chunks_; ++chunk) {
             const int c_start      = chunk * batch_size_;
             const int actual_batch = std::min(batch_size_, n_active_ - c_start);
@@ -1468,6 +1534,29 @@ NrIterBuffers BatchPfDriver<BatchSource>::_make_nr_buffers()
         thrust::raw_pointer_cast(base.d_vc_feat_val.data()),
         thrust::raw_pointer_cast(d_vc_q_batch.data()),
     };
+    if (base.fused_F_ok) {   // see spmv_fill_F_kernel
+        buf.d_p_row_of_bus = thrust::raw_pointer_cast(base.d_p_row_of_bus.data());
+        buf.d_q_row_of_bus = thrust::raw_pointer_cast(base.d_q_row_of_bus.data());
+        // Buses by Ybus row length (AcPfNrState::d_bus_order): a warp holds rows of (nearly) one length
+        // instead of waiting for its longest. Each bus's sum is the same, in the same order: the same
+        // bits. It once came with the shared Ybus only (the per-slot one's reads are less coalesced
+        // that way), but it pays there too: PtFige N-1 at batch 4096, residual phase 47 -> 42 ms.
+        buf.d_bus_order = thrust::raw_pointer_cast(base.d_bus_order.data());
+        // Every slot the same Ybus: the source's own tile, and nothing patches
+        // a slot (BranchControl / ShuntControl only exist with the outer loops).
+        if (BatchSource::ybus_same_in_every_slot() && outer_hook_ == nullptr
+            && base.n_bc == 0 && base.n_sc == 0)
+            buf.ybus_shared = true;
+    }
+
+    if (base.fused_V_ok) {   // V in one pass (update_V_fused_kernel)
+        buf.d_theta_col_of_bus = thrust::raw_pointer_cast(base.d_theta_col_of_bus.data());
+        buf.d_vm_col_of_bus = thrust::raw_pointer_cast(base.d_vm_col_of_bus.data());
+    }
+    if (buf.zero_J_before_fill) {   // only what fill_J does not overwrite (see nr_feature_zero_J)
+        buf.n_J_zero_pos = static_cast<int>(base.d_J_unmapped_pos.size());
+        buf.d_J_zero_pos = buf.n_J_zero_pos > 0 ? thrust::raw_pointer_cast(base.d_J_unmapped_pos.data()) : nullptr;
+    }
 
     // NR step-scaling (MaxVoltageChange) -- off (nullptr scratch) unless
     // enabled, matching every other opt-in extension above.
@@ -1572,7 +1661,7 @@ void BatchPfDriver<BatchSource>::override_outer_trafo_flows()
         thrust::raw_pointer_cast(d_branch_from.data()), thrust::raw_pointer_cast(d_branch_to.data()),
         thrust::raw_pointer_cast(d_base_current_A.data()), thrust::raw_pointer_cast(d_base_current_ex_A.data()),
         thrust::raw_pointer_cast(d_or_amps_results.data()), thrust::raw_pointer_cast(d_ex_amps_results.data()),
-        base.n_bus, n_branches_, n);
+        base.n_bus, n_branches_, n, /*d_ft=*/nullptr, /*d_base=*/nullptr);
     CHK_CUDA_BPF(cudaGetLastError());
     cs.synchronize();   // the staging vectors die here
 }
@@ -1676,13 +1765,20 @@ void BatchPfDriver<BatchSource>::_oc_setup()
     upload_h2d(d_oc_cand_pin_, cand_pin.data(), cand_pin.size(), cs);
     d_oc_list_.resize(S);
     d_oc_gather_.resize(static_cast<size_t>(S) * oc_stride_);
-    h_oc_gather_.resize(static_cast<size_t>(S) * oc_stride_);
+    // Only the host model downloads the gather (the device one reads d_oc_gather_ in place, see
+    // _oc_gather): a pinned S x oc_stride buffer was a ~15 ms cudaMallocHost at every driver build.
+    if (dynamic_cast<outer::DeviceOuterHook*>(outer_hook_) == nullptr)
+        h_oc_gather_.resize(static_cast<size_t>(S) * oc_stride_);
 }
 
 template <typename BatchSource>
 void BatchPfDriver<BatchSource>::_oc_write_controls(const std::vector<int>& slots, bool reload_sbus)
 {
     if (slots.empty()) return;
+    if (auto* dev = dynamic_cast<outer::DeviceOuterHook*>(outer_hook_)) {
+        _oc_write_controls_device(dev, slots, reload_sbus);
+        return;
+    }
     const outer::Layout& Lo = outer_hook_->layout();
     const int n_pin = static_cast<int>(Lo.pin_bus.size());
     const int n_bus = base.n_bus;
@@ -1873,14 +1969,163 @@ void BatchPfDriver<BatchSource>::_oc_write_controls(const std::vector<int>& slot
     for (int s : slots) outer_hook_->clear_vm_reset(s);
 }
 
+namespace {
+
+// The device outer model works in double (DeviceOuterHook's ControlTargets, the gathered rows decide()
+// and export_points() read): it takes the driver's own real_t buffers, which only an FP64 build can
+// hand it -- decided here at compile time, never by reinterpreting a float array as double. An FP32
+// build refuses a device hook before any of this runs (_solve_continuous; the facades at
+// construction), so its instantiation only throws.
+template <typename T>
+std::conditional_t<std::is_const_v<T>, const double, double>* device_model_f64(T* p)
+{
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, double>) {
+        return p;
+    } else {
+        (void)p;
+        throw std::logic_error("[batch_pf] the device outer model in an FP32 build (refused before it runs)");
+    }
+}
+// ... and a complex array as its (re, im) doubles (cuDoubleComplex is a double2: re then im)
+template <typename T>
+double* device_model_f64_pairs(T* p)
+{
+    if constexpr (std::is_same_v<T, cuDoubleComplex>) {
+        static_assert(sizeof(cuDoubleComplex) == 2 * sizeof(double), "cuDoubleComplex as (re, im) doubles");
+        return reinterpret_cast<double*>(p);
+    } else {
+        (void)p;
+        throw std::logic_error("[batch_pf] the device outer model in an FP32 build (refused before it runs)");
+    }
+}
+
+}  // namespace
+
+// outer_loops_backend='device': the controls come from the device model's own arrays, never through
+// the host (DeviceOuterHook::write_controls); the Sbus correction and the |V| resets are applied by
+// the same kernels as on the host path, over its fixed per-slot blocks (unused entries: bus -1).
 template <typename BatchSource>
-void BatchPfDriver<BatchSource>::_oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf)
+void BatchPfDriver<BatchSource>::_oc_write_controls_device(outer::DeviceOuterHook* dev, const std::vector<int>& slots,
+                                                           bool reload_sbus)
+{
+    const int n_bus = base.n_bus;
+    NrIterBuffers buf = _make_nr_buffers();
+    if (buf.sbus_stride != n_bus)
+        throw std::runtime_error("[batch_pf] outer loops need a per-slot Sbus (a scenario sweep)");
+    cudaComplexType* d_Sbus = const_cast<cudaComplexType*>(buf.d_Sbus);
+    const int n = static_cast<int>(slots.size());
+    upload_h2d_grow(d_oc_wsl_, slots.data(), slots.size(), cs);   // persistent: no allocation per call
+    auto& d_sl = d_oc_wsl_;
+    std::vector<int> rows;
+    if (reload_sbus) {
+        g2g_nvtx::Range nv("device controls: Sbus re-read");
+        rows.resize(slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) rows[i] = h_slot_row()[slots[i]];
+        upload_h2d_grow(d_oc_wlr_, rows.data(), rows.size(), cs);
+        SlotLoadView L;
+        L.n = n;
+        L.d_slot = thrust::raw_pointer_cast(d_sl.data());
+        L.d_row  = thrust::raw_pointer_cast(d_oc_wlr_.data());
+        L.h_slot = slots.data();
+        L.h_row  = rows.data();
+        L.chunk  = -1;
+        L.n_real = L.n;
+        BatchPfDriverContext ctx = make_context();
+        source_.reload_sbus(ctx, L, cs);
+    }
+    g2g_nvtx::Range nv_write("device controls: write + apply");
+    const size_t nb = static_cast<size_t>(n) * static_cast<size_t>(dev->sbus_block());
+    const size_t nv = static_cast<size_t>(n) * static_cast<size_t>(dev->vm_reset_block());
+    // amortised growth: a thrust resize value-initialises (a fill that synchronises)
+    if (d_oc_ds_slot_.size() < nb) {
+        const size_t c = nb + nb / 2 + 64;
+        d_oc_ds_slot_.resize(c); d_oc_ds_bus_.resize(c); d_oc_ds_p_.resize(c); d_oc_ds_q_.resize(c);
+    }
+    if (d_oc_vr_slot_.size() < nv) {
+        const size_t c = nv + nv / 2 + 64;
+        d_oc_vr_slot_.resize(c); d_oc_vr_bus_.resize(c); d_oc_vr_vm_.resize(c);
+    }
+    outer::DeviceOuterHook::ControlTargets t;
+    t.pin = thrust::raw_pointer_cast(d_oc_pin_.data());
+    t.held_q = device_model_f64(thrust::raw_pointer_cast(d_oc_held_q_.data()));
+    t.plan_held = thrust::raw_pointer_cast(d_oc_plan_held_.data());
+    t.v_set = device_model_f64(thrust::raw_pointer_cast(d_oc_vset_.data()));
+    t.hvdc = thrust::raw_pointer_cast(d_oc_hvdc_.data());
+    t.ds_slot = thrust::raw_pointer_cast(d_oc_ds_slot_.data());
+    t.ds_bus = thrust::raw_pointer_cast(d_oc_ds_bus_.data());
+    t.ds_p = device_model_f64(thrust::raw_pointer_cast(d_oc_ds_p_.data()));
+    t.ds_q = device_model_f64(thrust::raw_pointer_cast(d_oc_ds_q_.data()));
+    t.vr_slot = thrust::raw_pointer_cast(d_oc_vr_slot_.data());
+    t.vr_bus = thrust::raw_pointer_cast(d_oc_vr_bus_.data());
+    t.vr_vm = device_model_f64(thrust::raw_pointer_cast(d_oc_vr_vm_.data()));
+    if (!outer_hook_->layout().slack_bus.empty())
+        t.slack_w = device_model_f64(thrust::raw_pointer_cast(d_oc_slack_w_.data()));
+    const size_t nbcs = static_cast<size_t>(n) * static_cast<size_t>(base.n_bc);
+    if (nbcs > 0) {
+        if (d_bc_in_out_.size() < nbcs) {   // amortised growth
+            const size_t c = nbcs + nbcs / 2 + 64;
+            d_bc_in_out_.resize(c); d_bc_in_retap_.resize(c); d_bc_in_tap_.resize(4 * c); d_bc_in_a_tap_.resize(c);
+            d_bc_in_rho_tap_.resize(c); d_bc_in_ctl_.resize(c); d_bc_in_rctl_.resize(c);
+        }
+        t.bc_out = thrust::raw_pointer_cast(d_bc_in_out_.data());
+        t.bc_retap = thrust::raw_pointer_cast(d_bc_in_retap_.data());
+        t.bc_tap = device_model_f64_pairs(thrust::raw_pointer_cast(d_bc_in_tap_.data()));
+        t.bc_a_tap = device_model_f64(thrust::raw_pointer_cast(d_bc_in_a_tap_.data()));
+        t.bc_rho_tap = device_model_f64(thrust::raw_pointer_cast(d_bc_in_rho_tap_.data()));
+        t.bc_ctl = thrust::raw_pointer_cast(d_bc_in_ctl_.data());
+        t.bc_rctl = thrust::raw_pointer_cast(d_bc_in_rctl_.data());
+    }
+    const size_t nsc = static_cast<size_t>(n) * static_cast<size_t>(base.n_sc);
+    if (nsc > 0) {
+        if (d_sc_in_set_.size() < nsc) {   // amortised growth (a resize fills, which synchronises)
+            const size_t c = nsc + nsc / 2 + 64;
+            d_sc_in_set_.resize(c); d_sc_in_b_.resize(c); d_sc_in_ctl_.resize(c);
+        }
+        t.sc_set = thrust::raw_pointer_cast(d_sc_in_set_.data());
+        t.sc_b_new = device_model_f64(thrust::raw_pointer_cast(d_sc_in_b_.data()));
+        t.sc_ctl = thrust::raw_pointer_cast(d_sc_in_ctl_.data());
+    }
+    dev->write_controls(n, thrust::raw_pointer_cast(d_sl.data()), t, static_cast<cudaStream_t>(cs));
+    // BranchControl: the transformers' taps and controls into each slot's Ybus (a fresh load first
+    // resets them to the grid's taps), then ShuntControl's
+    if (nbcs > 0)
+        bc_controls_kernel<<<nr_grid_size(static_cast<long long>(n), BS), BS, 0, cs>>>(
+            thrust::raw_pointer_cast(d_Ybus_values_batch.data()), base.bc_static(), _bc_slots(),
+            thrust::raw_pointer_cast(d_sl.data()), n, /*fresh=*/!reload_sbus,
+            thrust::raw_pointer_cast(d_bc_in_out_.data()), thrust::raw_pointer_cast(d_bc_in_retap_.data()),
+            thrust::raw_pointer_cast(d_bc_in_tap_.data()), thrust::raw_pointer_cast(d_bc_in_a_tap_.data()),
+            thrust::raw_pointer_cast(d_bc_in_rho_tap_.data()), thrust::raw_pointer_cast(d_bc_in_ctl_.data()),
+            thrust::raw_pointer_cast(d_bc_in_rctl_.data()), base.nnz_Y);
+    // ShuntControl: the sections and controls into each slot's Ybus (a fresh load first resets it)
+    if (nsc > 0)
+        sc_controls_kernel<<<nr_grid_size(static_cast<long long>(nsc), BS), BS, 0, cs>>>(
+            thrust::raw_pointer_cast(d_Ybus_values_batch.data()), base.sc_static(), _sc_slots(),
+            thrust::raw_pointer_cast(d_sl.data()), n, /*fresh=*/!reload_sbus,
+            thrust::raw_pointer_cast(d_sc_in_set_.data()), thrust::raw_pointer_cast(d_sc_in_b_.data()),
+            thrust::raw_pointer_cast(d_sc_in_ctl_.data()), base.nnz_Y);
+    if (nb > 0)
+        oc_sbus_delta_kernel<<<nr_grid_size(static_cast<long long>(nb), BS), BS, 0, cs>>>(
+            d_Sbus, t.ds_slot, t.ds_bus, thrust::raw_pointer_cast(d_oc_ds_p_.data()),
+            thrust::raw_pointer_cast(d_oc_ds_q_.data()), static_cast<int>(nb), n_bus);
+    if (nv > 0)
+        apply_vm_reseed_kernel<<<nr_grid_size(static_cast<long long>(nv), BS), BS, 0, cs>>>(
+            thrust::raw_pointer_cast(d_V_batch.data()), t.vr_slot, t.vr_bus,
+            thrust::raw_pointer_cast(d_oc_vr_vm_.data()), static_cast<int>(nv), n_bus);
+    CHK_CUDA_BPF(cudaGetLastError());
+    // no synchronisation: everything above is stream-ordered and the host lists were staged by
+    // their (pageable) uploads before those returned
+    // the host mirrors no longer hold what the device holds (see _oc_write_controls)
+    oc_mirrors_on_device_ = false;
+}
+
+template <typename BatchSource>
+void BatchPfDriver<BatchSource>::_oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download)
 {
     const outer::Layout& Lo = outer_hook_->layout();
     const int n = static_cast<int>(slots.size());
     if (n == 0) return;
     const int n_watch = static_cast<int>(Lo.watch_bus.size());
-    upload_h2d(d_oc_list_, slots.data(), slots.size(), cs);
+    upload_h2d_grow(d_oc_list_, slots.data(), slots.size(), cs);   // grow-only: no fill per round
     const int per = n_watch + Lo.n_ctrl;
     if (per > 0)
         oc_gather_kernel<<<nr_grid_size((long long)n * per, BS), BS, 0, cs>>>(
@@ -1889,7 +2134,7 @@ void BatchPfDriver<BatchSource>::_oc_gather(const std::vector<int>& slots, const
             thrust::raw_pointer_cast(d_oc_list_.data()),
             thrust::raw_pointer_cast(d_oc_watch_.data()),
             n, n_watch, Lo.n_ctrl, base.n_bus, oc_stride_);
-    oc_unrealistic_kernel<<<(n + BS - 1) / BS, BS, 0, cs>>>(
+    oc_unrealistic_kernel<<<n, BS, 0, cs>>>(
         thrust::raw_pointer_cast(d_oc_gather_.data()), buf.d_V,
         base.slack_col >= 0 ? thrust::raw_pointer_cast(d_slack_absorbed_batch.data()) : nullptr,
         Lo.pin_bus.empty() ? nullptr : thrust::raw_pointer_cast(d_oc_pin_.data()),
@@ -1908,6 +2153,7 @@ void BatchPfDriver<BatchSource>::_oc_gather(const std::vector<int>& slots, const
             thrust::raw_pointer_cast(d_oc_gather_.data()), base.sc_static(), _sc_slots(),
             thrust::raw_pointer_cast(d_oc_list_.data()), n, 6 * n_watch + Lo.n_ctrl + 2 * base.n_bc, oc_stride_);
     CHK_CUDA_BPF(cudaGetLastError());
+    if (!download) return;   // the device outer model reads d_oc_gather_ in place
     CHK_CUDA_BPF(cudaMemcpyAsync(h_oc_gather_.ptr, thrust::raw_pointer_cast(d_oc_gather_.data()),
                                  static_cast<size_t>(n) * oc_stride_ * sizeof(cuda_real_type),
                                  cudaMemcpyDeviceToHost, cs));
@@ -2021,34 +2267,21 @@ void BatchPfDriver<BatchSource>::_residual_pass(const NrIterBuffers& buf, int n_
                                                 cuda_real_type* d_out, int c_start,
                                                 const int* d_result_map,
                                                 const int* d_slot_active,
-                                                CudaTimer& timer, BatchTimings& t)
+                                                CudaTimer& timer, BatchTimings& t,
+                                                int n_spmv, bool use_clean)
 {
     const int n_bus = base.n_bus;
     const int dim_J = base.dim_J;
     const int nnz_J = base.nnz_J;
     timer.start();
     {
-        _spmv().spmv();
+        // SpMV + the P/Q rows of F (buf's d_F / d_V / d_Ibus are d_F_batch /
+        // d_V_batch / d_Ibus_batch). The fused kernel covers n_spmv slots only
+        // (cuSPARSE's SpMV, the fallback, always the descriptor's whole batch).
+        nr_spmv_fill_F(_spmv(), buf, n_bus, base.nnz_Y, dim_J,
+                       n_spmv < 0 ? n_slots : n_spmv, cs, /*store_raw=*/true, use_clean);
 
         if (n_slots > 0) {
-            fill_FP_kernel<<<
-                nr_grid_size((long long)n_slots * base.n_p, BS), BS, 0, cs>>>(
-                thrust::raw_pointer_cast(d_F_batch.data()),
-                thrust::raw_pointer_cast(d_V_batch.data()),
-                thrust::raw_pointer_cast(d_Ibus_batch.data()),
-                buf.d_Sbus,
-                thrust::raw_pointer_cast(base.d_p_buses.data()),
-                thrust::raw_pointer_cast(base.d_p_rows.data()),
-                base.n_p, n_bus, dim_J, n_slots, buf.sbus_stride);
-            fill_FQ_kernel<<<
-                nr_grid_size((long long)n_slots * base.n_q, BS), BS, 0, cs>>>(
-                thrust::raw_pointer_cast(d_F_batch.data()),
-                thrust::raw_pointer_cast(d_V_batch.data()),
-                thrust::raw_pointer_cast(d_Ibus_batch.data()),
-                buf.d_Sbus,
-                thrust::raw_pointer_cast(base.d_q_buses.data()),
-                thrust::raw_pointer_cast(base.d_q_rows.data()),
-                base.n_q, n_bus, dim_J, n_slots, buf.sbus_stride);
             // Augmented-feature contributions to the final residual (slack /
             // HVDC mismatch + VC bordered custom rows), using the converged state.
             nr_feature_mismatch(buf, n_bus, dim_J, n_slots, cs);
@@ -2066,6 +2299,72 @@ void BatchPfDriver<BatchSource>::_residual_pass(const NrIterBuffers& buf, int n_
         }
     }
     t.t_residual += timer.stop_ms();
+}
+
+// =============================================================================
+// _check_before_first_step — continuous schedule with outer loops, before a
+// round: lightsim2grid's NRAlgo::newton checks its residual before its first
+// step (after recalibrating a distributed slack's slack_absorbed from it,
+// NRSystem::calibrate_slack_absorbed), so an inner solve that starts converged
+// -- a re-solve after DistributedSlack moved the units' targets by less than
+// the tolerance, typically -- takes none. The slots starting an inner solve
+// (a live row, no iteration yet: just loaded or re-solved in place) are
+// checked the same way, and those already below tol take no step this round
+// (NrIterBuffers::d_skip_step); the residual pass after it then finds them
+// converged with 0 iterations. Without this the GPU stepped once more: about
+// the tolerance on V, enough for the loops to decide otherwise at a loose one.
+// The other slots are left alone (calibrating them would let a slot stop
+// where lightsim2grid's Newton goes on). Returns whether some slot was checked
+// (d_skip0_ then holds the flags).
+// =============================================================================
+template <typename BatchSource>
+bool BatchPfDriver<BatchSource>::_check_before_first_step(NrIterBuffers& buf, int n_cur,
+                                                          const std::vector<int>& iters,
+                                                          CudaTimer& timer, BatchTimings& t)
+{
+    int n_check = 0;
+    for (int s = 0; s < n_cur; ++s) {
+        const int c = (h_slot_row()[s] >= 0 && iters[static_cast<size_t>(s)] == 0) ? 1 : 0;
+        h_check0_[static_cast<size_t>(s)] = c;
+        n_check += c;
+    }
+    buf.d_skip_step = nullptr;
+    if (n_check == 0) return false;
+    int* d_check = thrust::raw_pointer_cast(d_check0_.data());
+    int* d_skip  = thrust::raw_pointer_cast(d_skip0_.data());
+    cuda_real_type* d_res = thrust::raw_pointer_cast(d_res0_.data());
+    CHK_CUDA_BPF(cudaMemcpyAsync(d_check, h_check0_.ptr, static_cast<size_t>(n_cur) * sizeof(int),
+                                 cudaMemcpyHostToDevice, cs));
+    // F at the current V (the residual pass's own sequence; ‖F‖∞ unused when recalibrated).
+    // With the F cache (buf bound to it), the slots nothing changed since the last
+    // residual pass (h_fclean_: every staying slot) copy their P/Q rows back instead of
+    // recomputing them, the others are computed and stored -- so afterwards every slot's
+    // rows are the cache's (d_fclean_ all 1 on return; the caller must not upload
+    // h_fclean_ again before the round's sync: this upload may still read it). The
+    // previous upload of the flags retired at the last round's sync.
+    const bool f_cache = buf.d_F_raw != nullptr && buf.d_F_clean != nullptr;
+    if (f_cache)
+        CHK_CUDA_BPF(cudaMemcpyAsync(thrust::raw_pointer_cast(d_fclean_.data()), h_fclean_.ptr,
+                                     static_cast<size_t>(n_cur) * sizeof(int),
+                                     cudaMemcpyHostToDevice, cs));
+    _residual_pass(buf, n_cur, d_res, /*c_start=*/0, nullptr, nullptr, timer, t,
+                   /*n_spmv=*/-1, /*use_clean=*/f_cache);
+    if (f_cache)   // par_nosync: stream-ordered, no host wait (thrust's par synchronises the stream)
+        thrust::fill(thrust::cuda::par_nosync.on(static_cast<cudaStream_t>(cs)),
+                     d_fclean_.begin(), d_fclean_.begin() + n_cur, 1);
+    if (buf.slack_col >= 0 && buf.n_slack > 0) {
+        calibrate_slack_absorbed_slots_kernel<cuda_real_type><<<n_cur, BS, 0, cs>>>(
+            buf.d_slack_absorbed, buf.d_F, buf.d_p_rows, buf.n_p, buf.d_slack_w, buf.slack_w_stride,
+            buf.n_slack, base.dim_J, d_check, n_cur);
+        // V did not move, so the P/Q rows are the cache's: only the feature mismatch
+        // (slack_absorbed's share), the masks and ‖F‖∞ are redone
+        _residual_pass(buf, n_cur, d_res, /*c_start=*/0, nullptr, nullptr, timer, t,
+                       /*n_spmv=*/-1, /*use_clean=*/f_cache);
+    }
+    skip_converged_slots_kernel<cuda_real_type><<<(n_cur + BS - 1) / BS, BS, 0, cs>>>(
+        d_skip, d_check, d_res, static_cast<double>(tol_), n_cur);
+    buf.d_skip_step = d_skip;
+    return true;
 }
 
 // =============================================================================
@@ -2138,7 +2437,7 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
             thrust::raw_pointer_cast(d_base_current_ex_A.data()),
             thrust::raw_pointer_cast(d_branch_limit_a1_ka.data()),
             thrust::raw_pointer_cast(d_branch_limit_a2_ka.data()),
-            trip.d_start, trip.d_count, trip.d_branch_flat,
+            trip,
             n_bus, n_branches_, n_lines_,
             c_start, n_slots, violation_capacity_,
             d_result_map, d_slot_active,
@@ -2291,6 +2590,10 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
             gen_p_ns_gen_,
             gen_p_ns_sto_ > 0 ? thrust::raw_pointer_cast(d_gp_no_share_sto.data()) : nullptr,
             gen_p_ns_sto_,
+            gen_p_rw_gen_n_ > 0 ? thrust::raw_pointer_cast(d_gp_rw_gen_col.data()) : nullptr, gen_p_rw_gen_n_,
+            gen_p_rw_gen_n_ > 0 ? thrust::raw_pointer_cast(d_gp_rw_gen.data()) : nullptr, gen_p_rw_gen_stride_,
+            gen_p_rw_sto_n_ > 0 ? thrust::raw_pointer_cast(d_gp_rw_sto_col.data()) : nullptr, gen_p_rw_sto_n_,
+            gen_p_rw_sto_n_ > 0 ? thrust::raw_pointer_cast(d_gp_rw_sto.data()) : nullptr, gen_p_rw_sto_stride_,
             gen_p_sn_mva_, gen_p_tol_mw_,
             n_bus, nnz_Y,
             c_start, n_slots, gen_p_capacity_,
@@ -2390,7 +2693,7 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
 // _build_spmv — the block-diagonal Ybus·V SpMV over the first n_slots slots
 // into `sp`: its handle is created once (bound to cs), its descriptors are
 // replaced. A prefix of the block-diagonal skeleton is a valid CSR as is, so
-// the continuous tail's SpMV is this one over its n_groups * G slots.
+// the continuous tail's SpMV is this one over its first slots.
 // =============================================================================
 template <typename BatchSource>
 void BatchPfDriver<BatchSource>::_build_spmv(CuSpMV& sp, int n_slots)
@@ -2437,26 +2740,27 @@ void BatchPfDriver<BatchSource>::_build_spmv(CuSpMV& sp, int n_slots)
 }
 
 // =============================================================================
-// _tail_solve — the continuous tail's linear solve over n_groups groups: the
-// handle analysed for tail_group_size_ matrices (built on first use, rebuilt
-// when the group size changed), on the driver's own J / F / dx buffers and
-// with the forward's cuDSS configuration. The own LU builds nothing: the
-// forward's solver runs on its first n_groups * G matrices (TailSolve::prefix).
+// _tail_solve — the continuous tail's linear solve over its first n_slots
+// slots. cuDSS: n_slots / group_size groups on the handle analysed for
+// group_size matrices (built on first use, rebuilt when the group size
+// changed), on the driver's own J / F / dx buffers and with the forward's
+// cuDSS configuration. The own LU builds nothing: the forward's solver runs on
+// its first n_slots matrices (TailSolve::prefix, one "group" of n_slots).
 // =============================================================================
 template <typename BatchSource>
-TailSolve BatchPfDriver<BatchSource>::_tail_solve(int n_groups)
+TailSolve BatchPfDriver<BatchSource>::_tail_solve(const TailPlan& plan, int n_slots)
 {
-    const int G = tail_group_size_;
-    if (linear_solver_.has_active_prefix()) {
+    if (plan.prefix) {
         TailSolve ts;
         ts.solver   = &linear_solver_;
-        ts.G        = G;
-        ts.n_groups = n_groups;
+        ts.G        = 1;
+        ts.n_groups = n_slots;
         ts.dim_J    = base.dim_J;
         ts.nnz_J    = base.nnz_J;
         ts.prefix   = true;
         return ts;
     }
+    const int G = plan.step;
     if (!tail_solver_ || tail_solver_G_ != G) {
         tail_solver_.reset();
         tail_solver_ = std::make_unique<CudssBatchSolver>();
@@ -2468,13 +2772,13 @@ TailSolve BatchPfDriver<BatchSource>::_tail_solve(int n_groups)
             thrust::raw_pointer_cast(d_F_batch.data()),
             thrust::raw_pointer_cast(d_dx_batch.data()),
             cs, reordering_alg_, matching_alg_, pivot_epsilon_alg_, ir_n_steps_,
-            _solver_perm(), linear_solver_kind_);
+            _solver_perm(), linear_solver_kind_, &own_lu_cfg_, &diag_cfg_);
         tail_solver_G_ = G;
     }
     TailSolve ts;
     ts.solver   = tail_solver_.get();
     ts.G        = G;
-    ts.n_groups = n_groups;
+    ts.n_groups = n_slots / G;
     ts.dim_J    = base.dim_J;
     ts.nnz_J    = base.nnz_J;
     return ts;
@@ -2583,7 +2887,10 @@ void BatchPfDriver<BatchSource>::_compact_tail(int n_keep, int n_cur, std::vecto
             launch_move_slot_rows(raw(d_sc_b_target_), w, M, cs);
             launch_move_slot_rows(raw(d_sc_on_), w, M, cs);
         }
-        for (int i = 0; i < n; ++i) outer_hook_->move(from[i], to[i]);
+        if (auto* dev = dynamic_cast<outer::DeviceOuterHook*>(outer_hook_))   // one launch per pool
+            dev->move_slots(M.n, M.d_from, M.d_to, M.h_from, M.h_to);
+        else
+            for (int i = 0; i < n; ++i) outer_hook_->move(from[i], to[i]);
     }
     CHK_CUDA_BPF(cudaGetLastError());
     _upload_sched();   // the new slot table
@@ -2706,14 +3013,15 @@ void BatchPfDriver<BatchSource>::_oa_load(const SlotLoadView& L)
 // Rows are loaded in active order into the freed slots in increasing slot
 // order, so a row's trajectory depends on that row alone. A loaded row always
 // runs at least k iterations (it is first checked after its first round).
-// The tail (tail_max_groups_ > 0, PolicyRefactorEvery): once the queue is
-// empty and the live rows fit in tail_max_groups_ groups of G =
-// tail_group_size_ slots, they are moved into the first n_cur = G * groups
-// slots (_compact_tail) and every later round runs on those slots only (the
-// Newton kernels, the prefix SpMV, the residual pass, the evictions), its
-// linear solve on the G-matrix handle cycled over the groups (TailSolve) --
-// with the own LU, on the forward's solver restricted to its first n_cur
-// matrices. n_cur only shrinks: the live rows only leave. A moved row's
+// The tail (tail_, PolicyRefactorEvery; contingency/tail_config.hpp): once the
+// queue is empty and tail_slots gives a slot count n_cur below the current
+// one -- cuDSS: whole groups of group_size slots, at most nb_groups of them;
+// own LU: S - f, S - f - k, ... then 1 --, the live rows are moved into the
+// first n_cur slots (_compact_tail) and every later round runs on those slots
+// only (the Newton kernels, the prefix SpMV, the residual pass, the
+// evictions), its linear solve on the group_size-matrix handle cycled over the
+// groups (TailSolve) -- with the own LU, on the forward's solver restricted to
+// its first n_cur matrices. n_cur only shrinks: the live rows only leave. A moved row's
 // trajectory is its own up to rounding (another handle factorizes it; with
 // the own LU, ~1e-14 on case118 from the prefix SpMV).
 // =============================================================================
@@ -2728,6 +3036,11 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
     const int nnz_J  = base.nnz_J;
     const int* d_result_map = source_.d_result_map();
     outer::OuterHook* hook = outer_hook_;
+    // outer_loops_backend='device': the batched entry points (docs/outer_loops_on_device.md, M3)
+    outer::DeviceOuterHook* dev_hook = dynamic_cast<outer::DeviceOuterHook*>(hook);
+    if (dev_hook != nullptr && !std::is_same<cuda_real_type, double>::value)
+        throw std::runtime_error("outer_loops_backend='device' needs an FP64 build");
+    if (dev_hook != nullptr) dev_hook->set_stream(static_cast<cudaStream_t>(cs));
 
     CudaTimer timer(cs);
     std::vector<int> iters(static_cast<size_t>(S), 0);
@@ -2736,43 +3049,81 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
     long long useful = 0;     // row-iterations spent on real rows
     long long run    = 0;     // slot-iterations run (n_cur per round)
 
-    // the tail: the slots the rounds run on (S, then G * groups), its solve
-    const int G = tail_group_size_;
-    const bool tail_ok = tail_max_groups_ > 0 && G >= 1 && G < S
-                         && std::holds_alternative<PolicyRefactorEvery>(policy_);
+    // the tail: the slots the rounds run on (S, then tail_slots' counts), its solve
+    const TailPlan tail_plan = make_tail_plan(tail_, linear_solver_.has_active_prefix(),
+                                              std::holds_alternative<PolicyRefactorEvery>(policy_), S);
+    tail_applied_ = TailApplied{};
+    tail_applied_.valid   = true;
+    tail_applied_.solver  = tail_plan.prefix ? "own_lu" : "cudss";
+    tail_applied_.on      = tail_plan.on;
+    tail_applied_.reason  = tail_plan.reason;
+    tail_applied_.n_slots = S;
+    if (tail_plan.prefix) {
+        tail_applied_.decrease_start_free_slots = tail_.own_lu.decrease_start_free_slots;
+        tail_applied_.decrease_step_size        = tail_.own_lu.decrease_step_size;
+    } else {
+        tail_applied_.group_size = tail_.cudss.group_size;
+        tail_applied_.nb_groups  = tail_plan.nb_groups;
+    }
     int       n_cur   = S;
     bool      in_tail = false;
     TailSolve tail;
     std::chrono::steady_clock::time_point t_tail_start;   // its first compaction
     spmv_live_ = nullptr;
+    // F once per round (NrIterBuffers::d_F_raw): the slots whose F the residual
+    // pass computed at their current state. Cleared for a slot loaded, re-solved
+    // by the outer loops or moved by the tail between that pass and the next round.
+    const bool f_cache = !d_F_raw_.empty();
+    auto set_clean = [&](int from, int to, int v) {
+        if (f_cache) std::fill(h_fclean_.ptr + from, h_fclean_.ptr + to, v);
+    };
+    auto bind_f_cache = [&](NrIterBuffers& b) {
+        if (!f_cache) return;
+        b.d_F_raw   = thrust::raw_pointer_cast(d_F_raw_.data());
+        b.d_F_clean = thrust::raw_pointer_cast(d_fclean_.data());
+    };
+    set_clean(0, S, 0);
     // Once the queue is empty: shrink the rounds to the groups the live rows
     // fit in, when there are few enough of them and that is fewer slots.
     // (the groups to shrink to, 0 = no shrink)
-    auto tail_groups = [&](int n_live) {
-        if (!tail_ok || q < n_active_ || n_live <= 0) return 0;
-        const int groups = (n_live + G - 1) / G;
-        return (groups > tail_max_groups_ || groups * G >= n_cur) ? 0 : groups;
+    // the queue: the active rows in order, or the feed's (RowFeed)
+    RowFeed* feed = row_feed_;
+    auto next_row = [&]() { return feed != nullptr ? feed->next() : (q < n_active_ ? q++ : -1); };
+    auto more_rows = [&]() { return feed != nullptr ? feed->more() : q < n_active_; };
+    // (the slot count to shrink to, 0 = no shrink)
+    auto tail_target = [&](int n_live) {
+        if (more_rows()) return 0;
+        return tail_slots(tail_plan, n_cur, n_live);
     };
     auto enter_tail = [&](int n_live) {
-        const int groups = tail_groups(n_live);
-        if (groups == 0) return;
+        const int n_new = tail_target(n_live);
+        if (n_new == 0) return;
         const auto t_c0 = std::chrono::steady_clock::now();
-        if (!in_tail) t_tail_start = t_c0;
-        _compact_tail(groups * G, n_cur, iters, t);
-        n_cur = groups * G;
-        if (!spmv_tail_) spmv_tail_ = std::make_unique<CuSpMV>();
-        if (spmv_tail_n_ != n_cur) {
-            _build_spmv(*spmv_tail_, n_cur);
-            spmv_tail_n_ = n_cur;
+        if (!in_tail) {
+            t_tail_start = t_c0;
+            tail_applied_.entered_slots = n_new;
+            tail_applied_.entered_live  = n_live;
         }
-        spmv_live_ = spmv_tail_.get();
-        tail       = _tail_solve(groups);
+        tail_applied_.last_slots = n_new;
+        _compact_tail(n_new, n_cur, iters, t);
+        set_clean(0, S, 0);   // rows moved: every slot's F is recomputed
+        n_cur = n_new;
+        if (!base.fused_F_ok) {   // the fused kernel takes its slot count as is
+            if (!spmv_tail_) spmv_tail_ = std::make_unique<CuSpMV>();
+            if (spmv_tail_n_ != n_cur) {
+                _build_spmv(*spmv_tail_, n_cur);
+                spmv_tail_n_ = n_cur;
+            }
+            spmv_live_ = spmv_tail_.get();
+        }
+        tail       = _tail_solve(tail_plan, n_cur);
         in_tail    = true;
         t.t_tail_compact += TimingEntry{0., ms_since(t_c0)};
     };
 
     oa_.ready = false;
     if (hook != nullptr) {
+        g2g_nvtx::Range nv("oc_begin");
         const auto t_l0 = std::chrono::steady_clock::now();
         _oc_setup();
         if (keep_outer_adjoint_) _oa_alloc();
@@ -2830,7 +3181,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
     _wait_sched_upload();
     int n_live = 0;
     for (int s = 0; s < S; ++s) {
-        const int row = q < n_active_ ? q++ : -1;
+        const int row = next_row();
         h_load_slot()[s] = s;
         h_load_row()[s]  = row;
         h_evict()[s]     = -1;
@@ -2847,26 +3198,47 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
     _load(_load_view(S, -1, n_live), timer, t);
     if (hook != nullptr) {
         const auto t_l0 = std::chrono::steady_clock::now();
-        std::vector<int> all(static_cast<size_t>(S));
+        g2g_nvtx::push("oc_load");
+        std::vector<int> all(static_cast<size_t>(S)), all_rows(static_cast<size_t>(S));
         for (int s = 0; s < S; ++s) {
             all[static_cast<size_t>(s)] = s;
             const int a = h_slot_row()[s];
-            hook->load(s, a >= 0 ? _orig_row(a) : -1);
+            all_rows[static_cast<size_t>(s)] = a >= 0 ? _orig_row(a) : -1;
+            if (dev_hook == nullptr) hook->load(s, all_rows[static_cast<size_t>(s)]);
         }
+        if (dev_hook != nullptr) {
+            const long long before = dev_hook->n_host_loads();
+            dev_hook->load_rows(all, all_rows);
+            t.n_oc_host_loads += dev_hook->n_host_loads() - before;
+        } else {
+            t.n_oc_host_loads += S;
+        }
+        g2g_nvtx::pop();
         const auto t_c0 = std::chrono::steady_clock::now();
         t.t_oc_load += TimingEntry{0., std::chrono::duration<double, std::milli>(t_c0 - t_l0).count()};
+        g2g_nvtx::push("oc_controls");
         _oc_write_controls(all, /*reload_sbus=*/false);
+        g2g_nvtx::pop();
         t.t_oc_controls += TimingEntry{0., ms_since(t_c0)};
     }
     enter_tail(n_live);   // fewer rows than slots: the queue is empty already
     NrIterBuffers buf = _bound_nr_buffers(_table_view(-1));
+    bind_f_cache(buf);
 
     std::vector<int> reenter, conv, loaded;
     std::vector<RowStatus> leave_st(static_cast<size_t>(S));
     std::vector<double> gbuf;
     while (n_live > 0) {
+        g2g_nvtx::Range nv_round(in_tail ? "round (tail)" : "round");
         rec_n_cur  = n_cur;
         rec_n_live = n_live;
+        // the check leaves every slot's flag at 1 on the device (its passes stored or
+        // copied every slot's F) and may still be reading h_fclean_: no upload then
+        const bool checked0 = hook != nullptr && _check_before_first_step(buf, n_cur, iters, timer, t);
+        if (f_cache && !checked0)   // (the previous upload retired at the last round's sync)
+            CHK_CUDA_BPF(cudaMemcpyAsync(thrust::raw_pointer_cast(d_fclean_.data()), h_fclean_.ptr,
+                                         static_cast<size_t>(n_cur) * sizeof(int),
+                                         cudaMemcpyHostToDevice, cs));
         std::visit([&](auto& policy) {
             run_nr_loop(
                 policy, linear_solver_, _spmv(), buf,
@@ -2888,7 +3260,13 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         CHK_CUDA_BPF(cudaMemcpyAsync(h_slot_res_.ptr, thrust::raw_pointer_cast(d_slot_res_.data()),
                                      static_cast<size_t>(n_cur) * sizeof(cuda_real_type),
                                      cudaMemcpyDeviceToHost, cs));
+        if (checked0)
+            CHK_CUDA_BPF(cudaMemcpyAsync(h_skip0_.ptr, thrust::raw_pointer_cast(d_skip0_.data()),
+                                         static_cast<size_t>(n_cur) * sizeof(int),
+                                         cudaMemcpyDeviceToHost, cs));
+        buf.d_skip_step = nullptr;
         cs.synchronize();   // also retires the previous H->D of the staging block
+        set_clean(0, n_cur, 1);   // the residual pass stored every slot's F
         const auto t_sched1 = std::chrono::steady_clock::now();
         t.t_sched_res_sync += TimingEntry{0., std::chrono::duration<double, std::milli>(t_sched1 - t_sched0).count()};
 
@@ -2899,9 +3277,14 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             h_evict()[s] = -1;
             const int a = h_slot_row()[s];
             if (a < 0) continue;
-            iters[static_cast<size_t>(s)] += k;
-            useful += k;
             const double r = static_cast<double>(h_slot_res_[static_cast<size_t>(s)]);
+            // a slot converged before its first step took none (its V did not
+            // move, so the round's residual is the check's: below tol)
+            const bool no_step = checked0 && s < n_cur && h_skip0_[static_cast<size_t>(s)] != 0 && r < tol_;
+            if (!no_step) {
+                iters[static_cast<size_t>(s)] += k;
+                useful += k;
+            }
             RowStatus st;
             if (!std::isfinite(r))                          st = RowStatus::Diverged;
             else if (r < tol_)                              st = RowStatus::Converged;
@@ -2917,12 +3300,60 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             const outer::Layout& Lo = hook->layout();
             const int n_watch = static_cast<int>(Lo.watch_bus.size());
             const auto t_g0 = std::chrono::steady_clock::now();
-            _oc_gather(conv, buf);
+            g2g_nvtx::push("oc_gather");
+            _oc_gather(conv, buf, /*download=*/dev_hook == nullptr);
+            g2g_nvtx::pop();
             const auto t_g1 = std::chrono::steady_clock::now();
+            g2g_nvtx::push("oc_decide");
             t.t_oc_gather += TimingEntry{0., std::chrono::duration<double, std::milli>(t_g1 - t_g0).count()};
             gbuf.resize(static_cast<size_t>(oc_stride_));
             size_t ci = 0;
-            for (int s = 0; s < S; ++s) {
+            if (dev_hook != nullptr) {
+                // every leaving slot decided in one launch, on the gathered rows the device holds
+                std::vector<int> ls, lc, ln, li, lg, lr;
+                int gi = 0;
+                for (int s = 0; s < S; ++s) {
+                    if (h_evict()[s] < 0) continue;
+                    lr.push_back(_orig_row(h_evict()[s]));
+                    const RowStatus st = leave_st[static_cast<size_t>(s)];
+                    const bool converged = st == RowStatus::Converged;
+                    ls.push_back(s); lc.push_back(converged ? 1 : 0); ln.push_back(iters[static_cast<size_t>(s)]);
+                    li.push_back(static_cast<int>(st)); lg.push_back(converged ? gi++ : -1);
+                }
+                const int nd = static_cast<int>(ls.size());
+                std::vector<int> pack;
+                for (auto* v : {&ls, &lc, &ln, &li, &lg}) pack.insert(pack.end(), v->begin(), v->end());
+                // (persistent buffers: an allocation per round would sync the device)
+                upload_h2d_grow(d_oc_dec_in_, pack.data(), pack.size(), cs);
+                if (d_oc_dec_out_.size() < 2 * static_cast<size_t>(std::max(nd, 1)))
+                    d_oc_dec_out_.resize(2 * static_cast<size_t>(std::max(nd, 1)));
+                int* p = thrust::raw_pointer_cast(d_oc_dec_in_.data());
+                int* q = thrust::raw_pointer_cast(d_oc_dec_out_.data());
+                dev_hook->decide(nd, p, p + nd, p + 2 * nd, p + 3 * nd, p + 4 * nd,
+                                 device_model_f64(thrust::raw_pointer_cast(d_oc_gather_.data())),
+                                 oc_stride_, q, q + nd, static_cast<cudaStream_t>(cs));
+                std::vector<int> out(2 * static_cast<size_t>(nd));
+                if (nd > 0)
+                    CHK_CUDA_BPF(cudaMemcpyAsync(out.data(), q, out.size() * sizeof(int), cudaMemcpyDeviceToHost, cs));
+                cs.synchronize();
+                // the points other rows resume from, read off the finished slots before they are reused
+                dev_hook->export_points(nd, ls.data(), lr.data(), out.data(), out.data() + nd, lg.data(),
+                                        device_model_f64(thrust::raw_pointer_cast(d_oc_gather_.data())),
+                                        oc_stride_);
+                for (int i = 0; i < nd; ++i) {
+                    const int s = ls[static_cast<size_t>(i)];
+                    const int next = out[static_cast<size_t>(i)], status = out[static_cast<size_t>(nd + i)];
+                    if (next == 2) throw std::runtime_error(outer::device_outer_error(s, status));
+                    if (next == 0) {
+                        h_evict()[s] = -1;          // the row stays in its slot
+                        iters[static_cast<size_t>(s)] = 0;
+                        reenter.push_back(s);
+                    } else {
+                        leave_st[static_cast<size_t>(s)] = static_cast<RowStatus>(status);
+                    }
+                }
+            }
+            for (int s = 0; dev_hook == nullptr && s < S; ++s) {
                 if (h_evict()[s] < 0) continue;
                 const RowStatus st = leave_st[static_cast<size_t>(s)];
                 const bool converged = st == RowStatus::Converged;
@@ -2956,6 +3387,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
                     leave_st[static_cast<size_t>(s)] = static_cast<RowStatus>(final_status);
                 }
             }
+            g2g_nvtx::pop();
             t.t_oc_decide += TimingEntry{0., std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_g1).count()};
         }
@@ -2972,7 +3404,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         if (n_leave > 0) {
             for (int s = 0; s < S; ++s) {
                 if (h_evict()[s] < 0) continue;
-                const int row = q < n_active_ ? q++ : -1;
+                const int row = next_row();
                 h_slot_row()[s] = row;
                 iters[static_cast<size_t>(s)] = 0;
                 if (row < 0) continue;
@@ -2988,8 +3420,8 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             // and stops running the others: only an empty slot it leaves below n_keep
             // is iterated as it stands and needs the base case.
             if (n_live > 0) {
-                const int groups = tail_groups(n_live);
-                const int n_keep = groups > 0 ? groups * G : n_cur;
+                const int n_tail = tail_target(n_live);
+                const int n_keep = n_tail > 0 ? n_tail : n_cur;
                 int n_moved_in = 0;
                 for (int s = n_keep; s < n_cur; ++s) n_moved_in += h_slot_row()[s] >= 0;
                 for (int s = 0; s < n_cur; ++s) {
@@ -3013,8 +3445,11 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         }
         t.t_schedule += TimingEntry{0., std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_sched0).count()};
+        for (int s : reenter) set_clean(s, s + 1, 0);
+        for (int s : loaded)  set_clean(s, s + 1, 0);
         if (!reenter.empty()) {
             const auto t_c0 = std::chrono::steady_clock::now();
+            g2g_nvtx::Range nv("oc_controls (re-solve)");
             _oc_write_controls(reenter, /*reload_sbus=*/true);
             t.t_oc_controls += TimingEntry{0., std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_c0).count()};
@@ -3049,6 +3484,40 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
                 thrust::raw_pointer_cast(d_Ybus_values_batch.data()), base.sc_static(), _sc_slots(),
                 d_evict(), base.nnz_Y, n_cur);
 
+        // ---- a feed: what the leaving rows release, into the empty slots ----------
+        // (the running width's: a slot the queue left empty, a phantom; the tail waits for
+        // the feed, so the width is the full batch while it may produce rows)
+        if (feed != nullptr) {
+            std::vector<int> left;
+            for (int s = 0; s < S; ++s)
+                if (h_evict()[s] >= 0) left.push_back(h_evict()[s]);
+            feed->finished(left, cs);   // reads this round's stored results: synchronizes cs
+            bool topped = false;
+            for (int s = 0; s < n_cur; ++s) {
+                if (h_slot_row()[s] >= 0) continue;
+                const int row = feed->next();
+                if (row < 0) break;
+                h_slot_row()[s] = row;
+                iters[static_cast<size_t>(s)] = 0;
+                set_clean(s, s + 1, 0);   // a new row: the stored F is the previous row's
+                ++n_live;
+                topped = true;
+                int i = 0;
+                while (i < n_load && h_load_slot()[i] != s) ++i;
+                if (i < n_load) {          // a base load of this round: the row instead
+                    h_load_row()[i] = row;
+                    --t.n_base_loads;
+                } else {
+                    h_load_slot()[n_load] = s;
+                    h_load_row()[n_load]  = row;
+                    ++n_load;
+                    loaded.push_back(s);
+                }
+                ++n_load_real;
+            }
+            if (topped) _upload_sched();
+        }
+
         // ---- refill the freed slots ---------------------------------------
         if (n_live == 0) {        // everything left; no round follows
             push_round(n_leave, static_cast<int>(reenter.size()), n_load_real);
@@ -3057,18 +3526,31 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         if (n_load > 0) _load(_load_view(n_load, -1, n_load_real), timer, t);
         if (hook != nullptr && n_load > 0) {
             const auto t_l0 = std::chrono::steady_clock::now();
+            g2g_nvtx::push("oc_load");
+            std::vector<int> loaded_rows;
             for (int s : loaded) {
                 const int a = h_slot_row()[s];
-                hook->load(s, a >= 0 ? _orig_row(a) : -1);
+                loaded_rows.push_back(a >= 0 ? _orig_row(a) : -1);
+                if (dev_hook == nullptr) hook->load(s, loaded_rows.back());
             }
+            if (dev_hook != nullptr) {
+                const long long before = dev_hook->n_host_loads();
+                dev_hook->load_rows(loaded, loaded_rows);
+                t.n_oc_host_loads += dev_hook->n_host_loads() - before;
+            } else {
+                t.n_oc_host_loads += static_cast<long long>(loaded.size());
+            }
+            g2g_nvtx::pop();
             const auto t_c0 = std::chrono::steady_clock::now();
             t.t_oc_load += TimingEntry{0., std::chrono::duration<double, std::milli>(t_c0 - t_l0).count()};
+            g2g_nvtx::Range nv("oc_controls");
             _oc_write_controls(loaded, /*reload_sbus=*/false);
             t.t_oc_controls += TimingEntry{0., std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_c0).count()};
         }
         enter_tail(n_live);
         buf = _bound_nr_buffers(_table_view(-1));
+        bind_f_cache(buf);
         push_round(n_leave, static_cast<int>(reenter.size()), n_load_real);
     }
     {
@@ -3076,6 +3558,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         const auto span_ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
         t.t_main_phase_wall_ms = span_ms(t_rounds_start, in_tail ? t_tail_start : t_rounds_end);
         t.t_tail_phase_wall_ms = in_tail ? span_ms(t_tail_start, t_rounds_end) : 0.;
+        tail_applied_.rounds   = static_cast<int>(t.n_tail_rounds);
     }
     spmv_live_ = nullptr;
 
@@ -3152,16 +3635,18 @@ void BatchPfDriver<BatchSource>::_solve_chunk(
     }, policy_);
 
     // -------------------------------------------------------------------------
-    // ④  Post-loop: final SpMV + fill_F + per-element ‖F‖∞
+    // ④  Post-loop: final SpMV + fill_F + per-element ‖F‖∞ (the SpMV over the
+    //     whole padded batch when ④b refills J there)
     // -------------------------------------------------------------------------
     _residual_pass(buf, actual_batch, thrust::raw_pointer_cast(d_residuals.data()),
-                   c_start, source_.d_result_map(), /*d_slot_active=*/nullptr, timer, t);
+                   c_start, source_.d_result_map(), /*d_slot_active=*/nullptr, timer, t,
+                   /*n_spmv=*/keep_final_jacobian_ ? batch_size_ : actual_batch);
 
     // -------------------------------------------------------------------------
     // ④b Converged Jacobian (opt-in, differentiable wrapper): the loop left
     //     J(V_{nb_iter-1}) in d_J_values_batch; refill it at V_final using the
     //     SpMV output of step ④ (d_Ibus_batch = Ybus · V_final for the whole
-    //     padded batch). Same fill sequence as the loop -- one definition
+    //     padded batch, phantom slots included). Same fill sequence as the loop -- one definition
     //     (nr_fill_J_at_current_V). Must run BEFORE step ⑤'s NaN masking of
     //     d_V_batch. The forward factors are untouched (cuDSS keeps them in
     //     its own data object); the batched adjoint reads the values later.
@@ -3359,7 +3844,7 @@ void BatchPfDriver<BatchSource>::_prepare_adjoint()
         thrust::raw_pointer_cast(A.d_rhs.data()),
         thrust::raw_pointer_cast(A.d_sol.data()),
         cs, reordering_alg_, matching_alg_, pivot_epsilon_alg_, ir_n_steps_,
-        _solver_perm(), linear_solver_kind_);  // symmetric: valid for J^T too
+        _solver_perm(), linear_solver_kind_, &own_lu_cfg_, &diag_cfg_);  // symmetric: valid for J^T too
     A.n_analysis = 1;
     cs.synchronize();
     A.t_build_ms = bpf_ms_since(t_build_start);
@@ -3394,8 +3879,6 @@ void BatchPfDriver<BatchSource>::_prepare_gen_v_adjoint(const std::vector<char>&
             }
         }
     upload_h2d(A.d_Ybus_T_pos, h_pos.data(), h_pos.size(), cs);
-    upload_h2d(A.d_p_row_of_bus, base.h_p_row_of_bus.data(), base.h_p_row_of_bus.size(), cs);
-    upload_h2d(A.d_q_row_of_bus, base.h_q_row_of_bus.data(), base.h_q_row_of_bus.size(), cs);
     upload_h2d(A.d_is_vm_fixed_bus, is_vm_fixed_bus.data(), is_vm_fixed_bus.size(), cs);
     A.d_gvm.resize(static_cast<size_t>(batch_size_) * n_bus);
     A.d_gvm_full.resize(static_cast<size_t>(n_contingencies) * n_bus);
@@ -3542,7 +4025,9 @@ void BatchPfDriver<BatchSource>::_solve_JT_rebuilt(const cuda_real_type*    d_rh
 
         // ③
         if (!reuse) {
-            spmv_batch.spmv();
+            // Ibus = Ybus · V as the forward computes it (the fused kernel, which also
+            // rewrites the slots' F: unused here; cuSPARSE without it)
+            nr_spmv_fill_F(spmv_batch, buf, n_bus, nnz_Y, dim_J, S, cs);
             nr_fill_J_at_current_V(buf, n_bus, dim_J, nnz_Y, nnz_J, S, cs);
             CHK_CUDA_BPF(cudaGetLastError());
         }
@@ -3587,8 +4072,8 @@ void BatchPfDriver<BatchSource>::_solve_JT_rebuilt(const cuda_real_type*    d_rh
                 thrust::raw_pointer_cast(base.d_Ybus_outer.data()),
                 thrust::raw_pointer_cast(base.d_Ybus_inner.data()),
                 thrust::raw_pointer_cast(A.d_Ybus_T_pos.data()),
-                thrust::raw_pointer_cast(A.d_p_row_of_bus.data()),
-                thrust::raw_pointer_cast(A.d_q_row_of_bus.data()),
+                thrust::raw_pointer_cast(base.d_p_row_of_bus.data()),
+                thrust::raw_pointer_cast(base.d_q_row_of_bus.data()),
                 thrust::raw_pointer_cast(A.d_is_vm_fixed_bus.data()),
                 n_bus, nnz_Y, dim_J, n);
             CHK_CUDA_BPF(cudaGetLastError());
@@ -3720,8 +4205,8 @@ void BatchPfDriver<BatchSource>::solve_JT_batch(
             thrust::raw_pointer_cast(base.d_Ybus_outer.data()),
             thrust::raw_pointer_cast(base.d_Ybus_inner.data()),
             thrust::raw_pointer_cast(A.d_Ybus_T_pos.data()),
-            thrust::raw_pointer_cast(A.d_p_row_of_bus.data()),
-            thrust::raw_pointer_cast(A.d_q_row_of_bus.data()),
+            thrust::raw_pointer_cast(base.d_p_row_of_bus.data()),
+            thrust::raw_pointer_cast(base.d_q_row_of_bus.data()),
             thrust::raw_pointer_cast(A.d_is_vm_fixed_bus.data()),
             n_bus, nnz_Y, dim_J, n_active_);
         CHK_CUDA_BPF(cudaGetLastError());

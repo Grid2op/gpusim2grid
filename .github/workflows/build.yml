@@ -14,7 +14,8 @@
 # 1.3.1, instead of the latest: a change on gpusim2grid's side that needs a newer
 # lightsim2grid shows up there (and the minimum is raised), not on a user's
 # machine. That leg also requires every optional lightsim2grid feature the bridge
-# detects at compile time (`have_ls2g_*`), since a lost one only skips tests.
+# detects at compile time (`have_ls2g_*`), since a lost one only skips tests --
+# except the ones listed in LS2G_FEATURES_ABOVE_MIN, which need a newer lightsim2grid.
 #
 # No GPU is needed to *build*. The pytest step then runs on that GPU-less
 # machine: every test marked `requires_gpu` (conftest.py) is skipped, but all
@@ -48,8 +49,18 @@ defaults:
 
 env:
   VENV: /opt/venv
+  # The Python of every leg, and of the wheel the gpu-tests job runs: keep in sync
+  # with PY in ci/modal/gpu_tests.py (Modal takes 3.11 or newer).
+  PYTHON_VERSION: "3.12"
   # Keep in sync with pyproject.toml's lightsim2grid requirement.
   LS2G_MIN: "1.3.1"
+  # The optional bridge features (`have_ls2g_*`) that need a lightsim2grid NEWER than
+  # LS2G_MIN: the ls2g=min leg does not require them (their tests skip there). Space
+  # separated. Drop a flag once LS2G_MIN is raised to a release that has it -- that leg
+  # then fails if the flag is still listed and present.
+  #   have_ls2g_branch_params: ScenarioSweep's per-row branch parameters and slack
+  #     weights (lightsim2grid PR #303, unreleased)
+  LS2G_FEATURES_ABOVE_MIN: "have_ls2g_branch_params"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -58,8 +69,8 @@ jobs:
   build:
     name: build (CUDA ${{ matrix.cuda }}, ${{ matrix.precision }}, lightsim2grid ${{ matrix.ls2g }})
     runs-on: ubuntu-latest
-    # Both images are ubuntu22.04 (Python 3.10): the CUDA 13 / FP64 wheel is
-    # installed on Modal next to that Python.
+    # Both images are ubuntu22.04, whose own Python is 3.10: uv installs
+    # PYTHON_VERSION, the one the CUDA 13 / FP64 wheel meets on Modal.
     container: ${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -92,14 +103,15 @@ jobs:
             precision_env: CUDA_REAL_FLOAT
             expect_fp32: "True"
           - ls2g: min
-            # every optional bridge feature 1.3.1 provides must be compiled in
+            # every optional bridge feature LS2G_MIN provides must be compiled in (the
+            # ones listed in LS2G_FEATURES_ABOVE_MIN must not: they need a newer one)
             require_ls2g_features: "1"
     steps:
       - name: Install system packages
         run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            python3-pip python3-venv python3-dev git build-essential
+            python3-pip git build-essential
 
       - uses: actions/checkout@v4
 
@@ -113,7 +125,9 @@ jobs:
           else
             LS2G_REQ="lightsim2grid>=$LS2G_MIN"
           fi
-          python3 -m venv "$VENV"
+          python3 -m pip install -q uv
+          # uv's own Python ships its headers; --seed puts pip in the environment.
+          python3 -m uv venv --managed-python --python "$PYTHON_VERSION" --seed "$VENV"
           . "$VENV/bin/activate"
           pip install -q -U pip
           # cmake from PyPI: ubuntu22.04's 3.22 predates CUDA 13.
@@ -173,8 +187,14 @@ jobs:
           for k, v in sorted(flags.items()):
               print(f"  {k} = {v}")
           if os.environ.get("REQUIRE_LS2G_FEATURES"):
-              missing = [k for k, v in flags.items() if not v]
+              above_min = set(os.environ.get("LS2G_FEATURES_ABOVE_MIN", "").split())
+              unknown = sorted(above_min - set(flags))
+              assert not unknown, f"LS2G_FEATURES_ABOVE_MIN names no such flag: {unknown}"
+              missing = [k for k, v in flags.items() if not v and k not in above_min]
               assert not missing, f"lightsim2grid features not compiled in: {missing}"
+              stale = sorted(k for k in above_min if flags[k])
+              assert not stale, (f"{stale} compiled in against lightsim2grid {lightsim2grid.__version__}: "
+                                 "drop them from LS2G_FEATURES_ABOVE_MIN")
           EOF
 
       - name: Run tests (GPU tests skip)
@@ -249,7 +269,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install Modal
         run: pip install -q modal

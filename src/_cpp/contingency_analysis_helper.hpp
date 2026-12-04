@@ -36,6 +36,7 @@
 #include "Eigen/Core"
 #include "Eigen/SparseCore"
 
+#include <complex>
 #include <utility>
 #include <vector>
 #include <tuple>
@@ -74,6 +75,18 @@ struct Triplet {
     double delta_re;   // real-part delta  (always double on the host side)
     double delta_im;   // imag-part delta
     int    k = -1;     // CSR flat index; -1 until resolve_indices() fills it
+};
+
+// A branch of a row with its own pi block and ends (Contingency::own_branches): its
+// admittances y11 y12 y21 y22 there, its (from, to) solver buses (-1: Kron-reduced end)
+// and the current base of each side in A (the nominal voltage of the bus the side sits on).
+struct RowBranchBlock {
+    int branch = -1;
+    int from = -1;
+    int to = -1;
+    std::complex<double> y[4];
+    double base_or_A = 0.;
+    double base_ex_A = 0.;
 };
 
 // ---------------------------------------------------------------------------
@@ -157,6 +170,25 @@ struct Contingency {
     // is a second, independent index space from Triplet::k (CSR flat index
     // into Ybus) — no interaction with resolve_indices()/build_flat_patches().
     std::vector<int> tripped_branches;
+    // Branches whose admittance or ends differ from the shared *_eff blocks on this row (a
+    // strategy's transformer values, its bus moves): the current check and the flows use
+    // the row's own block (ContingencyAnalysisSession::set_row_branch_blocks). Sorted by
+    // branch, one entry per branch.
+    std::vector<RowBranchBlock> own_branches;
+
+    // Topology actions, bus moves on the union pattern (ContingencyAnalysisSession::
+    // set_spare_buses): buses with no element in this row -- an unused spare bus, a bus a
+    // move or merge emptied. They are ALWAYS masked (identity P / Q rows, V NaN), whatever
+    // handle_disconnected_grid, and left out of the connectivity check: a row whose only
+    // "islands" are its empty buses is connected. Given by the caller (set_row_empty_buses).
+    std::vector<int> empty_buses;
+    // Buses this row's Sbus deltas touch (add_row_sbus_deltas): an injection moved onto a
+    // spare bus makes it used, not empty.
+    std::vector<int> injection_buses;
+    // Output of check_connectivity / compute_component_masks: empty_buses plus every spare
+    // bus (index >= the connectivity graph's n_graph) no triplet and no injection of the row
+    // touches; sorted. The batch source masks them.
+    std::vector<int> empty_effective;
 };
 
 // ---------------------------------------------------------------------------
@@ -328,9 +360,28 @@ void build_flat_patches(
 //   contingencies : contingencies to inspect; disconnected field written in-place
 //   Ybus_rm       : RowMajor sparse admittance matrix (base case, with values)
 // ---------------------------------------------------------------------------
+//   n_graph: the buses of the connectivity graph, the first n_graph of Ybus_rm's (-1: all).
+//   The others are spare buses of the topology actions' union pattern (bus moves): no
+//   element in the base case, left out of the graph; a row whose triplets / injections
+//   touch one, or whose triplets add a stamp where the base value is 0 (a merge), is
+//   labelled on its own edge set instead. With spare buses the graph's edges are the
+//   NONZERO off-diagonal entries (the union's are explicit zeros in the base case); without,
+//   every off-diagonal entry of the pattern, as before.
+//   union_pattern: Ybus_rm carries explicit zeros of a union pattern (bus moves) even without
+//   spare buses (a merge): its zero off-diagonal entries are no edges either.
+//   stats: optional, how many rows the cycle-space certificate answered without a search
+//   (accumulated, not reset): lets a test see that the certificate path is taken.
+struct ConnectivityStats {
+    int certified_removal = 0;   // rows without moves: removed edges certified harmless
+    int certified_moves   = 0;   // rows with bus moves: their own graph certified one piece
+};
+
 void check_connectivity(
     std::vector<Contingency>&                                          contingencies,
-    const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>&      Ybus_rm);
+    const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>&      Ybus_rm,
+    int                                                                n_graph = -1,
+    bool                                                               union_pattern = false,
+    ConnectivityStats*                                                 stats = nullptr);
 
 // ---------------------------------------------------------------------------
 // MaskRowInfo
@@ -450,7 +501,10 @@ struct MaskEntries {
 void compute_component_masks(
     std::vector<Contingency>&                                     contingencies,
     const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm,
-    const MaskConfig&                                             cfg);
+    const MaskConfig&                                             cfg,
+    int                                                           n_graph = -1,    // see check_connectivity
+    bool                                                          union_pattern = false,
+    ConnectivityStats*                                            stats = nullptr);   // see check_connectivity
 
 // ---------------------------------------------------------------------------
 // choose_reference_bus  (handle_disconnected_grid, automatic reference slack)
@@ -523,13 +577,20 @@ void build_mask_entries(
 //                       index (same array build_flat_patches() produces)
 // h_trip_branch_flat : output, concatenated tripped branch ids
 // h_trip_start       : output, [n_active] start offset into h_trip_branch_flat
-// h_trip_count       : output, [n_active] number of tripped branches
+// h_trip_count       : output, [n_active] number of entries
+// h_trip_own         : output (optional), per entry -1 (tripped) or the index in h_own of
+//                       the row's own block of that branch (Contingency::own_branches,
+//                       listed before the trips: a branch in both takes its block); without
+//                       it, those branches are not listed
+// h_own              : output (optional, with h_trip_own), the rows' own blocks
 // ---------------------------------------------------------------------------
 void build_tripped_branch_table(
     const std::vector<Contingency>& contingencies,
     const std::vector<int>&         active_to_orig,
     std::vector<int>&               h_trip_branch_flat,
     std::vector<int>&               h_trip_start,
-    std::vector<int>&               h_trip_count);
+    std::vector<int>&               h_trip_count,
+    std::vector<int>*               h_trip_own = nullptr,
+    std::vector<RowBranchBlock>*    h_own = nullptr);
 
 #endif // CONTINGENCY_ANALYSIS_HELPER_HPP

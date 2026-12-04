@@ -138,7 +138,8 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
     int n_handles,
     const std::string& handle_launch,
     LinearSolver linear_solver,
-    int n_active)
+    int n_active,
+    const OwnLuConfig& own_lu_config)
 {
     if (dim <= 0 || batch_size <= 0 || n_refactorize < 0 || n_groups <= 0 || n_handles <= 0)
         throw std::runtime_error(
@@ -231,7 +232,7 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
                       thrust::raw_pointer_cast(d_outer.data()),
                       thrust::raw_pointer_cast(d_inner.data()),
                       vals, rhs, x,
-                      cs, reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm, linear_solver);
+                      cs, reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm, linear_solver, &own_lu_config);
     solver.set_values(vals);
     solver.prepare_factorization();   // non-uniform modes: the deferred ANALYSIS
     cs.synchronize();
@@ -322,7 +323,7 @@ CudssBatchBenchResult benchmark_cudss_batch_raw(
                               thrust::raw_pointer_cast(d_inner.data()),
                               vals + h * B * m, rhs + h * B * n, x + h * B * n,
                               st[h], reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm,
-                              linear_solver);
+                              linear_solver, &own_lu_config);
             hs[h]->set_values(vals + h * B * m);
             hs[h]->prepare_factorization();
             hs[h]->factor();
@@ -463,21 +464,20 @@ __global__ static void tile_values_kernel(cuda_real_type* __restrict__ dst,
     dst[tid] = src[tid % n];
 }
 
-TailCalibration calibrate_tail_groups(
+TailCalibration calibrate_tail_cudss(
     const AcPfNrState& base, int batch_size, int group_size, int n_repeat,
     ReorderingAlg reordering_alg, MatchingAlg matching_alg,
-    PivotEpsilonAlg pivot_epsilon_alg, int ir_n_steps, LinearSolver linear_solver)
+    PivotEpsilonAlg pivot_epsilon_alg, int ir_n_steps)
 {
-    const std::vector<int>* perm = linear_solver == LinearSolver::OwnLu
-        ? &base.own_lu_perm(reordering_alg) : base.user_perm(reordering_alg);
+    const std::vector<int>* perm = base.user_perm(reordering_alg);
     if (batch_size < 1 || group_size < 1 || n_repeat < 1)
         throw std::invalid_argument(
-            "calibrate_tail_groups: batch_size, group_size and n_repeat must be >= 1");
+            "calibrate_tail_cudss: batch_size, group_size and n_repeat must be >= 1");
     const int dim = base.dim_J, nnz = base.nnz_J;
     const thrust::device_vector<cuda_real_type>& J =
         base.d_J_values_base.empty() ? base.d_J_values : base.d_J_values_base;
     if (dim <= 0 || static_cast<int>(J.size()) < nnz)
-        throw std::runtime_error("calibrate_tail_groups: the base state holds no Jacobian");
+        throw std::runtime_error("calibrate_tail_cudss: the base state holds no Jacobian");
 
     TailCalibration res;
     res.batch_size = batch_size;
@@ -497,21 +497,19 @@ TailCalibration calibrate_tail_groups(
     using clk = std::chrono::steady_clock;
     // one handle of B matrices on the first B systems, factorized once; timed()
     // is the mean of n_repeat REFACTORIZATION + SOLVE (b refilled untimed: cuDSS
-    // may use it as workspace) on the handle's first `active` matrices (0 = all;
-    // own LU only: its active prefix, what the tail runs on).
+    // may use it as workspace)
     auto make_handle = [&](CudssBatchSolver& solver, int B) {
         solver.initialize(B, dim, nnz, outer, inner,
                           thrust::raw_pointer_cast(d_vals.data()),
                           thrust::raw_pointer_cast(d_rhs.data()),
                           thrust::raw_pointer_cast(d_x.data()),
                           cs, reordering_alg, matching_alg, pivot_epsilon_alg, ir_n_steps, perm,
-                          linear_solver);
+                          LinearSolver::Cudss);
         thrust::fill(thrust::cuda::par.on(static_cast<cudaStream_t>(cs)), d_rhs.begin(), d_rhs.end(), cuda_real_type(1));
         solver.factor();
         solver.solve();
     };
-    auto timed = [&](CudssBatchSolver& solver, int active) {
-        if (active > 0) solver.set_active_count(active);
+    auto timed = [&](CudssBatchSolver& solver) {
         cs.synchronize();
         double total = 0.;
         for (int it = 0; it < n_repeat; ++it) {
@@ -523,43 +521,15 @@ TailCalibration calibrate_tail_groups(
             cs.synchronize();
             total += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         }
-        if (active > 0) solver.set_active_count(batch_size);   // own LU: one solver of batch_size
         return total / n_repeat;
     };
     const int G = std::min(group_size, batch_size);
-    if (linear_solver == LinearSolver::OwnLu) {
-        // one solver: the full batch, then its prefix (no second plan / factors)
-        CudssBatchSolver solver;
-        make_handle(solver, batch_size);
-        res.t_full_ms  = timed(solver, 0);
-        res.t_group_ms = timed(solver, G);
-        // k groups are ONE prefix call of k·G matrices (TailSolve::prefix), far
-        // cheaper than k · t_group: the largest k with k·G < batch_size whose
-        // prefix is still faster than the full batch, bisected (prefix time
-        // grows with k)
-        const int k_max = group_size < batch_size ? (batch_size - 1) / G : 0;
-        int lo = 0, hi = k_max;   // t(lo·G) < t_full (lo = 0 trivially); answer in [lo, hi]
-        if (k_max >= 1 && res.t_group_ms < res.t_full_ms) {
-            lo = 1;
-            // the common case first: every prefix short of the batch pays
-            if (k_max > 1 && timed(solver, k_max * G) < res.t_full_ms) lo = k_max;
-            else if (k_max > 1) hi = k_max - 1;
-            while (lo < hi) {
-                const int mid = lo + (hi - lo + 1) / 2;
-                if (timed(solver, mid * G) < res.t_full_ms) lo = mid;
-                else                                         hi = mid - 1;
-            }
-        }
-        res.max_groups = lo;
-        return res;
-    } else {
-        CudssBatchSolver full, group;
-        make_handle(full, batch_size);
-        res.t_full_ms = timed(full, 0);
-        make_handle(group, G);
-        res.t_group_ms = timed(group, 0);
-    }
-    res.max_groups = (group_size < batch_size && res.t_group_ms > 0.)
+    CudssBatchSolver full, group;
+    make_handle(full, batch_size);
+    res.t_full_ms = timed(full);
+    make_handle(group, G);
+    res.t_group_ms = timed(group);
+    res.nb_groups = (group_size < batch_size && res.t_group_ms > 0.)
         ? static_cast<int>(std::floor(res.t_full_ms / res.t_group_ms)) : 0;
     return res;
 }

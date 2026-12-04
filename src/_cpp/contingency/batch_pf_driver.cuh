@@ -49,6 +49,7 @@
 // ContingencyAnalysisSolver: cs FIRST so it is destroyed LAST.
 // =============================================================================
 
+#include "../slack_weight_rows.hpp"   // SlackWeightRows (upload_gen_p_row_weights)
 #include <thrust/device_vector.h>
 #include <algorithm>
 #include <cstring>        // std::memcpy (download_into)
@@ -65,8 +66,10 @@
 #include "gen_pv_release_check_data.hpp"          // GenPvReleasePlanData
 #include "physical_checks_data.hpp"               // PhysicalSetupKey
 #include "row_status.hpp"                         // BatchScheduling, RowStatus
+#include "tail_config.hpp"                        // TailConfig, TailPlan, TailApplied
 #include "slot_schedule.cuh"                      // SlotLoadView, SlotTableView, PinnedBuffer
 #include "../outer/outer_hook.hpp"                // outer::OuterHook
+#include "../outer/device_outer_model.hpp"        // outer::DeviceOuterHook
 #include "strategies/cudss_batch_solver.cuh"
 #include "strategies/policy_refactor_every.cuh"
 #include "strategies/policy_base_case_factors.cuh"
@@ -85,6 +88,22 @@
 #include "Eigen/SparseCore"
 
 struct TailSolve;   // driver.cuh: the linear solve of a continuous run's tail
+
+// -----------------------------------------------------------------------------
+// RowFeed -- a dynamic row queue for the continuous schedule (streamed strategies: a
+// contingency's strategies released when it finishes). Without one, the rows are the active
+// rows 0..n_active-1 in order.
+//   next():      an active row ready to load, -1 when none is ready now
+//   more():      whether it may still produce rows (ready or pending): the tail waits for false
+//   finished():  the active rows that left this round, their results stored on the device (V,
+//                residuals, violation counts) -- what it releases next; may synchronize `cs`
+// -----------------------------------------------------------------------------
+struct RowFeed {
+    virtual ~RowFeed() = default;
+    virtual int  next() = 0;
+    virtual bool more() const = 0;
+    virtual void finished(const std::vector<int>& active_rows, cudaStream_t cs) = 0;
+};
 
 // -----------------------------------------------------------------------------
 // BatchPfDriverContext — non-owning per-chunk view passed to the BatchSource
@@ -138,16 +157,25 @@ inline void check_continuous_scheduling(ContingencySolverType strategy,
 }
 
 // -----------------------------------------------------------------------------
-// check_tail_settings -- the continuous tail's knobs (BatchPfDriver::
-// tail_max_groups_ / tail_group_size_): tail_max_groups >= 0 (0 = off),
-// tail_group_size >= 1. Throws std::invalid_argument (ValueError in Python).
+// check_low_rank_strategy -- own_lu_top's low-rank first steps
+// (OwnLuOptions.low_rank) read J at the solve: it must be the one that was
+// factorized. 'direct_refactor_every_n' fills a new J at every iteration and
+// factorizes it every N. Throws std::invalid_argument (ValueError in Python).
 // -----------------------------------------------------------------------------
-inline void check_tail_settings(int tail_max_groups, int tail_group_size)
+inline void check_low_rank_strategy(LinearSolver linear_solver, ContingencySolverType strategy,
+                                    const OwnLuConfig& own_lu)
 {
-    if (tail_max_groups < 0)
-        throw std::invalid_argument("tail_max_groups must be >= 0 (0 turns the tail off)");
-    if (tail_group_size < 1)
-        throw std::invalid_argument("tail_group_size must be >= 1");
+#ifdef GPUSIM2GRID_HAVE_TOP_LU
+    if (linear_solver == LinearSolver::OwnLu && strategy == ContingencySolverType::DirectRefactorEveryN
+        && sizeof(cuda_real_type) == 8 && own_lu.top != 0 && own_lu.low_rank != 0)
+        throw std::invalid_argument(
+            "strategy 'direct_refactor_every_n' is not supported with the own LU's low-rank first steps "
+            "(linear_solver_options low_rank=True, or GPUSIM2GRID_OWN_LU_LOWRANK=1: they need the J of the "
+            "last factorization, this strategy refills it at every iteration): turn them off or use another "
+            "strategy");
+#else
+    (void)linear_solver; (void)strategy; (void)own_lu;
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -202,8 +230,6 @@ struct BatchAdjoint {
     // the first call that asks for it.
     bool                                   gen_v_ready = false;
     thrust::device_vector<int>             d_Ybus_T_pos;      // [nnz_Y] position of (j,i) for entry (i,j)
-    thrust::device_vector<int>             d_p_row_of_bus;    // [n_bus]
-    thrust::device_vector<int>             d_q_row_of_bus;    // [n_bus]
     thrust::device_vector<char>            d_is_vm_fixed_bus; // [n_bus]
     thrust::device_vector<cudaComplexType> d_V_ext_slots;     // [capacity × n_bus] snapshot-mode scratch
     thrust::device_vector<cuda_real_type>  d_gvm;             // [capacity × n_bus], slot order
@@ -527,6 +553,12 @@ struct BatchPfDriver {
     // [n_contingencies * n_gen] / [n_contingencies * n_sto]; empty = none
     thrust::device_vector<unsigned char>  d_gp_no_share_gen, d_gp_no_share_sto;
     int            gen_p_ns_gen_ = 0, gen_p_ns_sto_ = 0;
+    // ScenarioSweep set_gen_slack_weights: per row, the raw weights of some units
+    // (upload_gen_p_row_weights): per container id its column (-1: none), and
+    // [n_contingencies * n_cols] ORIGINAL row order (NaN: the plan's); empty = none
+    thrust::device_vector<int>            d_gp_rw_gen_col, d_gp_rw_sto_col;
+    thrust::device_vector<cuda_real_type> d_gp_rw_gen, d_gp_rw_sto;
+    int            gen_p_rw_gen_n_ = 0, gen_p_rw_sto_n_ = 0, gen_p_rw_gen_stride_ = 0, gen_p_rw_sto_stride_ = 0;
     thrust::device_vector<int>            d_gp_out_element_type, d_gp_out_element_id, d_gp_out_type;  // [n_contingencies * K_g]
     thrust::device_vector<cuda_real_type> d_gp_out_value, d_gp_out_limit;
     thrust::device_vector<int>            d_gp_count;        // [n_contingencies]; -1 = never simulated, else 0..K_g
@@ -591,25 +623,22 @@ struct BatchPfDriver {
                  PolicyRefactorEveryN> policy_;
 
     // -------------------------------------------------------------------------
-    // The tail of a continuous run (docs/dev_notes/outer_loops_performance.md,
-    // step 3). Once the queue is empty and the live rows fit in
-    // tail_max_groups_ groups of tail_group_size_ slots, they are moved into
-    // the first slots (_compact_tail) and the rounds run on those groups only:
-    // the Newton kernels and a prefix SpMV over n_groups * G slots, the linear
-    // solve on one more cuDSS handle analysed for G matrices, cycled over the
-    // groups (TailSolve). cuDSS 0.8.0's uniform batch costs over an order of
-    // magnitude more from 16 matrices on, so G <= 15 and the full S-slot solve
-    // only pays while many rows are live. The own LU (linear_solver OwnLu)
-    // builds no second solver: its forward solver runs on the first
-    // n_groups * G matrices (active prefix), G only sets how finely the live
-    // rows are compacted. tail_max_groups_ = 0: off. Only with
-    // PolicyRefactorEvery (the others keep factors across iterations). Public
-    // and set per run like nb_iter_per_round_ (the sessions patch them); the
-    // handle and the prefix SpMV are built on the first tail round that needs
-    // them and kept for the driver's life.
+    // The tail of a continuous run (contingency/tail_config.hpp; docs/dev_notes/
+    // outer_loops_performance.md, step 3). Once the queue is empty, the live
+    // rows are moved into the first slots (_compact_tail) and the rounds run
+    // on those slots only: the Newton kernels, a prefix SpMV and the linear
+    // solve -- with cuDSS on one more handle analysed for group_size matrices,
+    // cycled over the groups (TailSolve); with the own LU on its forward
+    // solver's active prefix, one call (no second solver). Each solver has its
+    // own settings (TailConfig::cudss / ::own_lu), make_tail_plan resolves the
+    // one of the run's solver and tail_slots the slot counts. Only with
+    // PolicyRefactorEvery. Public and set per run like nb_iter_per_round_
+    // (the sessions patch it); the handle and the prefix SpMV are built on the
+    // first tail round that needs them and kept for the driver's life.
+    // tail_applied_: what the last run did (the run options report).
     // -------------------------------------------------------------------------
-    int tail_max_groups_ = 16;
-    int tail_group_size_ = 15;
+    TailConfig  tail_;
+    TailApplied tail_applied_;
     std::unique_ptr<CudssBatchSolver> tail_solver_;   // analysed for tail_solver_G_ matrices (cuDSS only)
     int                               tail_solver_G_ = 0;
     std::unique_ptr<CuSpMV>           spmv_tail_;     // over the first spmv_tail_n_ slots
@@ -624,6 +653,8 @@ struct BatchPfDriver {
     PivotEpsilonAlg pivot_epsilon_alg_ = PivotEpsilonAlg::Default;
     int             ir_n_steps_        = 0;   // CUDSS_CONFIG_IR_N_STEPS, forward and adjoint
     LinearSolver    linear_solver_kind_ = LinearSolver::Cudss;   // forward, tail and adjoint
+    OwnLuConfig     own_lu_cfg_;                                 // linear_solver_options (forward, adjoint)
+    DiagnosticsConfig diag_cfg_;                                 // diagnostics= (every batch solver)
     // The order every batch solver gets: the own LU's (AcPfNrState::own_lu_perm,
     // chosen on the host from reordering_alg), else cuDSS's user permutation.
     const std::vector<int>* _solver_perm() const
@@ -689,6 +720,8 @@ struct BatchPfDriver {
     // row's LAST inner solve.
     // -------------------------------------------------------------------------
     outer::OuterHook* outer_hook_ = nullptr;
+    // A dynamic row queue (RowFeed): continuous scheduling only. Not owned.
+    RowFeed* row_feed_ = nullptr;
     // The batched adjoint through the outer loops (lightsim2grid's: the last inner solve of
     // each row, every decision of its loops held): when set, a continuous solve() with a model
     // keeps, per active row, the per-slot state that row's last Jacobian was built with -- the
@@ -735,7 +768,11 @@ struct BatchPfDriver {
         int                       nb_iter_per_round = 1,
         double                    tol = 1e-8,
         // Who factorizes and solves the batch Jacobians (linear_solver.hpp).
-        LinearSolver              linear_solver = LinearSolver::Cudss);
+        LinearSolver              linear_solver = LinearSolver::Cudss,
+        // linear_solver='own_lu': its options (own_lu_config.hpp; not given = its variable)
+        const OwnLuConfig&        own_lu = OwnLuConfig{},
+        // the diagnostics that cost something (diagnostics.hpp), handed to every batch solver
+        const DiagnosticsConfig&  diagnostics = DiagnosticsConfig{});
 
     ~BatchPfDriver() = default;
 
@@ -782,6 +819,19 @@ struct BatchPfDriver {
         t_source_init_ms_ = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_source_start).count();
         if (adjoint_) adjoint_->factorized_for_solve = -1;
+    }
+
+    // What the forward batch solver does (the run options report's "applied" column)
+    LinearSolverApplied linear_solver_applied() const { return linear_solver_.applied(); }
+    // What the last run did with its continuous tail (valid = false before the first run)
+    const TailApplied& tail_applied() const { return tail_applied_; }
+    // The run's diagnostics of the batch solvers (diagnostics.hpp): the forward's, the
+    // continuous tail's handle, the adjoint's; their counters reset once taken
+    void take_diagnostics(std::vector<DiagnosticEntry>& out)
+    {
+        linear_solver_.take_diagnostics(out, "forward");
+        if (tail_solver_) tail_solver_->take_diagnostics(out, "tail");
+        if (adjoint_) adjoint_->solver.take_diagnostics(out, "adjoint");
     }
 
     // -------------------------------------------------------------------------
@@ -973,6 +1023,9 @@ struct BatchPfDriver {
     // order; an empty vector clears that family. Kept across set_gen_p_check.
     void upload_gen_p_no_share(const std::vector<unsigned char>& gen_mask, int n_gen,
                                const std::vector<unsigned char>& sto_mask, int n_sto);
+    // ScenarioSweep set_gen_slack_weights / set_storage_slack_weights: the weights each row
+    // shares the slack with (an empty table clears them). Kept across set_gen_p_check.
+    void upload_gen_p_row_weights(const SlackWeightRows& w);
     void run_gen_p_check_n();
 
     // compute_physical_violations: same contract as set_bus_q_check for the
@@ -1055,6 +1108,19 @@ private:
     PinnedBuffer<cuda_real_type>          h_slot_res_;
     thrust::device_vector<cuda_real_type> d_slot_res_;
     CudaEvent                             sched_done_;
+    // The check before an inner solve's first step (outer loops, see
+    // _check_before_first_step): the slots it runs on (h_/d_check0_), their
+    // residual at the start, and the ones that take no step (d_/h_skip0_,
+    // NrIterBuffers::d_skip_step), brought back with the round's residuals.
+    PinnedBuffer<int>                     h_check0_, h_skip0_;
+    // F computed once per round (continuous, fused path; NrIterBuffers::d_F_raw):
+    // the residual pass's P/Q rows of F, and the slots nothing changed since
+    // (1 = the next round's first Newton iteration copies them back).
+    thrust::device_vector<cuda_real_type> d_F_raw_;
+    PinnedBuffer<int>                     h_fclean_;
+    thrust::device_vector<int>            d_fclean_;
+    thrust::device_vector<int>            d_check0_, d_skip0_;
+    thrust::device_vector<cuda_real_type> d_res0_;
 
     int*       h_load_slot() { return h_sched_.ptr; }
     int*       h_load_row()  { return h_sched_.ptr + batch_size_; }
@@ -1078,14 +1144,15 @@ private:
     // The NR buffers of the current slot table (masks re-bound by the source).
     NrIterBuffers _bound_nr_buffers(const SlotTableView& T);
     void _solve_continuous(BatchTimings& t);
-    // The tail (tail_max_groups_): the block-diagonal SpMV over the first
-    // n_slots slots into `sp` (its handle kept, its descriptors replaced); the
-    // live rows of slots >= n_live moved into the phantom slots below n_live
-    // (every per-slot buffer, the source's, the outer model's, the host
-    // `iters`); the G-matrix handle, built on first use.
+    // The tail (tail_): the block-diagonal SpMV over the first n_slots slots
+    // into `sp` (its handle kept, its descriptors replaced); the live rows of
+    // slots >= n_live moved into the phantom slots below n_live (every
+    // per-slot buffer, the source's, the outer model's, the host `iters`); the
+    // linear solve over the first n_slots slots (cuDSS: the group_size-matrix
+    // handle, built on first use; own LU: the forward's active prefix).
     void _build_spmv(CuSpMV& sp, int n_slots);
     void _compact_tail(int n_live, int n_cur, std::vector<int>& iters, BatchTimings& t);
-    TailSolve _tail_solve(int n_groups);
+    TailSolve _tail_solve(const TailPlan& plan, int n_slots);
     // Host copy of the source's active -> original row map (empty = identity).
     std::vector<int> h_a2o_;
     int _orig_row(int a) const { return h_a2o_.empty() ? a : h_a2o_[static_cast<size_t>(a)]; }
@@ -1111,6 +1178,9 @@ private:
     bool                                  oc_mirrors_on_device_ = false;
     thrust::device_vector<int>            d_oc_watch_, d_oc_cand_bus_, d_oc_cand_pin_, d_oc_list_;
     thrust::device_vector<cuda_real_type> d_oc_gather_;
+    // outer_loops_backend='device': the decide lists / outcomes and the control slot lists, kept
+    // across rounds (an allocation per round would synchronise the device)
+    thrust::device_vector<int>            d_oc_dec_in_, d_oc_dec_out_, d_oc_wsl_, d_oc_wlr_;
     PinnedBuffer<cuda_real_type>          h_oc_gather_;
     thrust::device_vector<int>            d_oc_ds_slot_, d_oc_ds_bus_, d_oc_vr_slot_, d_oc_vr_bus_;
     thrust::device_vector<cuda_real_type> d_oc_ds_p_, d_oc_ds_q_, d_oc_vr_vm_;
@@ -1159,7 +1229,8 @@ private:
     // pending |V| resets.
     void _oc_write_controls(const std::vector<int>& slots, bool reload_sbus);
     // the converged slots `slots` gathered to the host; returns the row stride
-    void _oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf);
+    void _oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download = true);
+    void _oc_write_controls_device(outer::DeviceOuterHook* dev, const std::vector<int>& slots, bool reload_sbus);
 
     // Building blocks shared by the chunked and the continuous schedules (see
     // their definitions in batch_pf_driver.cu). d_slot_active: [n_slots] the
@@ -1167,9 +1238,17 @@ private:
     // chunk's own c_start + s.
     NrIterBuffers _make_nr_buffers();
     void _init_slot_state(const NrIterBuffers& buf, const SlotLoadView& L);
+    bool _check_before_first_step(NrIterBuffers& buf, int n_cur, const std::vector<int>& iters,
+                                  CudaTimer& timer, BatchTimings& t);
+    // n_spmv: the slots whose d_Ibus = Ybus·V (and P/Q rows of F) are computed,
+    // -1 = n_slots; more than n_slots when a J refill follows over the padded
+    // chunk (keep_final_jacobian). The residuals are always n_slots'.
+    // use_clean: the slots d_fclean_ flags copy their P/Q rows back from the F
+    // cache instead (continuous schedule, buf bound to it; see spmv_fill_F_kernel).
     void _residual_pass(const NrIterBuffers& buf, int n_slots, cuda_real_type* d_out,
                         int c_start, const int* d_result_map, const int* d_slot_active,
-                        CudaTimer& timer, BatchTimings& t);
+                        CudaTimer& timer, BatchTimings& t, int n_spmv = -1,
+                        bool use_clean = false);
     void _evict(const NrIterBuffers& buf, int n_slots, int c_start, const int* d_slot_active,
                 CudaTimer& timer, BatchTimings& t);
     // First-call setup of the adjoint: skeleton transpose + position map,

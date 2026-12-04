@@ -35,8 +35,10 @@
 //   replaced by a narrow event sync (e_va_done) that only blocks until that
 //   one point on cs is reached, leaving other streams free.
 //
-//   timer.stop_ms() calls cudaEventSynchronize internally, so the redundant
-//   cudaDeviceSynchronize() after cuDSS factorize/solve is dropped.
+//   No cudaDeviceSynchronize() after cuDSS factorize/solve: everything after is
+//   ordered on cs, and every host read of device data synchronises by itself
+//   (thrust reductions and copies). Do not rely on timer.stop_ms() for that: it
+//   does not wait under GPUSIM2GRID_ASYNC_TIMERS=1.
 //
 // See acpf_nr_state.cuh for the full class declaration and design notes.
 // =============================================================================
@@ -723,10 +725,31 @@ AcPfNrState::AcPfNrState(
         h_q_row_of_bus.assign(n_bus, -1);
         h_p_diag_pos.assign(n_bus, -1);
         h_q_diag_pos.assign(n_bus, -1);
-        for (int i = 0; i < n_theta; ++i) h_theta_col_of_bus[theta_buses[i]] = theta_cols[i];
-        for (int i = 0; i < n_vm;    ++i) h_vm_col_of_bus[vm_buses[i]]       = vm_cols[i];
-        for (int i = 0; i < n_p;     ++i) h_p_row_of_bus[p_buses[i]]         = p_rows[i];
-        for (int i = 0; i < n_q;     ++i) h_q_row_of_bus[q_buses[i]]         = q_rows[i];
+        fused_V_ok = true;
+        for (int i = 0; i < n_theta; ++i) {
+            if (h_theta_col_of_bus[theta_buses[i]] >= 0) fused_V_ok = false;
+            h_theta_col_of_bus[theta_buses[i]] = theta_cols[i];
+        }
+        for (int i = 0; i < n_vm; ++i) {
+            if (h_vm_col_of_bus[vm_buses[i]] >= 0) fused_V_ok = false;
+            h_vm_col_of_bus[vm_buses[i]] = vm_cols[i];
+        }
+        if (fused_V_ok && n_bus > 0) {
+            upload_h2d(d_theta_col_of_bus, h_theta_col_of_bus.data(), n_bus, cs);
+            upload_h2d(d_vm_col_of_bus, h_vm_col_of_bus.data(), n_bus, cs);
+        }
+        // (fused_F_ok: no bus owns two P rows or two Q rows, see the upload below)
+        fused_F_ok = true;
+        for (int i = 0; i < n_p; ++i) {
+            int& r = h_p_row_of_bus[p_buses[i]];
+            if (r >= 0) fused_F_ok = false;
+            r = p_rows[i];
+        }
+        for (int i = 0; i < n_q; ++i) {
+            int& r = h_q_row_of_bus[q_buses[i]];
+            if (r >= 0) fused_F_ok = false;
+            r = q_rows[i];
+        }
         auto find_J_pos = [&](int row, int col) -> int {
             if (row < 0 || col < 0) return -1;
             const int s = J_outer_h[row], e = J_outer_h[row + 1];
@@ -757,6 +780,23 @@ AcPfNrState::AcPfNrState(
             h_pin_slot.push_back(0);
             h_pin_row.push_back(h_q_row_of_bus[bus]);
             h_pin_diag.push_back(h_q_diag_pos[bus]);
+        }
+        // Spare buses of the topology actions' union pattern (extend_ledger_union, the last
+        // n_spare_buses): no element in the base case, an all-zero Ybus row -- both their P
+        // and their Q rows identity-pinned in the base solve (F 0 there: the base residual
+        // is unchanged). The batch rows mask them per row (Contingency::empty_buses).
+        const int n_spare = ledger != nullptr ? ledger->n_spare_buses : 0;
+        for (int bus = n_bus - n_spare; bus < n_bus; ++bus) {
+            if (h_p_row_of_bus[bus] >= 0 && h_p_diag_pos[bus] >= 0) {
+                h_pin_slot.push_back(0);
+                h_pin_row.push_back(h_p_row_of_bus[bus]);
+                h_pin_diag.push_back(h_p_diag_pos[bus]);
+            }
+            if (h_q_row_of_bus[bus] >= 0 && h_q_diag_pos[bus] >= 0) {
+                h_pin_slot.push_back(0);
+                h_pin_row.push_back(h_q_row_of_bus[bus]);
+                h_pin_diag.push_back(h_q_diag_pos[bus]);
+            }
         }
         n_pin = static_cast<int>(h_pin_slot.size());
         if (n_pin > 0) {
@@ -798,12 +838,44 @@ AcPfNrState::AcPfNrState(
     upload_h2d(d_theta_cols,  theta_cols.data(),  n_theta, cs);
     upload_h2d(d_vm_buses,    vm_buses.data(),    n_vm,    cs);
     upload_h2d(d_vm_cols,     vm_cols.data(),     n_vm,    cs);
+    {
+        // Per-bus P / Q rows (the host maps above, last pair wins): the batched
+        // adjoint's gen_v term reads them, and the fused SpMV + fill_F of the
+        // batch loop too, but only when each bus owns at most one P row and one
+        // Q row (fused_F_ok; the ledger's compact lists normally guarantee it;
+        // otherwise the batch keeps cuSPARSE + fill_FP / fill_FQ, which write
+        // every pair).
+        upload_h2d(d_p_row_of_bus, h_p_row_of_bus.data(), n_bus, cs);
+        upload_h2d(d_q_row_of_bus, h_q_row_of_bus.data(), n_bus, cs);
+        if (fused_F_ok) {
+            // Buses by Ybus row length (stable): a warp of the fused kernel
+            // then holds rows of (nearly) one length instead of waiting for
+            // its longest row (2.7x the useful FP64 work on case2869).
+            std::vector<int> order(n_bus);
+            for (int i = 0; i < n_bus; ++i) order[i] = i;
+            const int* yo = Ybus_rm.outerIndexPtr();
+            std::stable_sort(order.begin(), order.end(),
+                             [yo](int a, int b) { return yo[a + 1] - yo[a] < yo[b + 1] - yo[b]; });
+            upload_h2d(d_bus_order, order.data(), n_bus, cs);
+        }
+    }
 
     // Scatter maps (H→D)
     upload_h2d(d_map_j11, h_map_j11.data(), nnz_Y, cs);
     upload_h2d(d_map_j12, h_map_j12.data(), nnz_Y, cs);
     upload_h2d(d_map_j21, h_map_j21.data(), nnz_Y, cs);
     upload_h2d(d_map_j22, h_map_j22.data(), nnz_Y, cs);
+    {
+        std::vector<char> mapped(static_cast<size_t>(nnz_J), 0);
+        for (const std::vector<int>* m : {&h_map_j11, &h_map_j12, &h_map_j21, &h_map_j22})
+            for (int p : *m)
+                if (p >= 0) mapped[static_cast<size_t>(p)] = 1;
+        std::vector<int> unmapped;
+        for (int p = 0; p < nnz_J; ++p)
+            if (!mapped[static_cast<size_t>(p)]) unmapped.push_back(p);
+        if (!unmapped.empty()) upload_h2d(d_J_unmapped_pos, unmapped.data(), unmapped.size(), cs);
+        else d_J_unmapped_pos.clear();
+    }
 
     // MultiSlack feature data (distributed slack in the Jacobian). Slack
     // participants are the buses with a nonzero slack weight; each owns a P row

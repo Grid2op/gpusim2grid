@@ -1,6 +1,175 @@
 Change Log
 ===========
 
+[0.4.0] 2026-12-04
+--------------------
+- [ADDED] ``effective_options()`` on the batch facades and ``BatchPowerFlow``, also in ``timings.to_dict()["options"]``:
+  per run, each option's value, its origin (argument / env_var / default) and what the solver applied, and warnings
+  for unknown or ineffective ``GPUSIM2GRID_*`` variables.
+- [ADDED] ``linear_solver_options=OwnLuOptions(...)`` (or a dict) on the batch facades and ``BatchPowerFlow``: own LU
+  top, its low-rank first steps, the pivot clamp... as arguments; a given field wins over its ``GPUSIM2GRID_*`` variable.
+- [ADDED] Process defaults: ``gpusim2grid.set_default_options`` / ``with gpusim2grid.options(...)`` for
+  ``linear_solver``, ``linear_solver_options`` and ``async_timers``; below arguments, above the variables.
+- [IMPROVED] The own LU variables and ``GPUSIM2GRID_ASYNC_TIMERS`` are resolved by Python at every run: a change
+  between runs takes effect (PDL, plan cache and the timers were read once per process), the C++ reads none.
+- [BREAKING] Those variables are checked: ``GPUSIM2GRID_OWN_LU_LOWRANK_K=abc`` or ``=99`` raises instead of being
+  ``atoi``'d and clamped, and a flag set to ``false`` is off (it was on). ``benchmark_cudss_batch_raw`` takes ``own_lu_config``.
+- [IMPROVED] ``linear_solver`` defaults to ``None`` (still ``'cudss'``) on the facades, so the report can tell an
+  explicit choice from the default.
+- [BREAKING] The continuous tail has one setting per linear solver: ``cudss_tail=CudssTailOptions(enabled,
+  group_size, nb_groups)`` and ``own_lu_tail=OwnLuTailOptions(enabled, decrease_start_free_slots, decrease_step_size)``
+  (or dicts, on the batch facades and ``BatchPowerFlow``). ``tail_max_groups`` / ``tail_group_size`` are gone:
+  ``ca.tail_max_groups, ca.tail_group_size = mg, G`` becomes ``ca.cudss_tail = {"nb_groups": mg, "group_size": G}``;
+  with ``linear_solver='own_lu'`` they mapped to nothing simple, use ``ca.own_lu_tail = {"decrease_step_size": G}``.
+- [BREAKING] cuDSS tail default: groups of 15 once half the batch is free (``nb_groups = floor((slots / 2) / 15)``,
+  none below 30 slots), was 16 groups whatever the batch.
+- [BREAKING] Own LU tail default: the batch shrinks from the first free slot, one slot at a time (was groups of 15,
+  from 240 live rows); ``decrease_start_free_slots`` / ``decrease_step_size`` count the slot counts from the start.
+- [BREAKING] ``calibrate_tail_max_groups()`` is ``calibrate_tail_cudss()``: cuDSS only (the own LU's tail needs no
+  measurement), its result's ``max_groups`` is ``nb_groups``. A run never calibrates.
+- [ADDED] ``effective_options()`` reports the tail: the settings of the run's solver, whether it started, on how many
+  slots, and why not (chunked, strategy, a batch too small...).
+- [ADDED] ``diagnostic_data()`` and ``timings.diagnostics``: the solvers' launch structure and the low-rank path's
+  counts every run; ``diagnostics=Diagnostics(...)`` for the costly ones (pivot counts, profiles, J dump).
+- [BREAKING] Nothing is printed on stderr any more (``OC_PROFILE``, the own LU lines): it is in ``diagnostic_data()``.
+  ``GPUSIM2GRID_*_STATS`` do nothing; the diagnostic variables are parsed strictly, like the solver ones.
+- [IMPROVED] own_lu_top: the index tables of ``GPUSIM2GRID_OWN_LU_LOWRANK`` are built only where it is on
+  (case9241pegase, a new pattern: setup 46.5 -> 44 ms without it).
+- [FIXED] Build: PyPI's cuDSS is taken before any cuDSS CMake happens to find (a ``~/bin`` in ``PATH`` made it pick
+  a ``~/cudss-*`` of another CUDA major); ``cudss_DIR`` / ``cudss_ROOT`` still win.
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: ``GPUSIM2GRID_OWN_LU_IR=all`` refines the low-rank rows too.
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a batch of more than 65535 rows no longer fails ("invalid
+  configuration argument").
+- [FIXED] own_lu_top: ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` refuses the strategy ``direct_refactor_every_n`` (``ValueError``):
+  its solves mixed two Jacobians, V off by up to 6e-3 pu.
+- [FIXED] own_lu_top, ``GPUSIM2GRID_OWN_LU_LOWRANK=1``: a bad value (NaN, infinite, absurd) in one row no longer spreads
+  to every row of the batch, nor to the next runs: it never sets the reference right-hand side.
+- [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_LOWRANK=1`` (own_lu_top): a row's first Newton iteration is not
+  factorized, its step is one reference factorization corrected by the Woodbury identity (its J is the base
+  case's but for a few rows). Results to rounding. PtFige N-1: 0.292 -> 0.255 s.
+- [FIXED] Prototype own_lu_top: a factor entry with neither a value in J nor a contribution was never written,
+  and read by the backward solve from factors that are not zero-filled.
+- [FIXED] own_lu_top: ``GPUSIM2GRID_TOP_LU_FUSE_NB`` is ignored where the fused solve kernels cannot run at their block
+  size, as ``GPUSIM2GRID_OWN_LU_FUSE`` is.
+- [FIXED] own_lu_top: no FP64 arithmetic left in an FP32 build's factorization (the pivot cutoffs' maximum).
+- [ADDED] ``gpusim2grid.clear_solver_cache()``: frees what ``linear_solver='own_lu'`` keeps per Jacobian pattern after
+  its sessions are gone (device memory with own_lu_top).
+- [FIXED] ``linear_solver='own_lu'``: ``ir_n_steps`` also refines a matrix with a pivot below 1e-10 of max|J| that was
+  not clamped (or with the clamp off), whose solution it left spoilt.
+- [FIXED] own_lu_top: programmatic dependent launch only when the kernels were compiled for sm_90 or later. A build
+  for older GPUs has no in-kernel wait: on a newer GPU it could read unfinished factors.
+- [FIXED] own_lu_top: building a solver on a smaller grid no longer makes the next run of a larger one fail
+  ("invalid argument"): the shared memory limit of the kernels is only ever raised.
+- [IMPROVED] ``outer_loops_backend='device'``: DistributedSlack's distribute() run by the slot's whole block (the
+  ``redistribute_slack`` share by the row's warp), the ordered sums on one thread (bit-identical). PtFige N-1: 0.294 -> 0.293 s.
+- [IMPROVED] Batch Newton: the residual norm and the step limiter's max|dx| taken on the integer pipe (bit
+  patterns), the same values. PtFige N-1: 0.297 -> 0.294 s.
+- [IMPROVED] Batch Newton: V updated in one pass (angle then magnitude per bus, the same operations) instead
+  of two. PtFige N-1: 0.298 -> 0.297 s.
+- [IMPROVED] Newton angle update (FP64): a step of at most 0.25 rad by its Taylor series (below half an ulp), larger
+  ones by ``sincos``; V to rounding. PtFige N-1: 0.300 -> 0.298 s.
+- [IMPROVED] own_lu_top: the symbolic arrays shared with the pattern's template instead of copied per driver, the
+  factors no longer zero-filled. PtFige N-1: 0.303 -> 0.300 s.
+- [IMPROVED] Batch power flows: the fused SpMV + mismatch kernel takes its buses sorted by Ybus row length
+  with a per-slot Ybus too (contingency analysis, scenario sweep); same results. PtFige N-1: 0.308 -> 0.303 s.
+- [IMPROVED] ``linear_solver='own_lu'``: ``ir_n_steps`` refines only the matrices whose factorization clamped a
+  pivot, nothing when none did (``GPUSIM2GRID_OWN_LU_IR=all``: every one). PtFige N-1: 0.354 -> 0.308 s.
+- [IMPROVED] ``linear_solver='own_lu'``: the split levels' reduction sized by their warps, no longer a fixed
+  8.4 KB array capping them at 10 blocks per SM (42% occupancy). PtFige N-1: 0.357 -> 0.354 s.
+- [IMPROVED] ``linear_solver='own_lu'``: the symbolic plan (and own_lu_top's trailing blocks) kept per Jacobian
+  pattern, process-wide: a new session on the same grid no longer rebuilds them (PtFige: ~20 ms per driver build).
+- [IMPROVED] With a droop HVDC line, only the J positions ``fill_J`` does not write are zeroed before it, no longer
+  the whole batched J (PtFige N-1: ~2 ms per large round).
+- [IMPROVED] ``outer_loops_backend='device'``: no pinned host copy of the outer-loop gather, which only the host
+  model reads (PtFige: a 15 ms ``cudaMallocHost`` per driver build).
+- [IMPROVED] ``outer_loops_backend='device'``: a row's independent per-element work (lost-power sums, controls,
+  results, the controls' upload) is spread over a warp / block, the ordered sums kept in order. PtFige N-1:
+  0.502 -> 0.474 s.
+- [IMPROVED] ``linear_solver='own_lu'``: its symbolic plan is built with counting sorts instead of a sort of every
+  contribution (PtFige: 28 -> 12 ms per driver build; the same plan).
+- [IMPROVED] ``ContingencyAnalysisGPU`` with ``outer_loops`` and ``redistribute_slack``: each row's lost power sums
+  its own tripped generators, no longer every generator of the grid (PtFige N-1: 62 -> <1 ms of host per run).
+- [IMPROVED] Prototype own_lu_top: programmatic dependent launch hides the gap between its dependent kernels
+  (PtFige N-1: 0.518 -> 0.514 s; ``GPUSIM2GRID_TOP_LU_PDL=0``: off).
+- [ADDED] Prototype ``GPUSIM2GRID_OWN_LU_TOP=1``: own_lu with its trailing elimination levels in shared memory
+  (``src/_cpp/fused_lu/``; PtFige N-1 with outer loops 0.597 -> 0.517 s). Experimental, not tested in the suite yet.
+- [ADDED] ``ScenarioSweepGPU.set_line_parameters`` / ``set_trafo_parameters`` (lightsim2grid PR #303): per-row
+  r, x, h, ratio, shift; Ybus patched by value (one analysis), flows and current check at the row's block.
+- [ADDED] ``ScenarioSweepGPU.set_gen_slack_weights`` / ``set_storage_slack_weights`` (lightsim2grid PR #303):
+  per-row slack weights, followed by the solve, ``redistribute_slack``, the active-power check and outer loops.
+- [FIXED] ``outer_loops_backend``: the host outer-loop model is compiled without FMA contraction, like the device
+  one, so a borderline decision goes the same way on both on a ``-march=native`` build.
+- [FIXED] ``outer_loops_backend='device'`` with ``redistribute_slack``: a row's lost power is shared on the GPU
+  after its template copy, no longer by a host load per row (PtFige N-1: 1.85 -> 1.05 s, host 1.63 s).
+- [FIXED] Build against a lightsim2grid compiled with AVX (``-march=native``): nvcc's Eigen ABI probe checks the
+  alignment only, since Eigen never vectorizes in a CUDA file.
+- [IMPROVED] N-1 x actions setup (host work before the first GPU round): 2.8 -> 0.9 s on PtFige, 36k strategies;
+  connectivity certified without a search per row, generator trips walked per row, rows built without GC passes.
+- [ADDED] ``docs/environment_variables.md``: every environment variable gpusim2grid reads, in one page.
+- [ADDED] ``GPUSIM2GRID_ASYNC_TIMERS=1``: per-phase timers no longer wait for the GPU (their GPU times read 0), so
+  the host keeps the GPU fed; opt-in.
+- [IMPROVED] Strategies changing a branch (transformer values, bus moves): its current check, flows and max
+  loading are computed on the GPU from the row's own block; no voltages come back to the host.
+- [IMPROVED] ``ContingencyAnalysisGPU.set_actions``: the grid is walked once and copied once for all actions, not
+  per action (771 actions on a French grid: 25 s -> 1.2 s).
+- [IMPROVED] Fewer device synchronisations per round: grow-only pinned buffers, double-buffered segment uploads,
+  no stream sync after a fill.
+- [IMPROVED] ``linear_solver='own_lu'``: the triangular solves' runs of narrow levels run as one kernel each (the
+  same bits; a third fewer kernel launches on a 7k-bus N-1).
+- [IMPROVED] ``outer_loops=True``: a row disconnecting units or tripping lines takes its ReactiveLimits plan and
+  DistributedSlack units by filtering the grid's (the same lists, a third of a row's load).
+- [ADDED] ``outer_loops_backend`` (``OuterLoopsBackend``, a str enum: ``HOST`` default, today's path) on the three
+  batch facades and ``BatchPowerFlow``: ``DEVICE`` runs all seven outer loops in CUDA kernels (FP64 builds;
+  ``outer_device_census``).
+- [ADDED] ``timings.n_oc_host_loads``: the rows whose outer-loop state the host model set up (``DEVICE``: the rows
+  not copied from a template on the GPU), a load-independent measure of the CPU's share.
+- [IMPROVED] ``outer_loops=True``: the unrealistic-voltage check runs one block per converged row instead of
+  one thread (12 ms per call on a 7k-bus grid, a fifth of an N-1 run's GPU time).
+- [IMPROVED] The Newton voltage update applies its step as a product (no ``atan2``/``sin``/``cos`` per bus):
+  4x faster in FP64 on an RTX A1000.
+- [IMPROVED] The Jacobian fill: fewer FP64 operations per entry, no warp divergence on the diagonal (4.6x faster).
+- [IMPROVED] Ybus·V and the P/Q mismatch in one kernel instead of cuSPARSE's SpMV and two fills: time series 2x faster.
+- [IMPROVED] ``scheduling="continuous"`` keeps its driver across ``compute()`` calls on the three batch facades
+  (not with ``outer_loops``): no allocation or cuDSS analysis.
+- [IMPROVED] ``scheduling="continuous"``: a round's first Newton step reuses the residual pass's mismatch.
+- [IMPROVED] Batch drivers no longer allocate the block-diagonal Ybus CSR (batch × nnz_Y ints) unless cuSPARSE's
+  SpMV is used.
+- [FIXED] ``outer_loops=True``: an inner solve already within tolerance takes no Newton step, as lightsim2grid's;
+  the extra step changed the loops' decisions.
+- [BREAKING] ``outer_loops=True``: ``nb_nr_iterations`` / ``get_row_iterations()`` count the steps taken, 0 for an
+  inner solve converged from its start.
+- [ADDED] ``gpusim2grid.actions.Action``: a remedial action as element bus moves (lightsim2grid's
+  ``change_bus_*`` convention), disconnections and transformer ratio / phase shift values.
+- [ADDED] ``violation_threshold`` argument of ``ContingencyAnalysisGPU`` / ``ScenarioSweepGPU``:
+  lightsim2grid's knob, limits moved towards a healthy anchor; records keep the configured limit.
+- [ADDED] ``ContingencyAnalysisGPU`` strategies: ``set_actions`` / ``add_strategies`` (a contingency then
+  actions, solved as one more row) in the same ``compute()`` as the contingencies: a contingency
+  releases its strategies as it finishes (continuous schedule), arguments ``strategy_condition``
+  (pypowsybl's ``"TRUE"`` / ``"ANY_VIOLATION"``, checked on the device) and ``strategy_warm_start``
+  (default True: a strategy starts from its own contingency's converged voltages, as OpenLoadFlow's
+  security analysis); ``get_max_loading`` reduced on
+  the device (one value and one branch per row come back); ``get_violations`` /
+  ``get_violation_counts`` / ``get_violations_truncated`` take a ``ResultRows`` (``ALL``,
+  ``CONTINGENCIES``, ``STRATEGIES``) and build only those rows' records; the rows whose actions change
+  a branch bring only their own voltages to the host.
+- [ADDED] Strategy actions may change transformer values (``trafo_ratio`` / ``trafo_shift_deg``): per-row
+  Ybus values on the base pattern; the changed transformer's flows and current violations use the row's.
+- [ADDED] Strategy actions may move elements between the buses of a substation (bus splits and merges):
+  spare buses and one union sparsity pattern for the run, unused spares masked per row; a moved branch's
+  flows and current violations on its new buses; a moved voltage-regulating generator holds its new bus
+  PV (its former bus PQ when nothing else regulates it), a group member leaves its group; the closed end
+  of a half-open branch moves with its Kron-reduced admittance. All of it with ``outer_loops=True`` too.
+- [CHANGED] An element end a strategy's contingency trips stays out whatever its actions do with it (the
+  action's move of it is dropped, the rest applies), instead of the row being reported unsupported.
+- [CHANGED] ``Action.apply_to`` leaves a half-open branch half-open when it moves the closed end
+  (lightsim2grid's ``change_bus*`` alone reconnects the open one).
+- [ADDED] ``strategy_warm_start`` with ``outer_loops=True``: a strategy resumes from its contingency's
+  outer-loop state too (moved targets, frozen buses, regimes, taps), kept as the contingency finishes,
+  as lightsim2grid's batch row resuming from a solve; ``get_row_status`` / ``get_row_iterations`` /
+  ``get_outer_results`` / the physical checks have one entry per row (contingencies, then strategies).
+- [ADDED] C++/CUDA unit tests (``tests/cpp``, ctest), opt-in with ``-DGPUSIM2GRID_BUILD_TESTS=ON``; a
+  test needing a GPU is skipped without one.
+
 [0.3.0] 2026-11-16
 --------------------
 - [ADDED] An sdist installable with ``pip install gpusim2grid[cuda13]``: the isolated build takes nvcc and

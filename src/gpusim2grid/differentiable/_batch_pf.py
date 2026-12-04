@@ -196,9 +196,9 @@ its slack weights and its masked / pinned rows all come from the source),
 then solves Jᵀ chunk by chunk. Nothing is copied in the forward and nothing
 but ``V`` is kept until the backward, whatever ``n_scen``; the extra cost is
 one reload + Jacobian fill per ``batch_size`` rows in each backward. With
-``snapshot_jacobian=True`` the snapshot is just ``V``, but every continuous
-forward still rebuilds the batch source today, so a backward must come before
-the next forward in both modes (and ``torch.autograd.gradcheck``, which runs
+``snapshot_jacobian=True`` the snapshot is just ``V``, but any forward may change
+the batch source the backward reads (a hot one too: the slack weights follow
+the injections), so a backward must come before the next forward in both modes (and ``torch.autograd.gradcheck``, which runs
 several forwards first, cannot be used: check with central differences).
 """
 
@@ -210,6 +210,7 @@ from torch import Tensor
 
 from .. import _gpusim2grid as _cpp
 from .._ls2g_utils import extract_branch_data, gen_v_driven_columns, GEN_V_CONFLICT_TOL
+from .._outer_loops import OuterLoopsBackend
 from ..scenario_sweep.gpu_facade import ScenarioSweepGPU
 from ._flows import compute_flows as _compute_flows_torch
 
@@ -381,12 +382,14 @@ class BatchPowerFlow:
     def from_lsgrid(cls, grid, *, nb_iter=4, handle_disconnected_grid=False,
                     strategy="direct_refactor_every", snapshot_jacobian=False,
                     device=None, reordering_alg=None, matching_alg=None,
-                    pivot_epsilon_alg=None, ir_n_steps=0, linear_solver="cudss",
+                    pivot_epsilon_alg=None, ir_n_steps=0, linear_solver=None, linear_solver_options=None, diagnostics=None,
+                    cudss_tail=None, own_lu_tail=None,
                     use_distributed_slack=True, scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
                     init_from_n_powerflow=True, max_iter_base=10, tol_base=1e-8,
                     precision=None, gen_v_conflict_tol=GEN_V_CONFLICT_TOL,
                     redistribute_slack=False, scheduling=None, batch_size=None,
-                    nb_iter_per_round=1, tol=None, outer_loops=False, keep_outer_trace=False):
+                    nb_iter_per_round=1, tol=None, outer_loops=False, keep_outer_trace=False,
+                    outer_loops_backend=OuterLoopsBackend.HOST):
         """Build from a *solved* lightsim2grid grid (``grid.ac_pf`` done).
 
         The keyword arguments are :class:`gpusim2grid.ScenarioSweepGPU`'s
@@ -404,6 +407,8 @@ class BatchPowerFlow:
         :class:`ScenarioSweepGPU`), and the gradient is lightsim2grid's through
         them: the one of each row's last inner solve, every decision of its loops
         held (see the module docstring), ``redistribute_slack`` included.
+        ``outer_loops_backend`` (:class:`~gpusim2grid.OuterLoopsBackend` or its string) is
+        :class:`ScenarioSweepGPU`'s.
         """
         sweep = ScenarioSweepGPU(
             grid, init_from_n_powerflow=init_from_n_powerflow, precision=precision,
@@ -412,13 +417,16 @@ class BatchPowerFlow:
             reordering_alg=reordering_alg, matching_alg=matching_alg,
             pivot_epsilon_alg=pivot_epsilon_alg, ir_n_steps=ir_n_steps,
             linear_solver=linear_solver,
+            linear_solver_options=linear_solver_options, diagnostics=diagnostics,
+            cudss_tail=cudss_tail, own_lu_tail=own_lu_tail,
             scaling_max_voltage_change=scaling_max_voltage_change,
             max_dVa=max_dVa, max_dVm=max_dVm,
             use_distributed_slack=use_distributed_slack,
             # a row's angles must not depend on the other rows' topologies
             reference_slack="grid",
             scheduling=scheduling, nb_iter_per_round=nb_iter_per_round, tol=tol,
-            outer_loops=outer_loops, keep_outer_trace=keep_outer_trace)
+            outer_loops=outer_loops, keep_outer_trace=keep_outer_trace,
+            outer_loops_backend=outer_loops_backend)
         sweep.strategy = strategy
         pf = cls(sweep, snapshot_jacobian=snapshot_jacobian,
                  gen_v_conflict_tol=gen_v_conflict_tol, batch_size=batch_size)
@@ -684,6 +692,16 @@ class BatchPowerFlow:
     def timings(self):
         """:class:`BatchTimings` of the last call (+ cumulative adjoint counters)."""
         return self._solver.timings
+
+    def effective_options(self):
+        """:class:`gpusim2grid.OptionsReport` of the last forward (see
+        :meth:`gpusim2grid.ScenarioSweepGPU.effective_options`)."""
+        return self._solver.effective_options()
+
+    def diagnostic_data(self):
+        """:class:`gpusim2grid.DiagnosticsReport` of the last forward (and of the backward
+        passes before it; see :meth:`gpusim2grid.ScenarioSweepGPU.diagnostic_data`)."""
+        return self._solver.diagnostic_data()
 
     @property
     def sweep(self):
@@ -1140,13 +1158,14 @@ class _BatchPowerFlowOp(torch.autograd.Function):
                 "gradient belongs to, overwriting its Jacobians on the GPU. Call "
                 "backward() before the next forward(), or build the model with "
                 "snapshot_jacobian=True to keep a copy per forward.")
+        if ctx.snapshot and ctx.continuous and solver.run_counter != ctx.run_id:
+            raise RuntimeError(
+                "BatchPowerFlow.backward: another forward() ran after the one this "
+                "gradient belongs to. With scheduling='continuous' the backward rebuilds "
+                "the Jacobians from the session's batch source, which any forward may "
+                "change (slack weights, masks, topology): call backward() before the "
+                "next forward().")
         if ctx.snapshot and solver.source_build_counter != ctx.source_id:
-            if ctx.continuous:
-                raise RuntimeError(
-                    "BatchPowerFlow.backward: another forward() ran after the one this "
-                    "gradient belongs to. With scheduling='continuous' every forward "
-                    "rebuilds the session's batch source, which the backward needs: "
-                    "call backward() before the next forward().")
             raise RuntimeError(
                 "BatchPowerFlow.backward: another forward() with a different "
                 "topology, generator mask or number of rows ran after the one this "

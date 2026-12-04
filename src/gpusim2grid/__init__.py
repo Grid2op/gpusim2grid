@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Import lightsim2grid first so liblightsim2grid_core.so is loaded into the
 # process: the compiled _gpusim2grid extension links against it (the zero-copy
@@ -19,21 +19,40 @@ from ._build_checks import check_build as _check_build
 _check_build()
 
 from .contingency_analysis import (ContingencyAnalysisGPU, optimize_reference_slack,
-                                   ReactiveLimitsStatus, RowStatus)
+                                   ReactiveLimitsStatus, ResultRows, RowStatus,
+                                   StrategyCondition)
 from .injection_sweep import InjectionSweepGPU
 from .scenario_sweep import ScenarioSweepGPU
 from .acpf_nr import AcPfGPU
-from ._gpusim2grid import warmup
+from ._gpusim2grid import clear_solver_cache, warmup
+from ._outer_loops import OuterLoopsBackend, outer_device_census
+from ._options import (CudssTailOptions, Diagnostics, DiagnosticsReport, OptionsReport, OwnLuOptions,
+                       OwnLuTailOptions, get_default_options, options, reset_default_options, set_default_options)
 
 __all__ = [
     "ContingencyAnalysisGPU",
     "optimize_reference_slack",
     "ReactiveLimitsStatus",
     "RowStatus",
+    "StrategyCondition",
+    "ResultRows",
     "InjectionSweepGPU",
     "ScenarioSweepGPU",
     "AcPfGPU",
     "warmup",
+    "clear_solver_cache",
+    "OuterLoopsBackend",
+    "outer_device_census",
+    "OptionsReport",
+    "OwnLuOptions",
+    "CudssTailOptions",
+    "OwnLuTailOptions",
+    "Diagnostics",
+    "DiagnosticsReport",
+    "set_default_options",
+    "get_default_options",
+    "reset_default_options",
+    "options",
     "get_cmake_dir",
 ]
 

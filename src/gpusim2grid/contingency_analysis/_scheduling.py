@@ -12,6 +12,7 @@ session; ``SchedulingFacadeMixin`` expects ``self._inner``, the engine). See
 docs/dev_notes/continuous_batching.md.
 """
 
+import os
 import warnings
 from enum import IntEnum
 
@@ -41,7 +42,11 @@ _LINEAR_SOLVER_NAME = {v: k for k, v in _LINEAR_SOLVER_MAP.items()}
 
 
 def resolve_linear_solver(value):
-    """'cudss' / 'own_lu' (or the LinearSolver enum) -> enum."""
+    """'cudss' / 'own_lu' (or the LinearSolver enum) -> enum; None -> the process default
+    (gpusim2grid.set_default_options), else 'cudss'."""
+    if value is None:
+        from .._options import get_default_options
+        return _LINEAR_SOLVER_MAP[get_default_options().get("linear_solver", "cudss")]
     if isinstance(value, _LinearSolver):
         return value
     if value not in _LINEAR_SOLVER_MAP:
@@ -111,7 +116,44 @@ def resolve_scheduling(value):
     return _SCHEDULING_MAP[value]
 
 
-class SchedulingEngineMixin:
+class _Removed:
+    """A name this version removed: reading, assigning or calling it raises AttributeError
+    naming what replaced it, instead of an assignment silently creating a plain attribute
+    that nothing reads (``ca.tail_max_groups = 0`` left the tail on)."""
+
+    def __init__(self, replacement):
+        self.replacement = replacement
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def _error(self):
+        return AttributeError(f"{self.name} was removed: {self.replacement}")
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        raise self._error()
+
+    def __set__(self, obj, value):
+        raise self._error()
+
+
+_TAIL_SETTING_GONE = ("the continuous tail has one setting per linear solver, cudss_tail="
+                      "CudssTailOptions(enabled, group_size, nb_groups) and own_lu_tail="
+                      "OwnLuTailOptions(enabled, decrease_start_free_slots, decrease_step_size); "
+                      "e.g. ca.cudss_tail = {'nb_groups': mg, 'group_size': G}")
+_CALIBRATE_GONE = "use calibrate_tail_cudss() (cuDSS only; its result's max_groups is nb_groups)"
+
+
+class _RemovedTailNames:
+    """The tail settings this version replaced (both mixins)."""
+    tail_max_groups = _Removed(_TAIL_SETTING_GONE)
+    tail_group_size = _Removed(_TAIL_SETTING_GONE)
+    calibrate_tail_max_groups = _Removed(_CALIBRATE_GONE)
+
+
+class SchedulingEngineMixin(_RemovedTailNames):
     """For the engine classes (``_ContingencyAnalysisSolver`` & co): expects
     ``self._s`` to be the compiled session and ``self.strategy`` its strategy
     name."""
@@ -156,40 +198,45 @@ class SchedulingEngineMixin:
         self._s.nb_iter_per_round = value
 
     @property
-    def tail_max_groups(self):
-        """Continuous scheduling, the tail: once the queue is empty and the live
-        rows fit in this many groups of ``tail_group_size`` slots, they are
-        moved into the first slots and every later round runs on those groups
-        only, its linear solve on a cuDSS handle of ``tail_group_size``
-        matrices cycled over them (cuDSS 0.8.0's uniform batch costs over an
-        order of magnitude more from 16 matrices on, so the full batch only
-        pays while many rows are live). Default 16; 0 turns the tail off.
-        :meth:`calibrate_tail_max_groups` measures the value for a GPU and a
-        grid. Only with ``strategy='direct_refactor_every'``. A moved row's
-        result is its own up to cuDSS's rounding. Takes effect on the next
-        run()."""
-        return self._s.tail_max_groups
+    def cudss_tail(self):
+        """:class:`gpusim2grid.CudssTailOptions`: the continuous tail with
+        ``linear_solver='cudss'`` -- once the queue is empty the batch shrinks to the live
+        rows by whole groups of ``group_size`` slots (one more cuDSS handle of
+        ``group_size`` matrices cycled over them), once they fit in ``nb_groups`` groups
+        (default ``floor((slots / 2) / group_size)``: half the batch free). A field left
+        None takes its default. Assign a CudssTailOptions, a dict of its fields or None
+        (every default); the object itself is kept, so changing one of its fields takes
+        effect on the next run (no new driver). Kept whatever the linear solver: it applies
+        when the run's is cuDSS. :meth:`effective_options` shows what a run did."""
+        if self._cudss_tail is None:
+            from .._options import CudssTailOptions
+            self._cudss_tail = CudssTailOptions()
+        return self._cudss_tail
 
-    @tail_max_groups.setter
-    def tail_max_groups(self, value):
-        value = int(value)
-        if value < 0:
-            raise ValueError("tail_max_groups must be >= 0 (0 turns the tail off)")
-        self._s.tail_max_groups = value
+    @cudss_tail.setter
+    def cudss_tail(self, value):
+        from .._options import coerce_cudss_tail
+        self._cudss_tail = coerce_cudss_tail(value)
 
     @property
-    def tail_group_size(self):
-        """Continuous scheduling: matrices of the tail's cuDSS handle (see
-        :attr:`tail_max_groups`). Default 15, the largest uniform batch before
-        cuDSS 0.8.0's cost cliff. Takes effect on the next run()."""
-        return self._s.tail_group_size
+    def own_lu_tail(self):
+        """:class:`gpusim2grid.OwnLuTailOptions`: the continuous tail with
+        ``linear_solver='own_lu'`` -- once the queue is empty the batch starts decreasing
+        when ``decrease_start_free_slots`` slots are free, then by ``decrease_step_size``
+        slots at a time (``S - f``, ``S - f - k``, ..., then 1), its linear solve one call on
+        the forward solver's first matrices. Default 1 and 1: as soon as a slot is free, to
+        the live rows. A field left None takes its default. Assign an OwnLuTailOptions, a
+        dict of its fields or None; the object itself is kept (next run, no new driver).
+        Kept whatever the linear solver: it applies when the run's is the own LU."""
+        if self._own_lu_tail is None:
+            from .._options import OwnLuTailOptions
+            self._own_lu_tail = OwnLuTailOptions()
+        return self._own_lu_tail
 
-    @tail_group_size.setter
-    def tail_group_size(self, value):
-        value = int(value)
-        if value < 1:
-            raise ValueError("tail_group_size must be >= 1")
-        self._s.tail_group_size = value
+    @own_lu_tail.setter
+    def own_lu_tail(self, value):
+        from .._options import coerce_own_lu_tail
+        self._own_lu_tail = coerce_own_lu_tail(value)
 
     @property
     def linear_solver(self):
@@ -207,10 +254,15 @@ class SchedulingEngineMixin:
           ``'none'``, ``'ls2g_constrained'`` (same as the default),
           ``'ls2g_constrained_nd'`` and ``'ls2g_constrained_minfill'`` (MinFill
           whatever the grid's setting) are taken too. A pivot below ``1e-12 * max|J|`` (``1e-5`` in an FP32 build) is clamped (counted by
-          ``timings.cudss_npivots_*`` with ``GPUSIM2GRID_COUNT_PIVOTS=1``);
+          ``timings.cudss_npivots_*`` with ``diagnostics={'count_pivots': True}``);
           ``ir_n_steps`` refines. ``matching_alg`` must stay ``'none'``.
 
+        None (the constructor's default) is the process default
+        (:func:`gpusim2grid.set_default_options`), else ``'cudss'``, read at every run.
+
         Takes effect on the next run (a new driver)."""
+        if self._linear_solver_origin != "argument":
+            return _LINEAR_SOLVER_NAME[resolve_linear_solver(None)]
         return _LINEAR_SOLVER_NAME[self._s.linear_solver]
 
     @linear_solver.setter
@@ -218,6 +270,140 @@ class SchedulingEngineMixin:
         ls = resolve_linear_solver(value)
         self._check_own_lu(linear_solver=ls)
         self._s.linear_solver = ls
+        # the run options report: None restores the default, anything else is an argument
+        self._linear_solver_origin = "default" if value is None else "argument"
+
+    @property
+    def linear_solver_options(self):
+        """:class:`gpusim2grid.OwnLuOptions`: the options of ``linear_solver='own_lu'``
+        (own LU top, its low-rank first steps, the pivot clamp, ...). A field left None
+        is not given: its ``GPUSIM2GRID_*`` variable decides, else the built-in default;
+        a given one wins over the variable. Assign an OwnLuOptions, a dict of its fields
+        or None (nothing given). The object itself is kept: changing one of its fields
+        takes effect on the next run, like assigning it (a new driver when the options
+        change). :meth:`effective_options` shows what a run used."""
+        if self._linear_solver_options is None:
+            from .._options import OwnLuOptions
+            self._linear_solver_options = OwnLuOptions()
+        return self._linear_solver_options
+
+    @linear_solver_options.setter
+    def linear_solver_options(self, value):
+        from .._options import coerce_own_lu_options
+        self._linear_solver_options = coerce_own_lu_options(value)
+
+    @property
+    def diagnostics(self):
+        """:class:`gpusim2grid.Diagnostics`: the diagnostics that cost something (pivot
+        counts, the profile of the outer loops and of the low-rank path, the low-rank
+        residual check, the J dump), off by default. A field left None is not given: its
+        ``GPUSIM2GRID_*`` variable decides. Assign a Diagnostics, a dict of its fields or
+        None; the object itself is kept, so changing a field takes effect on the next run
+        (a new driver when they change). What a run measured: :meth:`diagnostic_data`."""
+        if self._diagnostics is None:
+            from .._options import Diagnostics
+            self._diagnostics = Diagnostics()
+        return self._diagnostics
+
+    @diagnostics.setter
+    def diagnostics(self, value):
+        from .._options import coerce_diagnostics
+        self._diagnostics = coerce_diagnostics(value)
+
+    def _resolved_tail_config(self, pd=None):
+        """The TailConfig of the next run: both tails, argument > process default > default."""
+        from .._options import check_tail_options, process_default_values, resolve_tail_config
+        for t in (self._cudss_tail, self._own_lu_tail):
+            if t is not None:
+                check_tail_options(t)
+        return resolve_tail_config(self._cudss_tail, self._own_lu_tail,
+                                   process_default_values() if pd is None else pd)
+
+    def _push_run_options(self):
+        """Right before a run: every solver option resolved once (argument, then the
+        environment as it is now, then the default) into the complete config the session
+        takes -- a field changed since it was assigned included --, and the timers' mode
+        set. ValueError on a malformed variable or an out-of-range field. With
+        linear_solver='cudss' the own LU options do nothing: their variables are not read
+        (a stale or malformed one must not refuse the run; the report warns about it) and
+        the session gets the default OwnLuConfig."""
+        from .._gpusim2grid import OwnLuConfig, set_async_timers
+        from .._options import (check_diagnostics, check_own_lu_options, process_default_values, resolve,
+                                resolve_diagnostics_config, resolve_own_lu_config)
+        pd = process_default_values()
+        if self._linear_solver_origin != "argument":       # the process default may have changed
+            ls = resolve_linear_solver(None)
+            self._check_own_lu(linear_solver=ls)
+            self._s.linear_solver = ls
+        opts = self._linear_solver_options
+        if opts is not None:
+            check_own_lu_options(opts)
+        self._s.own_lu_config = (resolve_own_lu_config(opts, os.environ, pd)
+                                 if self._s.linear_solver == _LinearSolver.OwnLu else OwnLuConfig())
+        if self._diagnostics is not None:
+            check_diagnostics(self._diagnostics)
+        self._s.diagnostics_config = resolve_diagnostics_config(self._diagnostics, os.environ, pd)
+        self._s.tail_config = self._resolved_tail_config(pd)
+        set_async_timers(bool(resolve("async_timers", os.environ, process_default=pd.get("async_timers")).value))
+
+    # ------------------------------------------------------------ run options report
+    _linear_solver_origin = "default"
+    _linear_solver_options = None
+    _diagnostics = None
+    _cudss_tail = None
+    _own_lu_tail = None
+    _last_options = None
+    _last_diagnostics = None
+
+    def _options_context(self):
+        from .._gpusim2grid import get_async_timers
+        from .._options import (RunContext, diagnostics_arguments, own_lu_arguments, process_default_values, resolve,
+                                tail_arguments)
+        pd = process_default_values()
+        arg = (_LINEAR_SOLVER_NAME[self._s.linear_solver] if self._linear_solver_origin == "argument" else None)
+        ls = resolve("linear_solver", {}, argument=arg, process_default=pd.get("linear_solver"))
+        return RunContext(ls, applied=self._s.get_linear_solver_applied(),
+                          reordering_alg=self._s.reordering_alg.name,
+                          arguments={**own_lu_arguments(self._linear_solver_options),
+                                     **diagnostics_arguments(self._diagnostics),
+                                     **tail_arguments(self._cudss_tail, self._own_lu_tail)},
+                          process_defaults=pd, async_timers=get_async_timers(),
+                          tail_applied=self._s.get_tail_applied())
+
+    def _record_run_options(self):
+        """Right after a run: the report of what it used and what it measured, kept here and
+        stored in that run's timings (``timings.options`` / ``timings.diagnostics``,
+        ``to_dict()["options"]`` / ``["diagnostics"]``)."""
+        from .._options import DiagnosticsReport, build_report
+        report = build_report(self._options_context())
+        self._last_options = report
+        self._s.set_run_options(report.to_records(), report.warnings)
+        self._last_diagnostics = DiagnosticsReport(self._s.collect_diagnostics())
+
+    def diagnostic_data(self):
+        """:class:`gpusim2grid.DiagnosticsReport`: what the last run measured about itself
+        -- the batch solvers' launch structure, the own LU top's low-rank path's counts
+        (matrices classified, candidates, solved by columns...), and with
+        :attr:`diagnostics` the outer-loop models' and the low-rank phases' wall times, the
+        low-rank residuals. ``print()`` it for a table; the same entries travel with that
+        run's timings (``timings.to_dict()["diagnostics"]``). Empty before the first run."""
+        from .._options import DiagnosticsReport
+        return self._last_diagnostics if self._last_diagnostics is not None else DiagnosticsReport()
+
+    def effective_options(self):
+        """:class:`gpusim2grid.OptionsReport`: the options of the last run -- per option
+        the requested value, its origin (``'argument'``, ``'process_default'``,
+        ``'env_var'`` or ``'default'``: who set it, not whether it differs from the
+        default), what the solver applied (``'-'``: no read-back, or that path did not
+        run) and a note (e.g. why the low-rank path stayed off, how many matrices took
+        it) -- and warnings for ``GPUSIM2GRID_*`` variables that are unknown or have no
+        effect. ``print()`` it for a table; the same rows travel with that run's timings
+        (``timings.to_dict()["options"]``). Before the first run: what the next run would
+        be asked to use, nothing applied yet. See docs/dev_notes/run_options.md."""
+        if self._last_options is not None:
+            return self._last_options
+        from .._options import build_report
+        return build_report(self._options_context())
 
     def _check_own_lu(self, linear_solver=None, reordering_alg=None, matching_alg=None):
         """ValueError if the session's settings, with the given ones (enums)
@@ -229,21 +415,23 @@ class SchedulingEngineMixin:
         _check_own_lu_config(self._s.reordering_alg if reordering_alg is None else reordering_alg,
                              self._s.matching_alg if matching_alg is None else matching_alg)
 
-    def calibrate_tail_max_groups(self, n_repeat=5, batch_size=None):
-        """Measure a :attr:`tail_max_groups` for this grid on this GPU: the
-        base case's Jacobian refactorized and solved ``n_repeat`` times on a
-        cuDSS handle of ``batch_size`` matrices (None: :attr:`batch_size`) and
-        on one of :attr:`tail_group_size` matrices. Returns the
-        ``TailCalibration`` (``t_full_ms``, ``t_group_ms``, ``max_groups =
-        floor(t_full_ms / t_group_ms)``, what the tail's rule compares); sets
-        nothing. With ``linear_solver='own_lu'`` the tail runs k groups as one
-        solve on the first k·``tail_group_size`` matrices, so ``max_groups`` is
-        the largest k whose such prefix is still faster than the full batch
-        (bisected; ``t_group_ms`` is the one-group prefix). The tail also runs
-        the Newton kernels on fewer slots, so ``max_groups`` is conservative.
-        Allocates ``batch_size`` systems and their factors while it runs."""
-        return self._s.calibrate_tail_max_groups(
-            int(n_repeat), -1 if batch_size is None else int(batch_size))
+    def calibrate_tail_cudss(self, n_repeat=5, batch_size=None, group_size=None):
+        """Measure a :attr:`cudss_tail` ``nb_groups`` for this grid on this GPU: the base
+        case's Jacobian refactorized and solved ``n_repeat`` times with cuDSS on a handle of
+        ``batch_size`` matrices (None: :attr:`batch_size`) and on one of ``group_size``
+        matrices (None: the cuDSS tail's, 15 by default). Returns the ``TailCalibration``
+        (``t_full_ms``, ``t_group_ms``, ``nb_groups = floor(t_full_ms / t_group_ms)``: the
+        tail's groups pay while they cost less than the full batch); sets nothing --
+        assign it yourself (``ca.cudss_tail.nb_groups = c.nb_groups``): a run never
+        calibrates, it must not depend on timings. cuDSS whatever :attr:`linear_solver`:
+        the own LU's tail needs no measurement (:attr:`own_lu_tail`). The tail also runs the
+        Newton kernels on fewer slots, so the value is conservative. Allocates
+        ``batch_size`` systems and their factors while it runs."""
+        g = self._resolved_tail_config().cudss.group_size if group_size is None else int(group_size)
+        if g < 1:
+            raise ValueError("group_size must be >= 1")
+        return self._s.calibrate_tail_cudss(
+            int(n_repeat), -1 if batch_size is None else int(batch_size), g)
 
     @property
     def tol(self):
@@ -285,9 +473,35 @@ class SchedulingEngineMixin:
                 "record", RuntimeWarning, stacklevel=3)
 
 
-class SchedulingFacadeMixin:
+class SchedulingFacadeMixin(_RemovedTailNames):
     """For the ``*GPU`` facades: expects ``self._inner`` (an engine carrying
     :class:`SchedulingEngineMixin`)."""
+
+    def effective_options(self):
+        """See :meth:`SchedulingEngineMixin.effective_options`."""
+        return self._inner.effective_options()
+
+    def diagnostic_data(self):
+        """See :meth:`SchedulingEngineMixin.diagnostic_data`."""
+        return self._inner.diagnostic_data()
+
+    @property
+    def diagnostics(self):
+        """See :attr:`SchedulingEngineMixin.diagnostics`."""
+        return self._inner.diagnostics
+
+    @diagnostics.setter
+    def diagnostics(self, value):
+        self._inner.diagnostics = value
+
+    @property
+    def linear_solver_options(self):
+        """See :attr:`SchedulingEngineMixin.linear_solver_options`."""
+        return self._inner.linear_solver_options
+
+    @linear_solver_options.setter
+    def linear_solver_options(self, value):
+        self._inner.linear_solver_options = value
 
     @property
     def linear_solver(self):
@@ -317,26 +531,26 @@ class SchedulingFacadeMixin:
         self._inner.nb_iter_per_round = value
 
     @property
-    def tail_max_groups(self):
-        """See :attr:`SchedulingEngineMixin.tail_max_groups`."""
-        return self._inner.tail_max_groups
+    def cudss_tail(self):
+        """See :attr:`SchedulingEngineMixin.cudss_tail`."""
+        return self._inner.cudss_tail
 
-    @tail_max_groups.setter
-    def tail_max_groups(self, value):
-        self._inner.tail_max_groups = value
+    @cudss_tail.setter
+    def cudss_tail(self, value):
+        self._inner.cudss_tail = value
 
     @property
-    def tail_group_size(self):
-        """See :attr:`SchedulingEngineMixin.tail_group_size`."""
-        return self._inner.tail_group_size
+    def own_lu_tail(self):
+        """See :attr:`SchedulingEngineMixin.own_lu_tail`."""
+        return self._inner.own_lu_tail
 
-    @tail_group_size.setter
-    def tail_group_size(self, value):
-        self._inner.tail_group_size = value
+    @own_lu_tail.setter
+    def own_lu_tail(self, value):
+        self._inner.own_lu_tail = value
 
-    def calibrate_tail_max_groups(self, n_repeat=5, batch_size=None):
-        """See :meth:`SchedulingEngineMixin.calibrate_tail_max_groups`."""
-        return self._inner.calibrate_tail_max_groups(n_repeat, batch_size)
+    def calibrate_tail_cudss(self, n_repeat=5, batch_size=None, group_size=None):
+        """See :meth:`SchedulingEngineMixin.calibrate_tail_cudss`."""
+        return self._inner.calibrate_tail_cudss(n_repeat, batch_size, group_size)
 
     @property
     def tol(self):

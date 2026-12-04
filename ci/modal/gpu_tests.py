@@ -40,8 +40,8 @@ PRECISION = os.environ.get("G2G_PRECISION", "fp64")
 GPU = os.environ.get("G2G_GPU", "T4")
 LS2G_REQ = os.environ.get("G2G_LS2G_REQ", "lightsim2grid>=1.3.1")
 CUDA_MAJOR = CUDA.split(".")[0]
-# Must match the Python the wheels were built with (ubuntu22.04's python3.10).
-PY = "3.10"
+# Must match the Python the wheels were built with (PYTHON_VERSION in build.yml).
+PY = "3.12"
 
 # The CUDA libraries, cuDSS and lightsim2grid all from PyPI (no compiler needed),
 # with the requirements of pyproject.toml / the build workflow.
