@@ -407,21 +407,28 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
 
 
 def test_low_rank_candidates_are_the_matrices_taken(case118, clean_env):
-    """"candidates" counts the matrices that took the path, as the report does: none when every
-    factorization has fewer than low_rank_min_matrices, whatever the samples kept (with fewer
-    kept than that, lr_classify stops there: none is counted as a candidate factorized)."""
+    """"candidates" counts the matrices that took the path, as the report does; the candidates of
+    a factorization with fewer than low_rank_min_matrices of them are factorized, counted apart.
+    low_rank_max_rows=2 makes the full check stricter than the samples (most N-1 rows of case118
+    change 3 or 4 rows): every factorization then has a few candidates, too few for a minimum of 32."""
     if _cpp.is_fp32:
         pytest.skip("the low-rank path is FP64 only")
-    ca = _n1(case118, "own_lu", linear_solver_options={"top": True, "low_rank": True,
-                                                       "low_rank_min_matrices": 10 ** 6})
-    ca.compute(batch_size=64)
-    if not _top_built(ca):
-        pytest.skip("own LU top not compiled in")
-    d = ca.diagnostic_data()
-    assert d["forward/low_rank", "candidates"] == 0 == ca.solver._s.get_linear_solver_applied().low_rank_matrices_taken
-    assert d["forward/low_rank", "kept by the samples"] > 0
-    assert d["forward/low_rank", "candidates factorized (fewer than low_rank_min_matrices)"] == 0
 
+    def run(min_matrices: int) -> tuple:
+        opts = {"top": True, "low_rank": True, "low_rank_max_rows": 2, "low_rank_min_matrices": min_matrices}
+        ca = _n1(case118, "own_lu", linear_solver_options=opts)
+        ca.compute(batch_size=64)
+        if not _top_built(ca):
+            pytest.skip("own LU top not compiled in")
+        d = ca.diagnostic_data()
+        return (d["forward/low_rank", "kept by the samples"], d["forward/low_rank", "candidates"],
+                d["forward/low_rank", "candidates factorized (fewer than low_rank_min_matrices)"],
+                ca.solver._s.get_linear_solver_applied().low_rank_matrices_taken)
+
+    kept, cand, short, taken = run(1)                    # every candidate takes the path
+    assert 0 < cand == taken < kept and short == 0
+    kept32, cand32, short32, taken32 = run(32)           # the same candidates, too few per factorization
+    assert kept32 == kept and cand32 == 0 == taken32 and short32 == cand
 
 def test_count_pivots_by_argument_or_variable(case118, clean_env):
     """count_pivots fills timings.cudss_npivots_* whichever way it is asked for, the
