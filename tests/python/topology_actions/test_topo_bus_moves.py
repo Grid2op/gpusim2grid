@@ -13,12 +13,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
-from _typing_helpers import nn
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
-
-from _topo_helpers import (
-    ElementRef,
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.nonnull import nn
+from tests.python.helpers.topo import (
     Strategy,
     assert_row_matches,
     batch_V_global,
@@ -30,7 +29,7 @@ from _topo_helpers import (
     oracle,
     with_current_limits,
 )
-from conftest import requires_gpu
+from tests.python.helpers.topo_bus_moves import _branch_ends, _move
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -39,36 +38,10 @@ if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid.actions import Action
 
-
 pytestmark = [requires_gpu, pytest.mark.skipif(not have_ls2g_bridge, reason="needs the lightsim2grid bridge")]
 
 BATCH: int = 8
 SUB: int = 3  # case14 bus 4 (0-based 3): 2 lines, 2 transformers, 1 load
-
-
-def _branch_ends(grid: LSGrid, sub: int) -> list[ElementRef]:
-    """[(kind, element id)] of the branch ends standing on substation ``sub`` (base bus)."""
-    ends: list[ElementRef] = []
-    for el in grid.get_lines():
-        if el.bus1_id == sub:
-            ends.append(("line_bus1", el.id))
-        if el.bus2_id == sub:
-            ends.append(("line_bus2", el.id))
-    for t in grid.get_trafos():
-        if t.bus1_id == sub:
-            ends.append(("trafo_bus1", t.id))
-        if t.bus2_id == sub:
-            ends.append(("trafo_bus2", t.id))
-    return ends
-
-
-def _move(grid: LSGrid, sub: int, elements: list[ElementRef]) -> Action:
-    from gpusim2grid.actions import Action
-
-    kw: dict[str, dict[int, int]] = {}
-    for kind, el in elements:
-        kw.setdefault(kind, {})[int(el)] = bus2(grid, sub)
-    return Action(**kw)
 
 
 def _split_sub3(grid: LSGrid) -> Action:
@@ -244,7 +217,6 @@ def test_flows_of_moved_branches(settings: dict[str, Any], solver_atol: float):
     np.testing.assert_allclose(ex_ka[:n_lines], ref.get_line_res2()[3], atol=10 * solver_atol, rtol=0)
 
 
-
 @pytest.mark.parametrize("settings", ca_settings())
 def test_loading_and_current_violations_of_moved_branches(settings: dict[str, Any]):
     """get_max_loading and the current violations read a moved branch's current at its new bus:
@@ -322,7 +294,6 @@ def test_generator_moves_lightsim2grid_refuses_are_unsupported():
     assert "slack" in reasons[1], reasons
 
 
-
 @pytest.mark.parametrize("settings", ca_settings())
 def test_closed_end_of_a_half_open_branch_moves(settings: dict[str, Any], solver_atol: float):
     """A line open at one end in the base case: its closed end moves to bus 2 of its substation
@@ -354,7 +325,7 @@ def _case14_with_group() -> LSGrid:
     import pandapower as pp
     import pandapower.networks as pn
 
-    from _topo_helpers import _two_busbars
+    from tests.python.helpers.topo import _two_busbars
 
     net = cast("pandapowerNet", pn.case14())
     first = net.gen.index[net.gen.bus == 1][0]
@@ -650,7 +621,7 @@ def _case14_two_shunts() -> LSGrid:
     import pandapower as pp
     import pandapower.networks as pn
 
-    from _topo_helpers import _two_busbars
+    from tests.python.helpers.topo import _two_busbars
 
     net = cast("pandapowerNet", pn.case14())
     pp.create_shunt(net, bus=4, q_mvar=-6.0, p_mw=1.5)

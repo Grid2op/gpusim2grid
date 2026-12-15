@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
-from _typing_helpers import nn
 
 from gpusim2grid import ResultRows, StrategyCondition
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
-
-from _topo_helpers import (
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.nonnull import nn
+from tests.python.helpers.topo import (
     MAX_IT,
     Strategy,
     assert_row_matches,
@@ -29,7 +29,6 @@ from _topo_helpers import (
     oracle,
     with_current_limits,
 )
-from conftest import requires_gpu
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid

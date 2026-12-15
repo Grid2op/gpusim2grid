@@ -147,14 +147,9 @@ ignore = ["ANN401"]
 "tests/**" = ["ANN001", "ANN201"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["gpusim2grid"]
-# the helper modules tests / benchmarks / examples import by name, next to them
+known-first-party = ["gpusim2grid", "tests"]
+# the helper modules benchmarks / examples import by name, next to them
 known-local-folder = [
-  "conftest",
-  "_topo_helpers",
-  "_jacobian_ref",
-  "_outer_device_helpers",
-  "test_*",
   "_grid_setup",
   "_aux_sweep",
   "outer_loops",
@@ -163,7 +158,8 @@ known-local-folder = [
 
 [tool.pyright]
 # Pylance / pyright: stubs of the compiled modules (tools/generate_stubs.sh, git-ignored), and
-# the test helpers imported by name (conftest, _topo_helpers).
+# the helpers the benchmarks / examples / build-backend tests import by name (the tests are a
+# package: they resolve from the repository root).
 #
 #   tools/generate_stubs.sh && pyright          # what CI runs (build.yml)
 #
@@ -185,9 +181,6 @@ typeCheckingMode = "standard"
 reportMissingModuleSource = "none"
 stubPath = "typings"
 extraPaths = [
-  "tests/python",
-  "tests/python/topology_actions",
-  "tests/python/outer_device",
   "examples",
   "benchmarks",
   "benchmarks/topology_actions",

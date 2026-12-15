@@ -246,19 +246,19 @@ jobs:
             tests: tests/python
           - ls2g: min
             tests: >-
-              tests/python/test_base_case.py
-              tests/python/test_augmented_features.py
-              tests/python/test_contingency_batch.py
-              tests/python/test_injection_batch.py
-              tests/python/test_scenario_sweep.py
-              tests/python/test_scenario_sweep_gen_contingency.py
-              tests/python/test_handle_disconnected_grid.py
-              tests/python/test_limit_violations.py
-              tests/python/test_bus_q_violations.py
-              tests/python/test_gen_pv_release_violations.py
-              tests/python/test_redistribute_slack.py
-              tests/python/test_batch_power_flow.py
-              tests/python/test_outer_loops_batch.py
+              tests/python/base_case/test_base_case.py
+              tests/python/base_case/test_augmented_features.py
+              tests/python/contingency/test_contingency_batch.py
+              tests/python/scenario_sweep/test_injection_batch.py
+              tests/python/scenario_sweep/test_scenario_sweep.py
+              tests/python/scenario_sweep/test_scenario_sweep_gen_contingency.py
+              tests/python/contingency/test_handle_disconnected_grid.py
+              tests/python/violations/test_limit_violations.py
+              tests/python/violations/test_bus_q_violations.py
+              tests/python/violations/test_gen_pv_release_violations.py
+              tests/python/slack/test_redistribute_slack.py
+              tests/python/differentiable/test_batch_power_flow.py
+              tests/python/outer_loops/test_outer_loops_batch.py
     env:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}

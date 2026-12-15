@@ -61,7 +61,7 @@ session's topology (an all-empty trip list per row; a warm source rebuild)
 or generator mask (an all-False mask, which also releases the reserved
 structure: a cold rebuild). So the same inputs always give the same answer
 whatever the previous call was -- verified in
-``tests/python/test_batch_power_flow.py``.
+``tests/python/differentiable/test_batch_power_flow.py``.
 
 Adjoint math (batched)
 ----------------------

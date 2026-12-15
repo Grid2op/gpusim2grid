@@ -13,7 +13,7 @@ They derive from a small ``StrEnum`` shim here, since ``enum.StrEnum`` needs Pyt
 
 Each enum has a ``*Name`` ``Literal`` alias of its values, for annotating a parameter that
 takes the plain string too (``strategy: StrategyLike``): a type checker then flags a
-misspelt string at the call site. ``tests/python/typing/test_enums.py`` keeps each alias
+misspelt string at the call site. ``tests/python/type_checks/test_enums.py`` keeps each alias
 equal to its enum's values.
 """
 

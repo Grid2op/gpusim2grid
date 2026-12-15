@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
-from conftest import parity_tol, requires_gpu
+from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.device_facades import _same_decisions
+from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 
 if TYPE_CHECKING:
     from gpusim2grid.enums import OuterLoopsBackendLike
@@ -25,9 +26,6 @@ if TYPE_CHECKING:
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
 N_ROWS: int = 8
-#: a decision's value and limit are read back from its text, printed with std::ostream's default
-#: 6 significant digits: they agree to that, not to rounding
-TRACE_PRINT_RTOL: float = 1e-5
 
 
 @pytest.fixture(scope="module")
@@ -435,8 +433,7 @@ def test_generator_contingencies_on_a_voltage_control_group(qmax: tuple[float, .
     1e-10 pu differed by one between host and device, either way and on either case from run to
     run of the same build -- most likely cuDSS's perturbed pivots, which the refinement corrects"""
     from gpusim2grid import ContingencyAnalysisGPU
-
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     regulators = ("B3-G", "B6-G", "B8-G")
     grid = cpu._ieee14_remote_group(qmax, regulators, scale=1.05)
@@ -539,8 +536,7 @@ def test_contingency_analysis_dist_newton(init_from_n: bool):
     unit pushed past its limit parked (resumed rows: parked from the start, by the grid's own N
     solve)"""
     from gpusim2grid import ContingencyAnalysisGPU
-
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     grid = cpu._case14_dist()
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
@@ -578,7 +574,7 @@ def test_decision_trace(grid: Any, dist: bool):
     from gpusim2grid import ContingencyAnalysisGPU
 
     if dist:
-        import test_outer_model_cpu as cpu
+        from tests.python.helpers import outer_model_cpu as cpu
 
         grid = cpu._case14_dist()
         assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
@@ -608,34 +604,12 @@ def test_decision_trace(grid: Any, dist: bool):
         _same_decisions(list(rh.decisions), list(rd.decisions), f"row {k}")
 
 
-def _same_decisions(host: list[str], dev: list[str], where: str) -> None:
-    """the same decisions: the text (loop, iteration, action, taken, element) exactly, the value
-    and limit to rounding (two sessions agree to ~1e-15 only, see CLAUDE.md)"""
-    import re
-
-    pat = re.compile(r"^(.*), value=(\S+), limit=(\S+)$")
-    assert len(dev) == len(host), f"{where}: {len(dev)} decisions, host {len(host)}\n" + "\n".join(dev)
-    for h, d in zip(host, dev, strict=True):
-        mh, md = pat.match(h), pat.match(d)
-        assert mh is not None and md is not None, (h, d)
-        assert md.group(1) == mh.group(1), f"{where}: {d} != {h}"
-        for j in (2, 3):
-            np.testing.assert_allclose(
-                float(md.group(j)),
-                float(mh.group(j)),
-                rtol=TRACE_PRINT_RTOL,
-                atol=parity_tol("state"),
-                err_msg=f"{where}: {d} != {h}",
-            )
-
-
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_shunt_voltage_control(init_from_n: bool):
     """ShuntVoltageControl: the shunt controllers' susceptances patched per slot by the driver from
     the controls the device writes, the sections each row ends with"""
     from gpusim2grid import ContingencyAnalysisGPU
-
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     grid = cpu._shunt_grid("B9", 12.8, (3, 1))
     assert grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, 1e-10).size > 0
@@ -670,8 +644,7 @@ def test_phase_control(mode: str, init_from_n: bool):
     """PhaseControl: the shifter's block patched per slot by the driver from the taps and controls the
     device writes (the row opening it included), the taps each row ends with and its flows there"""
     from gpusim2grid import ContingencyAnalysisGPU
-
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     p1, i1 = cpu._pst_flow()
     grid = cpu._pst_grid(mode, p1 + 7.0 if mode == "ACTIVE_POWER_CONTROL" else 0.8 * i1)
@@ -722,8 +695,7 @@ def test_transformer_voltage_control(grid_kw: dict[str, Any], init_from_n: bool)
     controls, so checked in lockstep by test_device_model.py), rounded; the taps, decisions and flows
     each row ends with"""
     from gpusim2grid import ContingencyAnalysisGPU
-
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     grid = cpu._tvc_grid("T4-9-1", 12.6, 0.1, **grid_kw)
     assert grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, 1e-10).size > 0

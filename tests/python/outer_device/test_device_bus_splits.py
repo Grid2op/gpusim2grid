@@ -9,15 +9,14 @@ lightsim2grid)."""
 from __future__ import annotations
 
 import os
-import sys
 import warnings
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from _outer_device_helpers import MAX_IT, OUTER, TOL_MVA, needs_fp64, needs_outer_loops
-from conftest import parity_tol, requires_gpu
+from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.outer_device import MAX_IT, OUTER, TOL_MVA, needs_fp64, needs_outer_loops
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -25,8 +24,6 @@ if TYPE_CHECKING:
     from gpusim2grid.enums import OuterLoopsBackendLike
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir, "topology_actions"))
 
 SPLIT_CONTINGENCIES: list[list[int]] = [[], [3], [6]]
 
@@ -41,7 +38,7 @@ def _check_template_mode() -> bool:
 def grid() -> Any:
     import pandapower.networks as pn
 
-    from _topo_helpers import _two_busbars
+    from tests.python.helpers.topo import _two_busbars
 
     net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.0
@@ -112,7 +109,7 @@ def _same_strategies(
             rh.nb_nr_iterations,
         ), f"row {k}"
         if trace:
-            from test_device_facades import _same_decisions
+            from tests.python.helpers.device_facades import _same_decisions
 
             _same_decisions(list(rh.decisions), list(rd.decisions), f"row {k}")
     return host, dev
@@ -121,7 +118,7 @@ def _same_strategies(
 @pytest.mark.parametrize("warm", [True, False], ids=["warm", "from_scratch"])
 def test_bus_splits_device_equals_host(grid: Any, warm: bool):
     """branches moved to a spare bus (the session's buses grow: set_spare_buses)"""
-    from test_topo_outer_warm_start import _splits
+    from tests.python.helpers.topo_outer_warm_start import _splits
 
     host, dev = _same_strategies(grid, _splits(grid), warm)
     assert host.n_spare_buses > 0 and dev.n_spare_buses == host.n_spare_buses
@@ -130,7 +127,7 @@ def test_bus_splits_device_equals_host(grid: Any, warm: bool):
 def test_generator_moves_device_equals_host():
     """a generator moved to a spare bus with a branch end: its new bus regulated (ReactiveLimits
     on it), its former one PQ -- the row's own ReactiveLimits plan"""
-    from test_topo_outer_warm_start import _case14_gen_moves, _gen_moves
+    from tests.python.helpers.topo_outer_warm_start import _case14_gen_moves, _gen_moves
 
     g = _case14_gen_moves()
     _same_strategies(g, _gen_moves(g), False)
@@ -175,7 +172,7 @@ def test_generator_moved_before_a_regulated_bus_device_equals_host():
     """generator 1 moved to a spare bus whose id is below a bus the grid regulates (bus 19): the
     row's ReactiveLimits plan lists its new bus between the grid's ones, the device keeps the row's
     order (its decisions trace too)"""
-    from test_topo_bus_moves import _branch_ends, _move
+    from tests.python.helpers.topo_bus_moves import _branch_ends, _move
 
     g = _case14_gen_on_busbar2()
     gen = g.get_generators()[1]
@@ -190,7 +187,7 @@ def test_rows_masking_only_spare_buses_are_copied_on_the_device(grid: Any, warm:
     their own): masks that change nothing for the loops. The device copies such rows from a
     template instead of setting each up on the host: only the rows capturing a template are
     (the phantom row, the first plain row, the first strategy of each point when warm)"""
-    from test_topo_outer_warm_start import _splits
+    from tests.python.helpers.topo_outer_warm_start import _splits
 
     host, dev = _same_strategies(grid, _splits(grid), warm, handle_disconnected_grid=True)
     if _check_template_mode():
@@ -205,7 +202,7 @@ def test_strategies_of_an_islanding_contingency_are_copied_on_the_device(grid: A
     """a contingency islanding a bus (the transformer feeding case14's leaf bus 7): every strategy
     resuming from it masks that bus too. Its point's template is captured from its first strategy, masks
     kept, and the others -- masking at least those buses -- are copied from it on the device"""
-    from test_topo_outer_warm_start import _splits
+    from tests.python.helpers.topo_outer_warm_start import _splits
 
     n_lines = len(grid.get_lines())
     leaf = [n_lines + t.id for t in grid.get_trafos() if 7 in (t.bus1_id, t.bus2_id)]
@@ -229,8 +226,8 @@ def test_generator_moves_filter_the_grid_plan(before_a_regulated_bus: bool, monk
     (generators leaving / joining a bus, a bus newly regulated) instead of rebuilding them: with
     GPUSIM2GRID_OUTER_CHECK_RL_PLAN each is compared with build_bus_q_plan / collect_units (a difference
     raises), and the rows stay the host's"""
-    from test_topo_bus_moves import _branch_ends, _move
-    from test_topo_outer_warm_start import _case14_gen_moves, _gen_moves
+    from tests.python.helpers.topo_bus_moves import _branch_ends, _move
+    from tests.python.helpers.topo_outer_warm_start import _case14_gen_moves, _gen_moves
 
     monkeypatch.setenv("GPUSIM2GRID_OUTER_CHECK_RL_PLAN", "1")
     if before_a_regulated_bus:

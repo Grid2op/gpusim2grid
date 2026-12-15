@@ -1,7 +1,7 @@
 Change Log
 ===========
 
-[Unreleased]
+[0.4.1] (unreleased)
 --------------------
 - [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
 - [ADDED] ``gpusim2grid.enums``: str enums of the string options (``Strategy``, ``Scheduling``, ``LinearSolverKind``...),
@@ -10,6 +10,8 @@ Change Log
   ``src/``, standard on tests, benchmarks and examples; ``tools/generate_stubs.sh`` then ``pyright``).
 - [FIXED] ``examples/n1_screen.py`` set the read-only ``violation_threshold`` (now a constructor argument there), and
   ``benchmarks/cudss_small_handles.py`` called ``outer_loops.load`` without its OpenLoadFlow parameters.
+- [IMPROVED] Tests in topic packages (``tests/python/<topic>/``), their shared code in ``tests/python/helpers``: no
+  test imports another, no ``sys.path`` edits.
 
 [0.4.0] 2026-12-04
 --------------------

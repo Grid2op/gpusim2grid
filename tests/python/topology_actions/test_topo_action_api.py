@@ -17,8 +17,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-from _topo_helpers import bus2, case14, oracle
-from conftest import requires_gpu
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.topo import bus2, case14, oracle
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -197,8 +197,7 @@ def test_set_actions_reads_and_copies_the_grid_a_fixed_number_of_times(monkeypat
 
     import gpusim2grid.actions as actions_mod
     from gpusim2grid.actions import Action
-
-    from _topo_helpers import make_ca
+    from tests.python.helpers.topo import make_ca
 
     grid = case14()
     ends, deepcopy = actions_mod._element_ends, copy.deepcopy

@@ -22,10 +22,9 @@ import numpy as np
 import pytest
 
 import gpusim2grid._gpusim2grid as _cpp
-
-import test_outer_model_cpu as cpu
-from _outer_device_helpers import needs_fp64, needs_outer_loops
-from conftest import parity_tol, requires_gpu
+from tests.python.helpers import outer_model_cpu as cpu
+from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.outer_device import needs_fp64, needs_outer_loops
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet

@@ -15,8 +15,8 @@ import numpy as np
 import pytest
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
-
-from _topo_helpers import (
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.topo import (
     assert_row_matches,
     batch_V,
     batch_V_global,
@@ -27,7 +27,6 @@ from _topo_helpers import (
     make_ca,
     oracle,
 )
-from conftest import requires_gpu
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid

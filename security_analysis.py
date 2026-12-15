@@ -15,12 +15,11 @@ import pypowsybl.loadflow as lf
 sys.path.insert(0, "/home/donnotben/Documents/gpusim2grid")
 from lightsim2grid.network.from_pypowsybl import bake_outer_loops, init  # noqa: E402
 from lightsim2grid.network.from_pypowsybl._olf_compare import iidm_bus_voltages  # noqa: E402
+from test_real_data import PF_BUGS_ROOT, _discover_pf_bug_files, _enable_max_voltage_change  # noqa: E402
 
 import gpusim2grid  # noqa: E402
 from gpusim2grid import ContingencyAnalysisGPU  # noqa: E402
 from gpusim2grid.contingency_analysis import LimitViolationType  # noqa: E402
-
-from test_real_data import PF_BUGS_ROOT, _discover_pf_bug_files, _enable_max_voltage_change  # noqa: E402
 
 KCL_TOL = 1e-4
 NB_ITER = int(sys.argv[3]) if len(sys.argv) > 3 else 10

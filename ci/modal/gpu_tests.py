@@ -9,7 +9,7 @@ pytest:
 
     G2G_WHEELS=path/to/wheels modal run ci/modal/gpu_tests.py
     G2G_WHEELS=... modal run ci/modal/gpu_tests.py --pytest-args "-x -k contingency"
-    G2G_WHEELS=... modal run ci/modal/gpu_tests.py --tests "tests/python/test_base_case.py"
+    G2G_WHEELS=... modal run ci/modal/gpu_tests.py --tests "tests/python/base_case/test_base_case.py"
 
 G2G_WHEELS is a directory holding the gpusim2grid wheel (the
 `gpusim2grid-wheel-cu13-fp64` artifact of a build run). The image below never changes with the code, so Modal
@@ -69,6 +69,8 @@ if modal.is_local():
         image.add_local_dir(WHEELS, "/wheels")
         .add_local_dir(REPO / "tests" / "python", "/root/tests/python",
                        ignore=["**/__pycache__"])
+        # the tests are a package (tests.python...): its root __init__.py too
+        .add_local_file(REPO / "tests" / "__init__.py", "/root/tests/__init__.py")
     )
 
 app = modal.App("gpusim2grid-gpu-tests")
@@ -93,8 +95,7 @@ def run_tests(pytest_args: str, tests: str = "tests/python") -> int:
     # Refuse a green run where every requires_gpu test just skipped, or a
     # wheel of the wrong precision.
     check = (
-        "import sys; sys.path.insert(0, 'tests/python')\n"
-        "from conftest import _cuda_device_count\n"
+        "from tests.python.helpers.common import _cuda_device_count\n"
         "assert _cuda_device_count() > 0, 'no CUDA device visible (driver too old?)'\n"
         "from gpusim2grid import _gpusim2grid as m\n"
         f"assert bool(m.is_fp32) == {PRECISION == 'fp32'}, 'wrong precision'\n"

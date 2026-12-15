@@ -15,9 +15,8 @@ import numpy as np
 import pytest
 
 from gpusim2grid.actions import Action
-
-from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
-from conftest import parity_tol, requires_gpu
+from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 
 if TYPE_CHECKING:
     from gpusim2grid.enums import OuterLoopsBackendLike
@@ -123,7 +122,7 @@ def test_strategy_rows_from_their_point_template(grid: Any, monkeypatch: pytest.
 
 def test_strategies_on_a_dist_newton():
     """NROuterDist_*: a strategy row resumes with the units its contingency left parked"""
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     grid = cpu._case14_dist()
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
@@ -151,7 +150,7 @@ def test_strategies_on_a_dist_newton():
 
 def test_strategies_on_shunt_voltage_control():
     """a strategy row resumes with the sections its contingency's ShuntVoltageControl left"""
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     grid = cpu._shunt_grid("B9", 12.8, (3, 1))
     assert grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, 1e-10).size > 0
@@ -171,7 +170,7 @@ def test_strategies_on_shunt_voltage_control():
 @pytest.mark.parametrize("which", ["phase", "ratio"])
 def test_strategies_on_tap_changers(which: str):
     """a strategy row resumes with the taps its contingency's PhaseControl / TransformerVoltageControl left"""
-    import test_outer_model_cpu as cpu
+    from tests.python.helpers import outer_model_cpu as cpu
 
     if which == "phase":
         p1, _ = cpu._pst_flow()

@@ -14,9 +14,8 @@ import numpy as np
 import pytest
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
-
-from _topo_helpers import case14, make_ca
-from conftest import requires_gpu
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.topo import case14, make_ca
 
 pytestmark = [requires_gpu, pytest.mark.skipif(not have_ls2g_bridge, reason="needs the lightsim2grid bridge")]
 
