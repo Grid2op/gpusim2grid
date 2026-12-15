@@ -17,20 +17,32 @@ voltage vector, the augmented-Jacobian-vs-bare distinction (whichever this
 grid happens to use) doesn't matter; the physics either way is "reseed |V| at
 that bus, then solve."
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, cast
+
 import numpy as np
 import pytest
+from _typing_helpers import nn
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid._ls2g_utils import InjectionElements
+    from gpusim2grid._typing import ComplexArray, FloatArray, LSGrid, NDArray
 
 pytestmark = requires_gpu
 
 
-def _make_second_grid():
+def _make_second_grid() -> tuple[LSGrid, NDArray[np.complex128]]:
     """A second, independently-constructed+solved IEEE14 grid, so mutating its
     generator setpoints never touches the shared session-scoped ieee14_grid."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     grid = init_from_pandapower(pn.case14())
     grid.change_algorithm(AlgorithmType.NR_KLU)
@@ -40,7 +52,7 @@ def _make_second_grid():
     return grid, v_ref
 
 
-def _pick_pv_generator(grid, n_bus):
+def _pick_pv_generator(grid: LSGrid, n_bus: int) -> tuple[InjectionElements, int, int]:
     from gpusim2grid._ls2g_utils import extract_injection_elements
 
     elements = extract_injection_elements(grid, n_bus)
@@ -51,7 +63,7 @@ def _pick_pv_generator(grid, n_bus):
 
 
 @pytest.fixture(scope="module")
-def gen_v_grid():
+def gen_v_grid() -> dict[str, Any]:
     grid, v_ref = _make_second_grid()
     n_bus = grid.get_bus_vn_kv().shape[0]
     elements, gen_id, bus_id = _pick_pv_generator(grid, n_bus)
@@ -61,13 +73,13 @@ def gen_v_grid():
     }
 
 
-def _base_case_injections(grid):
+def _base_case_injections(grid: LSGrid) -> tuple[FloatArray, FloatArray, FloatArray]:
     load_p, load_q = grid.get_loads_res_full()[:2]
     gen_p = grid.get_gen_target_p()
     return load_p[None, :].copy(), load_q[None, :].copy(), gen_p[None, :].copy()
 
 
-def _cpu_reference_v(grid_data, new_vm):
+def _cpu_reference_v(grid_data: dict[str, Any], new_vm: float) -> ComplexArray:
     """Independent grid instance, generator setpoint changed, re-solved."""
     grid2, v1 = _make_second_grid()
     grid2.change_v_gen(grid_data["gen_id"], float(new_vm))
@@ -213,18 +225,19 @@ class TestInjectionSweepGenV:
 # stale target_vm of 0.0, and gating on the bus alone refused their rows.
 # ---------------------------------------------------------------------------
 
-def _ieee14_with_colocated_pq_gen():
+def _ieee14_with_colocated_pq_gen() -> tuple[LSGrid, int, int]:
     """pypowsybl IEEE 14 with a non voltage-regulating generator (target_v 0)
     on the bus of the regulating B2-G. Returns (solved grid, id of B2-G, id of
     the added generator)."""
     pytest.importorskip("pypowsybl")
     import warnings
+
     import pypowsybl.network as ppn
-    from lightsim2grid.network import init_from_pypowsybl
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pypowsybl
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = ppn.create_ieee14()
+        net = ppn.create_ieee14()  # pyright: ignore[reportPrivateImportUsage]  # not in pypowsybl's __all__
         net.create_generators(id="G_PQ", voltage_level_id="VL2", bus_id="B2",
                               target_p=5., target_q=3., target_v=0.,
                               voltage_regulator_on=False, min_p=0., max_p=100.)
@@ -242,21 +255,21 @@ def test_gen_v_bus_skips_non_writers():
     n_bus = grid.get_Ybus_solver().shape[0]
     el = extract_injection_elements(grid, n_bus)
     assert el.gen_bus[g_pq] == el.gen_bus[g_reg] >= 0
-    assert el.gen_v_bus[g_reg] == el.gen_bus[g_reg]
-    assert el.gen_v_bus[g_pq] == -1
+    assert nn(el.gen_v_bus)[g_reg] == el.gen_bus[g_reg]
+    assert nn(el.gen_v_bus)[g_pq] == -1
     # a zero-P, non-slack generator is treated as off (writes no voltage) only
     # when turned-off generators are not PV
     zero_p = [g for g, e in enumerate(grid.get_generators())
               if e.target_p_mw == 0. and not e.is_slack and e.voltage_regulator_on]
-    assert zero_p and all(el.gen_v_bus[g] == el.gen_bus[g] >= 0 for g in zero_p)
+    assert zero_p and all(nn(el.gen_v_bus)[g] == el.gen_bus[g] >= 0 for g in zero_p)
     grid.turnedoff_no_pv()
     el = extract_injection_elements(grid, n_bus)
-    assert all(el.gen_v_bus[g] == -1 for g in zero_p)
-    assert el.gen_v_bus[g_reg] >= 0
+    assert all(nn(el.gen_v_bus)[g] == -1 for g in zero_p)
+    assert nn(el.gen_v_bus)[g_reg] >= 0
 
 
 class TestNonRegulatingColocatedGenerator:
-    def _inputs(self, grid, n):
+    def _inputs(self, grid: LSGrid, n: int) -> tuple[FloatArray, FloatArray, FloatArray]:
         load_p, load_q = grid.get_loads_res_full()[:2]
         gen_p = np.asarray(grid.get_gen_target_p())
         rep = lambda a: np.repeat(np.asarray(a)[None, :], n, axis=0)   # noqa: E731
@@ -282,7 +295,7 @@ class TestNonRegulatingColocatedGenerator:
         sw.compute(batch_size=n)
         V = sw.solver.V_results.to_numpy().reshape(n, n_bus)
         assert sw.get_disconnected().tolist() == [0, 0, 0]
-        bus = int(sw._elements.gen_bus[g_reg])
+        bus = int(nn(sw._elements).gen_bus[g_reg])
         np.testing.assert_allclose(np.abs(V[0, bus]), 1.04, atol=solver_atol)
         np.testing.assert_allclose(V[1], V[0], atol=solver_atol, rtol=0)
         np.testing.assert_allclose(V[2], np.asarray(grid.get_V_solver()),
@@ -304,17 +317,18 @@ class TestNonRegulatingColocatedGenerator:
 # the last one silently win; gpusim2grid refuses the row instead.
 # ---------------------------------------------------------------------------
 
-def _two_gen_case14():
+def _two_gen_case14() -> tuple[LSGrid, list[int], int]:
     """case14 with a 2nd generator on the bus of pp gen 2 (bus 5). Returns
     (solved grid, [gen ids on bus 5], solver bus id of bus 5)."""
     pp = pytest.importorskip("pandapower")
     import warnings
+
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         pp.create_gen(net, bus=5, p_mw=10.0, vm_pu=float(net.gen.vm_pu.iloc[2]),
                       controllable=True, min_q_mvar=-50., max_q_mvar=50.)
         grid = init_from_pandapower(net)
@@ -357,7 +371,9 @@ class TestConflictingSetpoints:
     def test_scenario_sweep_row_is_not_simulated(self, solver_atol):
         from gpusim2grid import ScenarioSweepGPU
         from gpusim2grid.contingency_analysis._limit_violations import (
-            LimitViolationType, ViolationElementType)
+            LimitViolationType,
+            ViolationElementType,
+        )
         grid, (g_a, g_b), b5 = _two_gen_case14()
         n_bus = grid.get_Ybus_solver().shape[0]
         load_p, load_q = grid.get_loads_res_full()[:2]

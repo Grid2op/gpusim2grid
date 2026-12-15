@@ -9,43 +9,65 @@ The oracle is lightsim2grid's: a one-off powerflow of the grid with the element
 really deactivated. What the batch cannot do yet is reported per row
 (``get_batch_unsupported_reasons``), not raised for the whole batch.
 """
+from __future__ import annotations
+
 import copy
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
+    from gpusim2grid._gpusim2grid import OuterRowResult
+    from gpusim2grid._typing import ComplexArray, LSGrid
+
+    #: per row, the element ids it trips and the branches it opens
+    Trips = Sequence[tuple[Sequence[int], Sequence[int]]]
 
 pytestmark = [requires_gpu, pytest.mark.skipif(not have_ls2g_bridge, reason="needs the lightsim2grid bridge")]
 
 MAX_IT, TOL = 30, 1e-10
-OUTER = "NROuter_KLU"
+OUTER: str = "NROuter_KLU"
 SGEN, STORAGE, SVC, HVDC = "sgen", "storage", "svc", "hvdc"
-TUPLE_POS = {SGEN: 6, STORAGE: 7, SVC: 8, HVDC: 9}
+TUPLE_POS: dict[str, int] = {SGEN: 6, STORAGE: 7, SVC: 8, HVDC: 9}
 
 
-def _net():
+def _net() -> pandapowerNet:
     import pandapower.networks as pn
-    return pn.case14()
+    return cast("pandapowerNet", pn.case14())
 
 
-def _finish(grid, algo="NR_KLU"):
+def _outer_results(ca: ContingencyAnalysisGPU) -> list[OuterRowResult]:
+    """get_outer_results() of an analysis whose every row ran (None for a row it did not run)"""
+    res = ca.get_outer_results()
+    assert all(r is not None for r in res)
+    return cast("list[OuterRowResult]", res)
+
+
+def _finish(grid: LSGrid, algo: str = "NR_KLU") -> LSGrid:
     grid.tell_solver_need_reset()
     grid.change_algorithm(algo)
     assert grid.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, TOL).shape[0] > 0
     return grid
 
 
-def _base():
+def _base() -> LSGrid:
     from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         return init_from_pandapower(_net())
 
 
-def _grid_sgen():
+def _grid_sgen() -> LSGrid:
     import pandapower as pp
     from lightsim2grid.network import init_from_pandapower
     net = _net()
@@ -60,7 +82,7 @@ REGULATING, PQ = 0, 1
 BUS_REGULATING, BUS_PQ = 12, 13
 
 
-def _grid_storage(algo="NR_KLU"):
+def _grid_storage(algo: str = "NR_KLU") -> LSGrid:
     """one unit alone regulating its bus, one that does not regulate"""
     grid = _base()
     grid.init_storages_full(np.array([5., -3.]), np.array([0., 1.]), [True, False],
@@ -72,7 +94,7 @@ def _grid_storage(algo="NR_KLU"):
 FIXED_Q, OFF_B0, VOLTAGE = 0, 1, 2   # REACTIVE_POWER, OFF with a b0, VOLTAGE
 
 
-def _grid_svc():
+def _grid_svc() -> LSGrid:
     grid = _base()
     grid.init_svcs([2, 0, 1], np.array([1., 1., 1.03]), np.array([5., 0., 0.]),
                    np.zeros(3), np.full(3, -0.5), np.full(3, 0.5),
@@ -84,7 +106,7 @@ def _grid_svc():
 DROOP, HV_REGULATING, FIXED = 0, 1, 2   # AC emulation, regulating at both ends, LCC at fixed P and Q
 
 
-def _grid_hvdc(algo="NR_KLU"):
+def _grid_hvdc(algo: str = "NR_KLU") -> LSGrid:
     grid = _base()
     big = np.full(3, 1e3)
     grid.init_hvdc_lines(np.array([9, 10, 12], dtype=np.int32), np.array([3, 11, 13], dtype=np.int32),
@@ -99,30 +121,33 @@ def _grid_hvdc(algo="NR_KLU"):
     return _finish(grid, algo)
 
 
-def _grid_two_stations_on_a_gen_bus():
+def _grid_two_stations_on_a_gen_bus() -> tuple[LSGrid, int, int, float]:
     """two regulating stations on the bus of a generator: three controllers of that bus"""
     grid = _base()
     gen = next(g for g in grid.get_generators() if not g.is_slack)
     big = np.full(2, 1e3)
-    grid.init_hvdc_lines(np.array([gen.bus_id, gen.bus_id], dtype=np.int32), np.array([13, 12], dtype=np.int32),
+    grid.init_hvdc_lines(np.array([gen.bus_id, gen.bus_id], dtype=np.int32), np.array([13, 12],
+                                                                                      dtype=np.int32),
                          [0, 0], [0, 0], np.ones(2), np.ones(2), [True, True], [False, False],
-                         np.full(2, gen.target_vm_pu), np.ones(2), np.zeros(2), np.zeros(2), -big, big, -big, big,
+                         np.full(2, gen.target_vm_pu), np.ones(2), np.zeros(2), np.zeros(2), -big, big, -big,
+                         big,
                          np.ones(2), np.ones(2), [0, 0], np.array([1., 2.]), np.ones(2), np.full(2, 12.),
                          [False, False], np.zeros(2), np.zeros(2), np.full(2, 100.), np.full(2, 100.))
     return _finish(grid), gen.id, gen.bus_id, gen.target_vm_pu
 
 
-def _deactivate(grid, kind, el_id):
+def _deactivate(grid: LSGrid, kind: str, el_id: int) -> None:
     {SGEN: grid.deactivate_sgen, STORAGE: grid.deactivate_storage, SVC: grid.deactivate_svc,
      HVDC: grid.deactivate_dcline}[kind](int(el_id))
 
 
-def _n_el(grid, kind):
+def _n_el(grid: LSGrid, kind: str) -> int:
     return len({SGEN: grid.get_static_generators, STORAGE: grid.get_storages, SVC: grid.get_svcs,
                 HVDC: grid.get_dclines}[kind]())
 
 
-def _reference(grid, kind=None, ids=(), branches=(), gens=()):
+def _reference(grid: LSGrid, kind: str | None = None, ids: Sequence[int] = (), branches: Sequence[int] = (),
+               gens: Sequence[int] = ()) -> ComplexArray:
     ref = copy.deepcopy(grid)
     n_line = len(grid.get_lines())
     for br in branches:
@@ -133,30 +158,35 @@ def _reference(grid, kind=None, ids=(), branches=(), gens=()):
     for g in gens:
         ref.deactivate_gen(int(g))
     for el in ids:
-        _deactivate(ref, kind, el)
+        _deactivate(ref, cast(str, kind), el)   # ids given only with their kind
     ref.tell_solver_need_reset()
     V = ref.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, TOL)
     assert V.shape[0] > 0, "the reference powerflow itself diverged"
     return V[np.asarray(grid.id_ac_solver_to_me(), dtype=int)]
 
 
-def _assert_trip(V_row, grid, kind=None, ids=(), branches=(), gens=(), *, atol, msg=""):
+def _assert_trip(V_row: ComplexArray, grid: LSGrid, kind: str | None = None, ids: Sequence[int] = (),
+                 branches: Sequence[int] = (), gens: Sequence[int] = (), *, atol: float,
+                 msg: str = "") -> None:
     """the row is the one-off powerflow without the elements -- and, when it trips any, visibly not
     the one keeping them, so a trip without effect cannot pass"""
-    np.testing.assert_allclose(V_row, _reference(grid, kind, ids, branches, gens), rtol=0., atol=atol, err_msg=msg)
+    np.testing.assert_allclose(V_row, _reference(grid, kind, ids, branches, gens), rtol=0., atol=atol,
+                               err_msg=msg)
     if len(ids) or len(gens):
         kept = _reference(grid, branches=branches)
         assert np.max(np.abs(V_row - kept)) > 5 * atol, f"{msg}: the trip leaves the row unchanged"
 
 
-def _ctg(kind, ids, branches=(), gens=()):
+def _ctg(kind: str, ids: Sequence[int], branches: Sequence[int] = (),
+         gens: Sequence[int] = ()) -> tuple[list[int], ...]:
     """the 10-tuple of a contingency"""
-    c = [list(branches), [], [], list(gens), [], [], [], [], [], []]
+    c: list[list[int]] = [list(branches), [], [], list(gens), [], [], [], [], [], []]
     c[TUPLE_POS[kind]] = list(ids)
     return tuple(c)
 
 
-def _analysis(grid, trips, kind, **kwargs):
+def _analysis(grid: LSGrid, trips: Trips, kind: str,
+              **kwargs: Any) -> tuple[ContingencyAnalysisGPU, ComplexArray]:
     from gpusim2grid import ContingencyAnalysisGPU
     kwargs.setdefault("nb_iter", 15)
     kwargs.setdefault("tol_base", TOL)
@@ -167,7 +197,7 @@ def _analysis(grid, trips, kind, **kwargs):
     return ca, ca.V_results.to_numpy().reshape(len(trips), n_bus)
 
 
-def _sweep(grid, trips, kind, **kwargs):
+def _sweep(grid: LSGrid, trips: Trips, kind: str, **kwargs: Any) -> tuple[ScenarioSweepGPU, ComplexArray]:
     from gpusim2grid import ScenarioSweepGPU
     kwargs.setdefault("nb_iter", 15)
     kwargs.setdefault("tol_base", TOL)
@@ -202,7 +232,8 @@ def test_matches_a_one_off_powerflow(solver_atol, runner, kind, make, trips):
     session, V = runner(grid, trips, kind)
     assert not any(session.get_batch_unsupported_reasons())
     for r, (ids, branches) in enumerate(trips):
-        _assert_trip(V[r], grid, kind, ids, branches, atol=solver_atol, msg=f"row {r}: {kind} {ids}, branches {branches}")
+        _assert_trip(V[r], grid, kind, ids, branches, atol=solver_atol,
+                     msg=f"row {r}: {kind} {ids}, branches {branches}")
 
 
 @pytest.mark.parametrize("runner", [_analysis, _sweep], ids=["analysis", "sweep"])
@@ -217,8 +248,9 @@ def test_a_storage_unit_of_the_slack_leaves_it(solver_atol, runner):
     _assert_trip(V[0], grid, STORAGE, [PQ], atol=solver_atol)
 
 
-@pytest.mark.parametrize("gens_off, hvdcs, moves", [([True], [], False), ([], [0, 1], False), ([True], [0], False),
-                                                    ([True], [0, 1], True)],
+@pytest.mark.parametrize("gens_off, hvdcs, moves",
+                         [([True], [], False), ([], [0, 1], False), ([True], [0], False),
+                          ([True], [0, 1], True)],
                          ids=["gen", "stations", "gen+one", "all"])
 def test_controllers_of_a_bus_generator_and_stations(solver_atol, gens_off, hvdcs, moves):
     """the bus turns PQ only when the row takes out every one of its controllers"""
@@ -235,7 +267,7 @@ def test_controllers_of_a_bus_generator_and_stations(solver_atol, gens_off, hvdc
     _assert_trip(V, grid, HVDC, hvdcs, gens=gens, atol=solver_atol)
 
 
-def _grid_storage_on_group_bus():
+def _grid_storage_on_group_bus() -> tuple[LSGrid, int]:
     grid = _grid_storage()
     remote = next(g.id for g in grid.get_generators() if not g.is_slack)
     grid.set_gen_regulated_bus(remote, BUS_REGULATING)
@@ -243,7 +275,7 @@ def _grid_storage_on_group_bus():
     return _finish(grid), remote
 
 
-def _grid_hvdc_station_in_group():
+def _grid_hvdc_station_in_group() -> LSGrid:
     """two stations on a bus a remote generator regulates too: they are all of its group"""
     grid, gen_id, bus, vm = _grid_two_stations_on_a_gen_bus()
     other = next(g.id for g in grid.get_generators() if not g.is_slack and g.id != gen_id)
@@ -280,7 +312,7 @@ def test_what_the_batch_cannot_do_is_reported_per_row(solver_atol, runner, kind,
 # SVC out: its b0 and fixed injection leave the row, its automaton's check and VoltageMonitoring
 # loop leave it alone.
 
-def _grid_standby_svc_b0(low=0.9, high=1.1):
+def _grid_standby_svc_b0(low: float = 0.9, high: float = 1.1) -> LSGrid:
     grid = _base()
     grid.init_svcs([2], np.ones(1), np.array([5.]), np.zeros(1), np.full(1, -0.5), np.full(1, 0.5),
                    np.array([4], dtype=np.int32), np.array([4], dtype=np.int32))
@@ -296,11 +328,12 @@ def test_a_standby_svc_matches_a_one_off_powerflow(solver_atol, runner):
     session, V = runner(grid, trips, SVC)
     assert not any(session.get_batch_unsupported_reasons()), session.get_batch_unsupported_reasons()
     for r, (ids, branches) in enumerate(trips):
-        _assert_trip(V[r], grid, SVC, ids, branches, atol=solver_atol, msg=f"row {r}: {ids}, branches {branches}")
+        _assert_trip(V[r], grid, SVC, ids, branches, atol=solver_atol,
+                     msg=f"row {r}: {ids}, branches {branches}")
 
 
-def _standby_records(session):
-    from gpusim2grid.contingency_analysis import ViolationElementType, LimitViolationType
+def _standby_records(session: ContingencyAnalysisGPU | ScenarioSweepGPU) -> list[list[tuple[int, int]]]:
+    from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
     kinds = (LimitViolationType.LOW_VOLTAGE_SVC_STANDBY, LimitViolationType.HIGH_VOLTAGE_SVC_STANDBY)
     return [[(int(v.element_id), int(v.violation_type)) for v in row
              if v.element_type == ViolationElementType.SVC and v.violation_type in kinds]
@@ -334,11 +367,12 @@ def test_a_standby_svc_with_the_outer_loops(solver_atol, low_pu, high_pu, init_f
     from test_outer_model_cpu import _ieee14_standby_svc
     grid = _ieee14_standby_svc(low_pu, high_pu, b0=0.01)
     assert grid.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, 1e-10).size > 0
-    session, V = _analysis(grid, [([0], []), ([0], [5]), ([], [5])], SVC, outer_loops=True, scheduling="continuous",
+    session, V = _analysis(grid, [([0], []), ([0], [5]), ([], [5])], SVC, outer_loops=True,
+                           scheduling="continuous",
                            nb_iter=MAX_IT, ir_n_steps=1, init_from_n_powerflow=init_from_n_powerflow,
                            keep_outer_trace=True, tol=1e-10 / grid.get_sn_mva())
     assert not any(session.get_batch_unsupported_reasons()), session.get_batch_unsupported_reasons()
-    res = session.get_outer_results()
+    res = _outer_results(session)
     for r in (0, 1):
         assert not any("SWITCH_ON" in d for d in res[r].decisions), res[r].decisions
     if high_pu < 1.1 and not init_from_n_powerflow:
@@ -355,7 +389,8 @@ GROUP_TRIPS = ([1], [2], [3], [1, 2], [1, 3], [2, 3], [1, 2, 3])
 REG_BUS = 9
 
 
-def _grid_group(group=GROUP, reg_bus=REG_BUS, algo="NR_KLU", q_limits=None):
+def _grid_group(group: Sequence[int] = GROUP, reg_bus: int = REG_BUS, algo: str = "NR_KLU",
+                q_limits: dict[int, tuple[float, float]] | None = None) -> LSGrid:
     from lightsim2grid.network import init_from_pandapower
     net = _net()
     for gen_pos, (min_q, max_q) in (q_limits or {}).items():
@@ -369,7 +404,8 @@ def _grid_group(group=GROUP, reg_bus=REG_BUS, algo="NR_KLU", q_limits=None):
     return _finish(grid, algo)
 
 
-def _gens_in_analysis(grid, trips, **kwargs):
+def _gens_in_analysis(grid: LSGrid, trips: Sequence[Sequence[int]],
+                      **kwargs: Any) -> tuple[ContingencyAnalysisGPU, ComplexArray]:
     from gpusim2grid import ContingencyAnalysisGPU
     kwargs.setdefault("nb_iter", 15)
     kwargs.setdefault("tol_base", TOL)
@@ -379,7 +415,8 @@ def _gens_in_analysis(grid, trips, **kwargs):
     return ca, ca.V_results.to_numpy().reshape(len(trips), grid.get_Ybus_solver().shape[0])
 
 
-def _gens_in_sweep(grid, trips, **kwargs):
+def _gens_in_sweep(grid: LSGrid, trips: Sequence[Sequence[int]],
+                   **kwargs: Any) -> tuple[ScenarioSweepGPU, ComplexArray]:
     from gpusim2grid import ScenarioSweepGPU
     kwargs.setdefault("nb_iter", 15)
     kwargs.setdefault("tol_base", TOL)
@@ -493,19 +530,20 @@ def test_with_the_outer_loops_a_generator_of_a_group(solver_atol):
     grid.clear_outer_loops()
     grid.add_outer_loop(ReactiveLimits())
     _finish(grid, OUTER)
-    session, V = _gens_in_analysis(grid, GROUP_TRIPS, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT,
+    session, V = _gens_in_analysis(grid, GROUP_TRIPS, outer_loops=True, scheduling="continuous",
+                                   nb_iter=MAX_IT,
                                    ir_n_steps=1, init_from_n_powerflow=False, tol=1e-8 / grid.get_sn_mva())
     assert not any(session.get_batch_unsupported_reasons()), session.get_batch_unsupported_reasons()
     for r, gens in enumerate(GROUP_TRIPS):
         _assert_trip(V[r], grid, gens=gens, atol=solver_atol, msg=f"row {r}: {gens}")
 
 
-def _grid_two_controllers_on_a_bus(algo):
+def _grid_two_controllers_on_a_bus(algo: str) -> tuple[LSGrid, list[int]]:
     """two generators on one bus regulating a remote one, with a third elsewhere, the group short of
     reactive power: ReactiveLimits freezes the bus the row keeps a unit on"""
     import pandapower as pp
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.algorithm import ReactiveLimits
+    from lightsim2grid.network import init_from_pandapower
     net = _net()
     bus = int(net.gen.bus.iloc[1])
     pp.create_gen(net, bus, p_mw=5., vm_pu=float(net.gen.vm_pu.iloc[1]), min_q_mvar=-5., max_q_mvar=5.)
@@ -531,10 +569,12 @@ def test_a_tripped_controller_stays_out_when_its_bus_is_frozen(solver_atol):
     controller the row had tripped, which came back to life at that limit"""
     grid, on_bus = _grid_two_controllers_on_a_bus(OUTER)
     trips = [[on_bus[0]], [on_bus[1]]]
-    session, V = _gens_in_analysis(grid, trips, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, ir_n_steps=1,
-                                   init_from_n_powerflow=False, keep_outer_trace=True, tol=1e-8 / grid.get_sn_mva())
+    session, V = _gens_in_analysis(grid, trips, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT,
+                                   ir_n_steps=1,
+                                   init_from_n_powerflow=False, keep_outer_trace=True,
+                                   tol=1e-8 / grid.get_sn_mva())
     assert not any(session.get_batch_unsupported_reasons()), session.get_batch_unsupported_reasons()
-    res = session.get_outer_results()
+    res = _outer_results(session)
     for r, gens in enumerate(trips):
         assert any("PV_TO_PQ" in d and "not taken" not in d for d in res[r].decisions), res[r].decisions
         _assert_trip(V[r], grid, gens=gens, atol=solver_atol, msg=f"{gens}")
@@ -544,7 +584,8 @@ def test_controllers_follow_their_row_through_the_continuous_tail(solver_atol):
     from gpusim2grid import ContingencyAnalysisGPU
     grid = _grid_group()
     conts = [([b], [], [], [1 + (b % 3)]) for b in range(7)] * 2
-    ca = ContingencyAnalysisGPU(grid, scheduling="continuous", nb_iter=MAX_IT, tol=1e-9 / grid.get_sn_mva(), tol_base=TOL)
+    ca = ContingencyAnalysisGPU(grid, scheduling="continuous", nb_iter=MAX_IT, tol=1e-9 / grid.get_sn_mva(),
+                                tol_base=TOL)
     ca.cudss_tail = {"nb_groups": 1, "group_size": 4}
     ca.add_contingencies(conts)
     ca.compute(batch_size=12)
@@ -620,7 +661,8 @@ def test_redistribute_slack_counts_what_the_element_loses(solver_atol, kind, mak
         _deactivate(ref, kind, ids[0])
         ref.tell_solver_need_reset()
         assert ref.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, TOL).shape[0] > 0
-        expected = float(np.sum(np.real(grid.get_Sbus_solver())) - np.sum(np.real(ref.get_Sbus_solver()))) * grid.get_sn_mva()
+        expected = float(np.sum(np.real(grid.get_Sbus_solver()))
+                         - np.sum(np.real(ref.get_Sbus_solver()))) * grid.get_sn_mva()
         assert mismatch == pytest.approx(expected, abs=solver_atol * grid.get_sn_mva())
         # the line's own losses come back: the units at 0 MW cannot go lower and leave the
         # slack, so this row is not the plain one-off solve
@@ -660,12 +702,13 @@ def test_the_ten_tuple_and_the_shortcuts(solver_atol):
     V = ca.V_results.to_numpy().reshape(2, -1)
     _assert_trip(V[0], grid, SGEN, [1], atol=solver_atol)
     _assert_trip(V[1], grid, SGEN, [0, 1], [5], atol=solver_atol)
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017  # the binding's C++ exception, whichever type pybind maps it to
         ca.add_contingency_sgen(2)
 
 
-@pytest.mark.parametrize("kind, make, ids", [(STORAGE, _grid_storage, [PQ]), (STORAGE, _grid_storage, [REGULATING]),
-                                             (HVDC, _grid_hvdc, [FIXED])],
+@pytest.mark.parametrize("kind, make, ids",
+                         [(STORAGE, _grid_storage, [PQ]), (STORAGE, _grid_storage, [REGULATING]),
+                          (HVDC, _grid_hvdc, [FIXED])],
                          ids=["storage_pq", "storage_regulating", "hvdc_fixed"])
 def test_with_the_outer_loops(solver_atol, kind, make, ids):
     """the row is lightsim2grid's one-off NROuter solve of the grid without the element"""
@@ -680,12 +723,14 @@ def test_with_the_outer_loops(solver_atol, kind, make, ids):
     _assert_trip(V[0], grid, kind, ids, atol=solver_atol)
 
 
-def _grid_droop_only(algo="NR_KLU", p_max=100., limits=True):
+def _grid_droop_only(algo: str = "NR_KLU", p_max: float = 100., limits: bool = True) -> LSGrid:
     """one line in AC emulation between buses 9 and 3, no station regulating a voltage"""
     grid = _base()
     big = np.full(1, 1e3)
-    grid.init_hvdc_lines(np.array([9], dtype=np.int32), np.array([3], dtype=np.int32), [0], [0], np.ones(1), np.ones(1),
-                         [False], [False], np.ones(1), np.ones(1), np.zeros(1), np.zeros(1), -big, big, -big, big,
+    grid.init_hvdc_lines(np.array([9], dtype=np.int32), np.array([3], dtype=np.int32), [0], [0], np.ones(1),
+                         np.ones(1),
+                         [False], [False], np.ones(1), np.ones(1), np.zeros(1), np.zeros(1), -big, big, -big,
+                         big,
                          np.ones(1), np.ones(1), [0], np.array([10.]), np.ones(1), np.full(1, 12.),
                          [True], np.array([5.]), np.array([2.]), np.full(1, p_max), np.full(1, p_max))
     if limits:
@@ -704,7 +749,7 @@ def test_a_line_in_ac_emulation_with_the_outer_loops(solver_atol):
                            nb_iter=MAX_IT, ir_n_steps=1, init_from_n_powerflow=False, keep_outer_trace=True,
                            tol=1e-8 / grid.get_sn_mva())
     assert not any(session.get_batch_unsupported_reasons())
-    res = session.get_outer_results()
+    res = _outer_results(session)
     assert not any("SATURATE" in d for d in res[0].decisions), res[0].decisions
     assert any("SATURATE" in d for d in res[1].decisions), res[1].decisions
     _assert_trip(V[0], grid, HVDC, [0], atol=solver_atol)
@@ -736,16 +781,17 @@ def test_a_regulating_station_with_the_outer_loops(solver_atol):
     grid.add_outer_loop(ReactiveLimits())
     _finish(grid, OUTER)
     session, V = _analysis(grid, [([HV_REGULATING], [])], HVDC, outer_loops=True, scheduling="continuous",
-                           nb_iter=MAX_IT, ir_n_steps=1, init_from_n_powerflow=False, tol=1e-8 / grid.get_sn_mva())
+                           nb_iter=MAX_IT, ir_n_steps=1, init_from_n_powerflow=False,
+                           tol=1e-8 / grid.get_sn_mva())
     assert not any(session.get_batch_unsupported_reasons()), session.get_batch_unsupported_reasons()
     _assert_trip(V[0], grid, HVDC, [HV_REGULATING], atol=solver_atol)
 
 
-def _grid_stations_short_of_reactive_power():
+def _grid_stations_short_of_reactive_power() -> tuple[LSGrid, int]:
     """two regulating stations on the bus of a generator, every machine short of reactive power:
     ReactiveLimits freezes that bus, its limit the sum of what the row keeps there"""
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.algorithm import ReactiveLimits
+    from lightsim2grid.network import init_from_pandapower
     net = _net()
     net.gen["min_q_mvar"] = -5.
     net.gen["max_q_mvar"] = 5.
@@ -754,9 +800,11 @@ def _grid_stations_short_of_reactive_power():
         grid = init_from_pandapower(net)
     gen = next(g for g in grid.get_generators() if not g.is_slack)
     big, small = np.full(2, 1e3), np.full(2, 3.)
-    grid.init_hvdc_lines(np.array([gen.bus_id, gen.bus_id], dtype=np.int32), np.array([13, 12], dtype=np.int32),
+    grid.init_hvdc_lines(np.array([gen.bus_id, gen.bus_id], dtype=np.int32), np.array([13, 12],
+                                                                                      dtype=np.int32),
                          [0, 0], [0, 0], np.ones(2), np.ones(2), [True, True], [False, False],
-                         np.full(2, gen.target_vm_pu), np.ones(2), np.zeros(2), np.zeros(2), -small, small, -big, big,
+                         np.full(2, gen.target_vm_pu), np.ones(2), np.zeros(2), np.zeros(2), -small, small,
+                         -big, big,
                          np.ones(2), np.ones(2), [0, 0], np.array([1., 2.]), np.ones(2), np.full(2, 12.),
                          [False, False], np.zeros(2), np.zeros(2), np.full(2, 100.), np.full(2, 100.))
     grid.clear_outer_loops()
@@ -768,17 +816,20 @@ def test_a_tripped_station_stays_out_when_its_bus_is_frozen(solver_atol):
     """the ReactiveLimits plan of the row leaves the tripped line's stations out of its bus' limit"""
     grid, gen_id = _grid_stations_short_of_reactive_power()
     trips = [([0], []), ([1], []), ([0, 1], [])]
-    session, V = _analysis(grid, trips, HVDC, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, ir_n_steps=1,
+    session, V = _analysis(grid, trips, HVDC, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT,
+                           ir_n_steps=1,
                            init_from_n_powerflow=False, keep_outer_trace=True, tol=1e-8 / grid.get_sn_mva())
     assert not any(session.get_batch_unsupported_reasons()), session.get_batch_unsupported_reasons()
-    res = session.get_outer_results()
+    res = _outer_results(session)
     for r, (ids, _) in enumerate(trips):
         assert any("PV_TO_PQ" in d and "not taken" not in d for d in res[r].decisions), res[r].decisions
         _assert_trip(V[r], grid, HVDC, ids, atol=solver_atol, msg=f"{ids}")
 
 
-@pytest.mark.parametrize("kind, make, ids, name", [(STORAGE, _grid_storage, [REGULATING], f"storage unit {REGULATING}"),
-                                                   (HVDC, _grid_hvdc, [HV_REGULATING], f"hvdc line {HV_REGULATING}")],
+@pytest.mark.parametrize("kind, make, ids, name", [(STORAGE, _grid_storage, [REGULATING],
+                                                    f"storage unit {REGULATING}"),
+                                                   (HVDC, _grid_hvdc, [HV_REGULATING],
+                                                    f"hvdc line {HV_REGULATING}")],
                          ids=[STORAGE, HVDC])
 def test_physical_checks_report_the_rows_they_cannot_check(kind, make, ids, name):
     grid = make()

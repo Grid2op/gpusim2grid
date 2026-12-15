@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
 
@@ -100,7 +101,7 @@ def test_flows_use_the_rows_branch_values(solver_atol: float):
     ca.set_limits_from_grid()
     ca.compute(batch_size=BATCH)
     ca.compute_flows()
-    nb = ca.n_branches
+    nb = nn(ca.n_branches)
     or_ka: np.ndarray = ca.or_amps.to_numpy().reshape(2, nb) * 1e-3  # A -> kA
     _, ref = oracle(grid, action=a)
     n_lines = len(grid.get_lines())

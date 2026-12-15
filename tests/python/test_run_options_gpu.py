@@ -8,27 +8,38 @@ run's timings, with the origins of the requested values; and what a run measured
 itself (``diagnostic_data()``, ``timings.diagnostics``). The host-side logic is in
 test_run_options_report.py."""
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
 
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+    from gpusim2grid.enums import LinearSolverKindLike, PrecisionName
+
 pytestmark = requires_gpu
-PREC = "fp32" if _cpp.is_fp32 else "fp64"
+PREC: PrecisionName = "fp32" if _cpp.is_fp32 else "fp64"
 
-_VARS = ("GPUSIM2GRID_OWN_LU_TOP", "GPUSIM2GRID_OWN_LU_LOWRANK", "GPUSIM2GRID_OWN_LU_LOWRANK_MIN",
-         "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "GPUSIM2GRID_OWN_LU_EPS",
-         "GPUSIM2GRID_COUNT_PIVOTS", "GPUSIM2GRID_OC_PROFILE", "GPUSIM2GRID_OWN_LU_LOWRANK_CHECK",
-         "GPUSIM2GRID_DUMP_J", "GPUSIM2GRID_DUMP_J_MAX")
+_VARS: tuple[str, ...] = (
+    "GPUSIM2GRID_OWN_LU_TOP", "GPUSIM2GRID_OWN_LU_LOWRANK", "GPUSIM2GRID_OWN_LU_LOWRANK_MIN",
+    "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "GPUSIM2GRID_OWN_LU_EPS",
+    "GPUSIM2GRID_COUNT_PIVOTS", "GPUSIM2GRID_OC_PROFILE", "GPUSIM2GRID_OWN_LU_LOWRANK_CHECK",
+    "GPUSIM2GRID_DUMP_J", "GPUSIM2GRID_DUMP_J_MAX")
 
 
-def _grid(case):
+def _grid(case: str) -> LSGrid:
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         grid = init_from_pandapower(getattr(pn, case)())
@@ -39,26 +50,26 @@ def _grid(case):
 
 
 @pytest.fixture(scope="module")
-def case118():
+def case118() -> LSGrid:
     return _grid("case118")
 
 
 @pytest.fixture(scope="module")
-def case14():
+def case14() -> LSGrid:
     return _grid("case14")
 
 
 @pytest.fixture
-def clean_env(monkeypatch):
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     for k in _VARS:
         monkeypatch.delenv(k, raising=False)
     return monkeypatch
 
 
-def _n1(grid, linear_solver=None, **kw):
+def _n1(grid: LSGrid, linear_solver: LinearSolverKindLike | None = None, **kw: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     nbr = len(grid.get_lines()) + len(grid.get_trafos())
-    kwargs = dict(precision=PREC, nb_iter=10, handle_disconnected_grid=True, **kw)
+    kwargs: dict[str, Any] = dict(precision=PREC, nb_iter=10, handle_disconnected_grid=True, **kw)
     if linear_solver is not None:
         kwargs["linear_solver"] = linear_solver
     ca = ContingencyAnalysisGPU(grid, **kwargs)
@@ -66,7 +77,7 @@ def _n1(grid, linear_solver=None, **kw):
     return ca
 
 
-def _top_built(ca):
+def _top_built(ca: ContingencyAnalysisGPU) -> bool:
     """own LU top is compiled in (fused_lu/ present): the solver reports top=True when asked."""
     return ca.effective_options()["own_lu.top"].applied == "True"
 
@@ -163,7 +174,7 @@ def test_scenario_and_injection_sweeps_report_too(case14, clean_env):
 
 
 # ------------------------------------------------------------- OwnLuOptions (arguments)
-def _rows(ca):
+def _rows(ca: ContingencyAnalysisGPU) -> tuple[NDArray[Any], NDArray[Any], ComplexArray]:
     return (np.asarray(ca.get_row_status()), np.asarray(ca.get_row_iterations()),
             ca.V_results.to_numpy())
 
@@ -201,8 +212,10 @@ def test_argument_beats_the_variable(case118, clean_env):
     ca.compute(batch_size=64)
     rep = ca.effective_options()
     top, eps = rep["own_lu.top"], rep["own_lu.pivot_eps"]
-    assert (top.origin, top.applied, top.overridden) == ("argument", "False", ["env_var GPUSIM2GRID_OWN_LU_TOP=1"])
-    assert (eps.value, eps.applied, eps.overridden) == ("1e-11", "1e-11", ["env_var GPUSIM2GRID_OWN_LU_EPS=1e-10"])
+    assert (top.origin, top.applied, top.overridden) == ("argument", "False",
+                                                         ["env_var GPUSIM2GRID_OWN_LU_TOP=1"])
+    assert (eps.value, eps.applied, eps.overridden) == ("1e-11", "1e-11",
+                                                        ["env_var GPUSIM2GRID_OWN_LU_EPS=1e-10"])
 
 
 def test_changing_a_field_takes_effect_on_the_next_run(case118, clean_env):
@@ -306,13 +319,14 @@ def test_raw_benchmark_takes_a_config(case118, residual_atol):
     cfg = _cpp.OwnLuConfig()
     cfg.pivot_eps = 1e-10
     r = _cpp.benchmark_cudss_batch_raw(n, indptr.tolist(), indices.tolist(), data.astype(float).tolist(), 8,
-                                       n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu, own_lu_config=cfg)
+                                       n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu,
+                                       own_lu_config=cfg)
     assert r.n_nonfinite_slots == 0 and r.max_rel_residual < residual_atol
 
 
 # --------------------------------------------------------------- process defaults (item 3)
 @pytest.fixture
-def no_defaults():
+def no_defaults() -> Iterator[None]:
     import gpusim2grid
     gpusim2grid.reset_default_options()
     yield
@@ -359,7 +373,8 @@ def test_diagnostics_travel_with_the_timings(case118, clean_env):
     assert len(ca.diagnostic_data()) == 0                      # before the first run
     ca.compute(batch_size=64)
     diag = ca.diagnostic_data()
-    assert 0 < diag["forward/own_lu", "matrices"] <= 64      # the chunk capacity (rebalanced over the active rows)
+    # the chunk capacity (rebalanced over the active rows)
+    assert 0 < diag["forward/own_lu", "matrices"] <= 64
     assert diag["forward/own_lu", "factor launches"] > 0
     assert DiagnosticsReport.from_timings(ca.timings).to_list() == diag.to_list()
     assert ca.timings.to_dict()["diagnostics"] == diag.to_list()
@@ -390,7 +405,8 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
     ca.compute(batch_size=64)                                   # hot: same driver, its own counts
     assert ca.solver._s.driver_build_counter == 1
     assert ca.diagnostic_data()["forward/low_rank", "candidates"] == lr["candidates"]
-    ap2 = ca.solver._s.get_linear_solver_applied()             # the report's too: this run's, not the driver's life
+    # the report's too: this run's, not the driver's life
+    ap2 = ca.solver._s.get_linear_solver_applied()
     assert (ap2.low_rank_matrices_taken, ap2.low_rank_matrices_seen, ap2.low_rank_factorizations) == \
         (ap.low_rank_matrices_taken, ap.low_rank_matrices_seen, ap.low_rank_factorizations)
     assert ca.effective_options()["own_lu.low_rank"].note == note1   # "N of M matrices took the path ..."
@@ -465,7 +481,8 @@ def test_retired_variable_is_reported(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_STATS", "1")
     ca = _n1(case118)
     ca.compute(batch_size=64)
-    assert any("GPUSIM2GRID_OWN_LU_STATS no longer does anything" in w for w in ca.effective_options().warnings)
+    assert any("GPUSIM2GRID_OWN_LU_STATS no longer does anything" in w
+               for w in ca.effective_options().warnings)
 
 
 def test_diagnostics_process_default(case118, clean_env, no_defaults):
@@ -487,6 +504,7 @@ def test_outer_profile_as_data(clean_env, backend):
     """Diagnostics(profile=True) times the outer-loop model's parts (what OC_PROFILE printed
     on stderr when the model was destroyed): per run, the counters reset once taken."""
     from gpusim2grid import ContingencyAnalysisGPU
+
     from test_own_lu import _ieee118_outer
     grid = _ieee118_outer(False)
     sn = grid.get_sn_mva()

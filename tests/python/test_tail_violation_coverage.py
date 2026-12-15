@@ -16,28 +16,38 @@ and the operational check's selection corner cases.
 - A batch mixing truncated rows with DIVERGENCE and NOT_SIMULATED rows.
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import LSGrid, NDArray
+    from gpusim2grid.enums import PrecisionName, SchedulingName
 
 pytestmark = requires_gpu
 
-PREC = "fp32" if _cpp.is_fp32 else "fp64"
+PREC: PrecisionName = "fp32" if _cpp.is_fp32 else "fp64"
 CONVERGED, MAX_ITER, DIVERGED, NOT_SIMULATED = 0, 1, 2, 3
-TAIL_CONFIGS = ((0, 15), (10 ** 6, 3), (10 ** 6, 1))   # cudss_tail (nb_groups, group_size)
+# cudss_tail (nb_groups, group_size)
+TAIL_CONFIGS: tuple[tuple[int, int], ...] = ((0, 15), (10 ** 6, 3), (10 ** 6, 1))
 
 
 # =============================================================================
 # helpers
 # =============================================================================
-def _grid(case):
+def _grid(case: str) -> LSGrid:
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -50,11 +60,11 @@ def _grid(case):
 
 
 @pytest.fixture(scope="module")
-def case118():
+def case118() -> LSGrid:
     return _grid("case118")
 
 
-def _solver_vm_kv(grid):
+def _solver_vm_kv(grid: LSGrid) -> NDArray[np.float64]:
     """|V| (kV) of the grid's own solution, in AC-solver bus numbering."""
     V = np.asarray(grid.get_V_solver())
     me2s = np.asarray(grid.id_me_to_ac_solver())
@@ -65,7 +75,9 @@ def _solver_vm_kv(grid):
     return np.abs(V) * vn
 
 
-def _tight_limits(grid, n_branches, seed=0):
+def _tight_limits(grid: LSGrid, n_branches: int,
+                  seed: int = 0) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64],
+                                          NDArray[np.float64]]:
     """Voltage limits within +-3 % of the base |V| and small current limits:
     every converged row has many violations of each type, none within
     rounding of its limit."""
@@ -80,16 +92,17 @@ def _tight_limits(grid, n_branches, seed=0):
     return vmin, vmax, a1, a2
 
 
-def _key(v):
+def _key(v: Any) -> tuple[int, int, int, int]:
     return (int(v.element_type), int(v.element_id), int(v.side), int(v.violation_type))
 
 
-def _assert_same_violations(got, ref, status, rtol, what):
+def _assert_same_violations(got: Sequence[Sequence[Any]], ref: Sequence[Sequence[Any]], status: NDArray[Any],
+                            rtol: float, what: str) -> None:
     """Per row: the same records in the same (ranked) order, their values
     equal to rounding (a DIVERGENCE record's value is a residual: only its
     kind is compared), their limits exactly."""
     assert len(got) == len(ref)
-    for r, (a, b) in enumerate(zip(got, ref)):
+    for r, (a, b) in enumerate(zip(got, ref, strict=False)):
         assert [_key(v) for v in a] == [_key(v) for v in b], f"{what}, row {r}"
         if status[r] == CONVERGED:
             np.testing.assert_allclose([v.value for v in a], [v.value for v in b],
@@ -98,12 +111,14 @@ def _assert_same_violations(got, ref, status, rtol, what):
                                           err_msg=f"{what}, row {r}")
 
 
-def _operational(obj):
+def _operational(obj: Any) -> tuple[NDArray[Any], list[list[Any]], NDArray[Any], dict[str, Any]]:
     return (np.asarray(obj.get_row_status()), obj.get_violations(),
             obj.get_violations_truncated(), obj.get_violation_counts())
 
 
-def _assert_same_operational(got, ref, rtol, what):
+def _assert_same_operational(got: tuple[NDArray[Any], list[list[Any]], NDArray[Any], dict[str, Any]],
+                             ref: tuple[NDArray[Any], list[list[Any]], NDArray[Any], dict[str, Any]],
+                             rtol: float, what: str) -> None:
     st, viol, trunc, counts = got
     st0, viol0, trunc0, counts0 = ref
     np.testing.assert_array_equal(st, st0, err_msg=what)
@@ -159,7 +174,7 @@ def test_tail_keeps_operational_violations_scenario_sweep(case118, solver_atol):
     nbr = n_lines + len(grid.get_trafos())
     n_rows = 90
     sn = grid.get_sn_mva()
-    Sbus = np.asarray(grid.get_Sbus_solver())
+    Sbus: NDArray[np.complex128] = np.asarray(grid.get_Sbus_solver())
     rng = np.random.default_rng(3)
     scale = rng.uniform(0.7, 1.2, size=(n_rows, 1)) * rng.uniform(0.95, 1.05, (n_rows, Sbus.size))
     p, q = Sbus.real * sn * scale, Sbus.imag * sn * scale
@@ -205,7 +220,7 @@ def test_tail_keeps_physical_violations(case118, solver_atol):
     nbr = len(grid.get_lines()) + len(grid.get_trafos())
     n_rows = 90
     sn = grid.get_sn_mva()
-    Sbus = np.asarray(grid.get_Sbus_solver())
+    Sbus: NDArray[np.complex128] = np.asarray(grid.get_Sbus_solver())
     rng = np.random.default_rng(4)
     scale = rng.uniform(1.0, 1.4, size=(n_rows, 1)) * rng.uniform(0.95, 1.05, (n_rows, Sbus.size))
     p, q = Sbus.real * sn * scale, Sbus.imag * sn * scale
@@ -249,7 +264,7 @@ def test_tail_stays_off_while_live_rows_exceed_its_groups(case118, solver_atol):
     grid = case118
     n_rows = 40
     sn = grid.get_sn_mva()
-    Sbus = np.asarray(grid.get_Sbus_solver())
+    Sbus: NDArray[np.complex128] = np.asarray(grid.get_Sbus_solver())
     p = np.repeat((Sbus.real * sn * 1.1)[None], n_rows, 0)
     q = np.repeat((Sbus.imag * sn * 1.1)[None], n_rows, 0)
     out, tim = {}, {}
@@ -277,7 +292,7 @@ def test_tail_stays_off_while_live_rows_exceed_its_groups(case118, solver_atol):
 # 4. ties spanning several tiles of the violation kernel
 # =============================================================================
 @pytest.fixture(scope="module")
-def case300_arrays():
+def case300_arrays() -> tuple[LSGrid, dict[str, Any]]:
     grid = _grid("case300")
     n_bus = grid.get_Ybus_solver().shape[0]
     slack = grid.get_slack_ids()
@@ -303,8 +318,9 @@ def test_ties_longer_than_a_tile_keep_scan_order(case300_arrays, solver_atol, re
     0..min(K, n_bus)-1 for LOW_VOLTAGE, K branch ends in increasing scan
     order for CURRENT --, the counts are unchanged and every row is
     truncated."""
-    from conftest import branch_data_arrays
     from gpusim2grid.contingency_analysis._limit_violations import compute_violations_n
+
+    from conftest import branch_data_arrays
     from test_limit_violations import _build_solver, _ranked, _record_key, _scan_key
     grid, d = case300_arrays
     n_bus = d["n_bus"]
@@ -325,7 +341,7 @@ def test_ties_longer_than_a_tile_keep_scan_order(case300_arrays, solver_atol, re
     a1 = np.zeros(n_br)                           # CURRENT: every branch end, severity +inf
     a2 = np.zeros(n_br)
 
-    def run(capacity):
+    def run(capacity: int) -> Any:
         s, _, _ = _build_solver(grid, d, ctgs, batch_size=4, violation_capacity=capacity,
                                 violation_tol=violation_tol)
         s.set_limits(vmin, vmax, a1, a2, n_lines)
@@ -355,7 +371,7 @@ def test_ties_longer_than_a_tile_keep_scan_order(case300_arrays, solver_atol, re
 
     for K in (5, 200, 290, 600):
         capped = run(K)
-        for r, (rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations())):
+        for r, (rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations(), strict=False)):
             expected = _ranked(rows, n_lines, K)
             assert [_record_key(v) for v in kept] == [_record_key(v) for v in expected], \
                 f"row {r}, K={K}"
@@ -385,7 +401,8 @@ def test_operational_check_continuous_equals_chunked(case118, solver_atol):
     ctgs = [[i] for i in range(nbr)]
     limits = _tight_limits(grid, nbr, seed=2)
     out = {}
-    for sched, mg in (("chunked", 0), ("continuous", 0), ("continuous", 16)):
+    configs: tuple[tuple[SchedulingName, int], ...] = (("chunked", 0), ("continuous", 0), ("continuous", 16))
+    for sched, mg in configs:
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling=sched,
                                     handle_disconnected_grid=True, compute_limit_violations=True)
         ca.cudss_tail = {"nb_groups": mg}

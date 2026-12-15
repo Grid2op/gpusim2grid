@@ -284,7 +284,8 @@ def test_batch_power_flow_shunt_status_then_another_row_count(case, solver_atol)
     load_p0 = np.asarray(grid.get_loads_res_full()[0], dtype=np.float64)
     status = np.ones((3, len(grid.get_shunts())), dtype=bool)
     status[0, 0] = False
-    pf(load_p=torch.tensor(_rep(load_p0, 3), device="cuda"), shunt_status=torch.as_tensor(status, device="cuda"))
+    pf(load_p=torch.tensor(_rep(load_p0, 3), device="cuda"), shunt_status=torch.as_tensor(status,
+                                                                                          device="cuda"))
     V = pf(load_p=torch.tensor(_rep(load_p0, 5), device="cuda"))
     np.testing.assert_allclose(V.cpu().numpy(), np.repeat(case["v_ref"][case["buses"]][None, :], 5, axis=0),
                                rtol=0., atol=10 * solver_atol)

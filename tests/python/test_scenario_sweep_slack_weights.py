@@ -12,13 +12,23 @@ of the slack moves it), and lightsim2grid's own ``ScenarioSweepCPP`` given the s
 alone, with ``redistribute_slack``, with ``compute_physical_violations`` (the generator
 active-power check) and under its outer loops.
 """
+
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import numpy as np
 import pytest
 
-from conftest import parity_tol, requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ScenarioSweepGPU
+    from gpusim2grid._typing import ComplexArray, FloatArray, IntArray, LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -30,11 +40,11 @@ needs_ls2g_weights = pytest.mark.skipif(
     reason="lightsim2grid's own ScenarioSweep with per-row slack weights (PR #303) is the oracle")
 
 MAX_IT, TOL = 20, 1e-10
-N_ROWS = 5
-GEN_IDS = np.array([0, 2, 4])
+N_ROWS: int = 5
+GEN_IDS: IntArray = np.array([0, 2, 4])
 
 
-def _weights():
+def _weights() -> FloatArray:
     """5 rows: row 0 changes nothing (all NaN), row 3 takes three generators out of the slack
     (the reference bus's among them)"""
     w = np.full((N_ROWS, 3), np.nan)
@@ -45,18 +55,18 @@ def _weights():
     return w
 
 
-def _gap_up_to_rotation(a, b):
+def _gap_up_to_rotation(a: ComplexArray, b: ComplexArray) -> float:
     """largest gap between two voltage vectors once their best common rotation is taken out"""
     rot = np.vdot(b, a)
     rot = rot / abs(rot) if abs(rot) > 0. else 1.
     return np.max(np.abs(a - b * rot))
 
 
-def _case14_all_slack():
+def _case14_all_slack() -> LSGrid:
     """pandapower's case14, every generator sharing the slack (weight 1 + id), solved."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -69,7 +79,8 @@ def _case14_all_slack():
     return grid
 
 
-def _feeder_colocated(max_p=(30., 30., 10.)):
+def _feeder_colocated(max_p: tuple[float, float,
+                                   float] = (30., 30., 10.)) -> tuple[LSGrid, NDArray[np.complex128]]:
     """test_gen_p_violations' 4-bus radial feeder (80 MW / 60 MVAr on bus 3) with one more
     generator: generator 2 (5 MW), on bus 0 next to generator 0, takes NO part in the grid's
     slack (generators 0 and 1 share it) -- only a row's own weight brings it in, so the grid's
@@ -98,10 +109,12 @@ def _feeder_colocated(max_p=(30., 30., 10.)):
 COLOCATED_W = np.array([[np.nan], [1.], [3.]])   # generator 2's weight per row: none, 1, 3
 
 
-def _colocated_reference(grid, v0, weights=COLOCATED_W, **options):
+def _colocated_reference(grid: LSGrid, v0: NDArray[np.complex128], weights: NDArray[np.float64] = COLOCATED_W,
+                         **options: Any) -> list[list[tuple[int, int, int, float, float]]]:
     """lightsim2grid's ScenarioSweep on _feeder_colocated with generator 2's `weights`, the
     active-power check on (tolerance 0); `options` its attributes (e.g. redistribute_slack)"""
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
     import test_gen_p_violations as gpv
 
     n_rows = weights.shape[0]
@@ -119,13 +132,15 @@ def _colocated_reference(grid, v0, weights=COLOCATED_W, **options):
     return ref
 
 
-def _elements(grid):
+def _elements(grid: LSGrid) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     load_p, load_q = grid.get_loads_res_full()[:2]
     return (np.asarray(load_p, dtype=np.float64), np.asarray(load_q, dtype=np.float64),
             np.asarray(grid.get_gen_target_p(), dtype=np.float64))
 
 
-def _sweep(grid, n_rows=N_ROWS, gen_ids=GEN_IDS, weights=None, **kwargs):
+def _sweep(grid: LSGrid, n_rows: int = N_ROWS, gen_ids: Sequence[int] | IntArray = GEN_IDS,
+           weights: FloatArray | None = None,
+           **kwargs: Any) -> ScenarioSweepGPU:
     from gpusim2grid import ScenarioSweepGPU
 
     sw = ScenarioSweepGPU(grid, nb_iter=MAX_IT, tol_base=TOL, **kwargs)
@@ -137,12 +152,13 @@ def _sweep(grid, n_rows=N_ROWS, gen_ids=GEN_IDS, weights=None, **kwargs):
     return sw
 
 
-def _V(sw, n_rows=N_ROWS):
+def _V(sw: ScenarioSweepGPU, n_rows: int = N_ROWS) -> ComplexArray:
     sw.compute(batch_size=n_rows)
     return sw.solver.V_results.to_numpy().reshape(n_rows, sw.n_bus)
 
 
-def _grid_of_row(grid, weights, row, gen_ids=GEN_IDS):
+def _grid_of_row(grid: LSGrid, weights: FloatArray, row: int,
+                 gen_ids: Sequence[int] | IntArray = GEN_IDS) -> LSGrid:
     """`grid` holding row `row`'s weights, given the way LSGrid takes them"""
     g = grid.copy()
     for k, gen_id in enumerate(gen_ids):
@@ -203,8 +219,8 @@ def test_rows_match_lightsim2grid_scenario_sweep(solver_atol):
 def test_storage_weights(solver_atol):
     """A storage unit's row weight: the grid holding it (add_storage_slackbus)."""
     pypo = pytest.importorskip("pypowsybl")
-    from lightsim2grid.network import init_from_pypowsybl
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pypowsybl
 
     net = pypo.network.create_ieee14()
     net.create_batteries(id="BAT", voltage_level_id="VL2", bus_id="B2", target_p=10., target_q=0.,
@@ -237,6 +253,7 @@ def test_redistribute_slack_shares_with_the_rows_weights(solver_atol):
     """With redistribute_slack, the bounded pre-pass shares what a row loses with its weights:
     lightsim2grid's ScenarioSweep with the same option and weights."""
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
     import test_gen_p_violations as gpv
 
     grid, v0 = gpv._case14_shared_slack(margin_mw=2.)
@@ -273,6 +290,7 @@ def test_gen_p_check_follows_the_rows_weights(solver_atol):
     """The slack machines' active-power check splits each bus' share with the row's weights:
     lightsim2grid's ScenarioSweep records."""
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
     import test_gen_p_violations as gpv
 
     grid, v0 = gpv._case14_shared_slack(margin_mw=0.05)
@@ -362,7 +380,7 @@ def test_refused_weights_leave_the_previous_ones(monkeypatch, solver_atol):
     sw.physical_violation_tol_mva = 0.
     sw.set_gen_slack_weights([2], COLOCATED_W)
 
-    def refuse(*args, **kwargs):
+    def refuse(*args: Any, **kwargs: Any) -> NoReturn:
         raise RuntimeError("the generator active-power check of rows giving slack weights of their own "
                            "needs a lightsim2grid with per-row slack weights (lightsim2grid PR #303)")
 
@@ -445,8 +463,10 @@ def test_outer_loops_share_with_the_rows_weights(init_from_n, solver_atol):
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
-    import test_outer_loops_batch as olb
+
     from gpusim2grid import ScenarioSweepGPU
+
+    import test_outer_loops_batch as olb
 
     grid = olb._case14()
     n_gen = len(grid.get_generators())
@@ -458,7 +478,8 @@ def test_outer_loops_share_with_the_rows_weights(init_from_n, solver_atol):
     w[4, 2] = 50.
     load_p = np.asarray(grid.get_load_target_p())
     load_p = np.repeat(load_p[None, :], N_ROWS, axis=0) * (1. + 0.05 * np.arange(N_ROWS))[:, None]
-    load_q = np.repeat(np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)[None, :], N_ROWS, axis=0)
+    load_q = np.repeat(np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)[None, :], N_ROWS,
+                       axis=0)
     gen_p = np.repeat(np.array([g.target_p_mw for g in grid.get_generators()])[None, :], N_ROWS, axis=0)
 
     ls = ScenarioSweepCPP(grid)
@@ -498,8 +519,9 @@ def test_outer_loops_ignore_a_weight_to_a_unit_the_row_disconnects():
     none. A positive weight to it in a row keeping it connected is still refused."""
     if not getattr(_cpp, "have_ls2g_outer_loops", False):
         pytest.skip("lightsim2grid without its outer loops")
-    import test_outer_loops_batch as olb
     from gpusim2grid import ScenarioSweepGPU
+
+    import test_outer_loops_batch as olb
 
     grid = olb._case14()
     n_gen = len(grid.get_generators())

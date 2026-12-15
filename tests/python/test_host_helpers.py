@@ -14,25 +14,33 @@ needed, so these run on the GPU-less CI legs too.
   are uploaded by (``BatchPfDriver::_oc_write_controls``).
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
 from gpusim2grid import _gpusim2grid as _cpp
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import LSGrid
 
 pytestmark = pytest.mark.skipif(not getattr(_cpp, "have_ls2g_bridge", False),
                                 reason="needs the lightsim2grid C++ bridge")
 
 
 # ------------------------------------------- ordering constraints, reference moved
-def _held_grid_two_slacks(reference=None):
+def _held_grid_two_slacks(reference: int | None = None) -> LSGrid:
     """lightsim2grid's fixture for its held controllers (test_hold_frozen_regulators), held:
     the group of bus 2 has an active and a held controller, whose rows are switched by
     value -- the case lightsim2grid declares ordering constraints for, here on a plain
     Newton. Plus a generator on bus 3 sharing the slack with gen 0, so that the angle
     reference can move; `reference` forces it (lightsim2grid's own ledger for it)."""
     from lightsim2grid.lightsim2grid_cpp import LSGrid
-    from test_hold_frozen_regulators import LINES, STEP_UP, GENS, CAN_BE_PV
-    gens = [list(g) for g in GENS] + [[3, 5., 1.02, 0., True, -500., 500., 3]]
+
+    from test_hold_frozen_regulators import CAN_BE_PV, GENS, LINES, STEP_UP
+    gens: list[list[Any]] = [list(g) for g in GENS] + [[3, 5., 1.02, 0., True, -500., 500., 3]]
     grid = LSGrid()
     grid.set_sn_mva(100.)
     grid.set_init_vm_pu(1.0)
@@ -48,7 +56,7 @@ def _held_grid_two_slacks(reference=None):
     for k, g in enumerate(gens):
         if g[7] != g[0]:
             grid.set_gen_regulated_bus(k, g[7])
-    grid.set_gen_can_be_pv(np.array(list(CAN_BE_PV) + [False]))
+    grid.set_gen_can_be_pv(np.array(list(CAN_BE_PV) + [False]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.add_gen_slackbus(0, 0.6)
     grid.add_gen_slackbus(len(gens) - 1, 0.4)
     grid.set_hold_frozen_regulators(True)

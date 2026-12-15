@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
 
 from gpusim2grid import RowStatus
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
@@ -474,7 +475,7 @@ def test_generator_moves_resume_their_contingency(case14_gen_moves: LSGrid, sett
     ca.compute(batch_size=4)
     n_ctg: int = len(SPLIT_CONTINGENCIES)
     results = ca.get_outer_results()
-    ctg_frozen: list[set[int]] = [_frozen_at_end(r.decisions) for r in results[:n_ctg]]
+    ctg_frozen: list[set[int]] = [_frozen_at_end(nn(r).decisions) for r in results[:n_ctg]]
     results = results[n_ctg:]
     V: np.ndarray = _strategies_V(ca, n_ctg, grid.total_bus())
     status: np.ndarray = ca.get_row_status()[n_ctg:]
@@ -489,7 +490,7 @@ def test_generator_moves_resume_their_contingency(case14_gen_moves: LSGrid, sett
         # the traces name buses as the solver does (spares after the base buses)
         new_solver: int = solver_of[new_bus]
         old_bus: int = solver_of[gens[g].bus_id]
-        decisions: list[str] = results[r].decisions
+        decisions: list[str] = nn(results[r]).decisions
         refrozen = {
             int(d.split("element ")[1].split(",")[0])
             for d in decisions

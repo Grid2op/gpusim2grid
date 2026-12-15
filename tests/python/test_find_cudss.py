@@ -63,7 +63,7 @@ def _found(tmp_path: Path, site: Path, **env_changes: str) -> Path:
            if k.lower() not in ("cudss_dir", "cudss_root", "cudss_path", "cudss_wheel_root",
                                 "cmake_prefix_path", "cmake_args", "gpusim2grid_cudss_from_pypi")}
     # The machine's own PATH may hold a ~/bin next to a real cuDSS: system directories only.
-    tools = {str(Path(shutil.which(t)).parent) for t in ("cmake", "c++", "make") if shutil.which(t)}
+    tools = {str(Path(shutil.which(t)).parent) for t in ("cmake", "c++", "make") if shutil.which(t)}  # pyright: ignore[reportArgumentType]  # behind the `if`
     env["PATH"] = os.pathsep.join([*env_changes.pop("extra_path", "").split(os.pathsep), *sorted(tools),
                                    "/usr/bin", "/bin"]).lstrip(os.pathsep)
     env["PYTHONPATH"] = str(site)

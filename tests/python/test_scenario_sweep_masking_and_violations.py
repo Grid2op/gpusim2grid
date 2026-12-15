@@ -16,12 +16,23 @@ injection axis) is that masking/violations behave identically when the
 masked row also carries a non-base-case injection, and independently of
 whatever the other rows in the same batch are doing.
 """
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
-from test_handle_disconnected_grid import _solved_spur_grid, _ls2g_masked_reference
+
+from conftest import requires_gpu
+from test_handle_disconnected_grid import _ls2g_masked_reference, _solved_spur_grid
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import LSGrid
+    from gpusim2grid.scenario_sweep import _ScenarioSweepSolver
 
 pytestmark = requires_gpu
 
@@ -138,12 +149,16 @@ def test_masked_row_independent_of_other_rows_own_injection(solver_atol):
 # compute_limit_violations
 # ---------------------------------------------------------------------------
 
-def _build_sweep(ieee14_grid, ieee14_base_case, branch_ids_per_scenario, scales, *,
-                 batch_size=8, nb_iter=10, violation_capacity=16, violation_tol=1e-6):
+def _build_sweep(ieee14_grid: LSGrid, ieee14_base_case: dict[str, Any],
+                 branch_ids_per_scenario: list[list[int]],
+                 scales: Sequence[float], *, batch_size: int = 8, nb_iter: int = 10,
+                 violation_capacity: int = 16,
+                 violation_tol: float = 1e-6) -> tuple[_ScenarioSweepSolver, int, int]:
     """Fresh _ScenarioSweepSolver (array API) for IEEE 14: branch data +
     injections + topology set, NOT yet run(). Callers configure limits / run().
     """
     from gpusim2grid.scenario_sweep import _ScenarioSweepSolver
+
     from conftest import branch_data_arrays
 
     grid = ieee14_grid
@@ -151,7 +166,6 @@ def _build_sweep(ieee14_grid, ieee14_base_case, branch_ids_per_scenario, scales,
     branch_data, n_lines, n_trafos = branch_data_arrays(grid)
 
     sn_mva = grid.get_sn_mva()
-    n_bus = d["n_bus"]
     p_base_mw = d["Sbus"].real * sn_mva
     q_base_mvar = d["Sbus"].imag * sn_mva
     p_mw = np.stack([p_base_mw * s for s in scales])
@@ -286,7 +300,8 @@ def test_not_simulated_scenario_reports_grid_entry():
     single GRID/NOT_SIMULATED entry, not silently as []."""
     from gpusim2grid import ScenarioSweepGPU
     from gpusim2grid.contingency_analysis._limit_violations import (
-        LimitViolationType, ViolationElementType,
+        LimitViolationType,
+        ViolationElementType,
     )
 
     grid, n_bus, spur_line_id, _ = _solved_spur_grid(distributed_slack=False)

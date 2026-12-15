@@ -16,16 +16,19 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
-import test_outer_model_cpu as cpu
-from _outer_device_helpers import needs_fp64, needs_outer_loops
 
 import gpusim2grid._gpusim2grid as _cpp
 
+import test_outer_model_cpu as cpu
+from _outer_device_helpers import needs_fp64, needs_outer_loops
 from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
@@ -183,7 +186,7 @@ def _case14_two_regulated_busbars(
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.0
     net.gen["max_q_mvar"] = 15.0
     net.load["p_mw"] *= load_scale
@@ -194,7 +197,7 @@ def _case14_two_regulated_busbars(
     net.bus.loc[n_sub + sub, "in_service"] = True
     vm_pu = float(net.gen.vm_pu.iloc[1])
     pp.create_gen(net, n_sub + sub, p_mw=10.0, vm_pu=vm_pu, min_q_mvar=-5.0, max_q_mvar=5.0)
-    line = int(net.line.index[(net.line.from_bus == sub) | (net.line.to_bus == sub)][0])
+    line = int(net.line.index[(net.line.from_bus == sub) | (net.line.to_bus == sub)][0])  # pyright: ignore[reportArgumentType]  # an index label
     end = "from_bus" if int(net.line.from_bus.loc[line]) == sub else "to_bus"
     net.line.loc[line, end] = n_sub + sub
     with warnings.catch_warnings():

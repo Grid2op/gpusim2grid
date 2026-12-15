@@ -23,13 +23,27 @@ the feature use), and lightsim2grid's own batch where it is the same row.
 case14 geometry: bus 7 is a leaf hanging off bus 6 through trafo 3; gen 3
 sits on bus 7. Tripping that trafo (branch id n_lines + 3) strands bus 7.
 """
+
+from __future__ import annotations
+
 import warnings
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid._typing import ComplexArray, LSGrid
+
+    #: mutates a freshly loaded case14 (its pandapower net and lightsim2grid model)
+    Setup = Callable[[pandapowerNet, LSGrid], None]
 
 pytestmark = requires_gpu
 
@@ -44,7 +58,7 @@ TRAFO_BEHIND = 3    # buses 6-7: the controller's own bus is behind it
 MAX_IT, TOL = 40, 1e-11
 
 
-def _case14(setup):
+def _case14(setup: Setup) -> tuple[LSGrid, ComplexArray]:
     """A solved case14 after `setup(net, model)` mutated it. Returns (model, V)."""
     import pandapower.networks as pn
     from lightsim2grid.gridmodel import init_from_pandapower
@@ -52,7 +66,7 @@ def _case14(setup):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
     setup(net, model)
     model.tell_solver_need_reset()
@@ -66,11 +80,11 @@ def _case14(setup):
     return model, V
 
 
-def _remote_gen(net, model):
+def _remote_gen(net: pandapowerNet, model: LSGrid) -> None:
     model.set_gen_regulated_bus(GEN_REMOTE, REG_BUS)
 
 
-def _svc_on_leaf(net, model):
+def _svc_on_leaf(net: pandapowerNet, model: LSGrid) -> None:
     # bus 7 must be PQ for an SVC to sit there: drop its local generator first
     model.deactivate_gen(GEN_REMOTE)
     model.init_svcs([1], np.array([1.03]), np.array([0.0]), np.array([0.0]),
@@ -79,13 +93,14 @@ def _svc_on_leaf(net, model):
                     np.array([LEAF_BUS], dtype=np.int32))
 
 
-def _branch_id(model, trafo_id):
+def _branch_id(model: LSGrid, trafo_id: int) -> int:
     return len(model.get_lines()) + trafo_id
 
 
-def _reference(setup, trafo_off, gens_off=(), svcs_off=()):
+def _reference(setup: Setup, trafo_off: int, gens_off: Iterable[int] = (),
+               svcs_off: Iterable[int] = ()) -> ComplexArray:
     """One-off solve with the trafo and the stranded controller(s) removed."""
-    def both(net, model):
+    def both(net: pandapowerNet, model: LSGrid) -> None:
         setup(net, model)
         model.deactivate_trafo(int(trafo_off))
         for g in gens_off:
@@ -96,7 +111,7 @@ def _reference(setup, trafo_off, gens_off=(), svcs_off=()):
     return V
 
 
-def _gpu_ca(model, branch, **kw):
+def _gpu_ca(model: LSGrid, branch: int, **kw: Any) -> tuple[ComplexArray, float]:
     from gpusim2grid import ContingencyAnalysisGPU
     g = ContingencyAnalysisGPU(model, handle_disconnected_grid=True, nb_iter=15,
                                tol_base=1e-10, **kw)
@@ -106,7 +121,7 @@ def _gpu_ca(model, branch, **kw):
     return g.V_results.to_numpy().reshape(1, n_bus)[0], g.last_residuals()[0]
 
 
-def _gpu_ss(model, branch, **kw):
+def _gpu_ss(model: LSGrid, branch: int, **kw: Any) -> tuple[ComplexArray, float, int]:
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(model, handle_disconnected_grid=True, nb_iter=15,
                           tol_base=1e-10, **kw)
@@ -185,7 +200,7 @@ def test_control_path_trafo_that_islands_nothing_is_unchanged(solver_atol):
 def test_stranding_the_regulated_bus_is_still_skipped():
     """Gen 1 (bus 2) regulates bus 7 remotely; tripping the trafo behind bus 7
     strands the REGULATED bus: no value-only fallback, the row stays NaN."""
-    def setup(net, model):
+    def setup(net: pandapowerNet, model: LSGrid) -> None:
         model.deactivate_gen(GEN_REMOTE)          # bus 7 becomes a plain PQ leaf
         model.set_gen_regulated_bus(1, LEAF_BUS)  # gen 1 (bus 2) now holds it
     model, V0 = _case14(setup)
@@ -203,17 +218,17 @@ def test_shared_group_with_one_member_stranded(solver_atol):
     the live buses match the one-off solve without the stranded machine."""
     pp = pytest.importorskip("pandapower")
 
-    def setup(net, model):
+    def setup(net: pandapowerNet, model: LSGrid) -> None:
         model.set_gen_regulated_bus(GEN_REMOTE, REG_BUS)   # gen 3 (bus 7)
         model.set_gen_regulated_bus(4, REG_BUS)            # gen 4 (bus 8, added below)
 
-    def make(extra):
+    def make(extra: Callable[[LSGrid], None]) -> tuple[LSGrid, ComplexArray]:
         import pandapower.networks as pn
         from lightsim2grid.gridmodel import init_from_pandapower
         from lightsim2grid.lightsim2grid_cpp import AlgorithmType
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            net = pn.case14()
+            net = cast("pandapowerNet", pn.case14())
             pp.create_gen(net, bus=8, p_mw=0.0, vm_pu=float(net.gen.vm_pu.iloc[GEN_REMOTE]),
                           controllable=True, min_q_mvar=-50., max_q_mvar=50.)
             net.gen.loc[3, ["min_q_mvar", "max_q_mvar"]] = [-50., 50.]
@@ -236,7 +251,7 @@ def test_shared_group_with_one_member_stranded(solver_atol):
     branch = _branch_id(model, TRAFO_BEHIND)
     vset = float(model.get_generators()[GEN_REMOTE].target_vm_pu)
 
-    def ref_setup(m):
+    def ref_setup(m: LSGrid) -> None:
         m.deactivate_trafo(int(TRAFO_BEHIND))
         m.deactivate_gen(int(GEN_REMOTE))
     _, ref = make(ref_setup)
@@ -269,7 +284,8 @@ def test_flag_off_still_skips():
 GROUP_VSET = 1.09
 
 
-def _group_of_two(model_setup=None):
+def _group_of_two(model_setup: Callable[[LSGrid, list[int]],
+                                        None] | None = None) -> tuple[LSGrid, ComplexArray, list[int]]:
     """case14 with a second generator on bus 7, both generators of bus 7
     regulating bus 9: ONE voltage-control group of two controllers (lightsim2grid's
     TestStrandedRemoteGroup). Returns (model, V, gen_ids)."""
@@ -280,7 +296,7 @@ def _group_of_two(model_setup=None):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         pp.create_gen(net, LEAF_BUS, p_mw=0., vm_pu=GROUP_VSET, min_q_mvar=-10., max_q_mvar=30.)
         model = init_from_pandapower(net)
     gen_ids = [g.id for g in model.get_generators() if g.bus_id == LEAF_BUS]
@@ -296,8 +312,8 @@ def _group_of_two(model_setup=None):
     return model, V, gen_ids
 
 
-def _group_of_two_reference(trafo=None, line=None):
-    def off(model, gen_ids):
+def _group_of_two_reference(trafo: int | None = None, line: int | None = None) -> ComplexArray:
+    def off(model: LSGrid, gen_ids: list[int]) -> None:
         if trafo is not None:
             model.deactivate_trafo(int(trafo))
             for g in gen_ids:
@@ -339,8 +355,9 @@ def test_stranded_group_of_two_matches_lightsim2grid_batch(solver_atol):
     """Same rows as lightsim2grid's own ContingencyAnalysis in
     handle_disconnected_grid mode: the stranding row and a row that strands
     nothing (whose group still holds bus 9 through the extra reserved slot)."""
-    from gpusim2grid import ContingencyAnalysisGPU
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
+    from gpusim2grid import ContingencyAnalysisGPU
     model, V0, _ = _group_of_two()
     n_bus = model.get_Ybus_solver().shape[0]
     mesh = 0                                             # line 0-1: nothing islanded
@@ -370,7 +387,7 @@ def test_stranded_group_of_two_matches_lightsim2grid_batch(solver_atol):
     np.testing.assert_allclose(V[0], _group_of_two_reference(line=mesh), atol=10 * solver_atol)
 
 
-def _local_svc_on_leaf(net, model):
+def _local_svc_on_leaf(net: pandapowerNet, model: LSGrid) -> None:
     # an SVC on the leaf holding the leaf itself: stranding bus 7 strands the
     # group AND its regulated bus
     model.deactivate_gen(GEN_REMOTE)

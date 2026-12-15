@@ -12,15 +12,30 @@ bound. Where a small enough step flips none of them, that is what a central diff
 of the whole run measures, which is what these tests check, for every input.
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")  # CI's GPU-less legs have no torch
 
-from conftest import requires_gpu
-import gpusim2grid._gpusim2grid as _cpp
+# after the torch importorskip above
+from _typing_helpers import nn  # noqa: E402
+
+import gpusim2grid._gpusim2grid as _cpp  # noqa: E402
+
+from conftest import requires_gpu  # noqa: E402
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+    from torch import Tensor
+
+    from gpusim2grid._typing import FloatArray, LSGrid, NDArray
+    from gpusim2grid.differentiable import BatchPowerFlow
 
 pytestmark = [
     requires_gpu,
@@ -29,19 +44,20 @@ pytestmark = [
     pytest.mark.skipif(bool(_cpp.is_fp32), reason="finite differences need double precision"),
 ]
 
-N_SCEN = 4
-TOL_MVA = 1e-10
+N_SCEN: int = 4
+TOL_MVA: float = 1e-10
 
 
-def _grid(distributed=False, init_from_n=False, reactive_limits=True, moved_fraction=None):
+def _grid(distributed: bool = False, init_from_n: bool = False, reactive_limits: bool = True,
+          moved_fraction: float | None = None) -> LSGrid:
     """lightsim2grid's test grid: case14 short of reactive power (ReactiveLimits switches buses
     PQ), its only loop -- with `distributed`, the slack shared in the Newton (NROuterDist_KLU)
     with DistributedSlack, the first generator capped just above its target, so that the
     Newton's share parks it there; `moved_fraction` is DistributedSlack's"""
     import pandapower.networks as pn
+    from lightsim2grid.algorithm import DistributedSlack, ReactiveLimits
     from lightsim2grid.network import init_from_pandapower
-    from lightsim2grid.algorithm import ReactiveLimits, DistributedSlack
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.
     net.gen["max_q_mvar"] = 15.
     with warnings.catch_warnings():
@@ -64,14 +80,14 @@ def _grid(distributed=False, init_from_n=False, reactive_limits=True, moved_frac
     return grid
 
 
-def _pf(grid, init_from_n=False, **kwargs):
+def _pf(grid: LSGrid, init_from_n: bool = False, **kwargs: Any) -> BatchPowerFlow:
     from gpusim2grid.differentiable import BatchPowerFlow
     return BatchPowerFlow.from_lsgrid(grid, outer_loops=True, keep_outer_trace=True, nb_iter=30,
                                       tol=TOL_MVA / grid.get_sn_mva(), init_from_n_powerflow=init_from_n,
                                       ir_n_steps=1, **kwargs)
 
 
-def _inputs(grid, zero_gen_p_to=None):
+def _inputs(grid: LSGrid, zero_gen_p_to: float | None = None) -> dict[str, FloatArray]:
     rng = np.random.default_rng(1)
     base_lp = np.asarray(grid.get_load_target_p(), dtype=float)
     base_gp = np.asarray(grid.get_gen_target_p(), dtype=float)
@@ -87,7 +103,7 @@ def _inputs(grid, zero_gen_p_to=None):
     }
 
 
-def _loss(V):
+def _loss(V: Tensor) -> Tensor:
     """a fixed real linear functional of V (as lightsim2grid's test)"""
     n_bus = V.shape[1]
     b = torch.arange(n_bus, dtype=torch.float64, device=V.device)
@@ -96,19 +112,21 @@ def _loss(V):
     return (wr * Vf.real + wi * Vf.imag).sum()
 
 
-def _t(x, grad=False):
+def _t(x: Any, grad: bool = False) -> Tensor:
     return torch.tensor(x, dtype=torch.float64, device="cuda", requires_grad=grad)
 
 
-def _grads(pf, inputs, **kwargs):
+def _grads(pf: BatchPowerFlow, inputs: dict[str, FloatArray],
+           **kwargs: Any) -> tuple[Tensor, dict[str, NDArray[Any]]]:
     tensors = {k: _t(v, grad=True) for k, v in inputs.items()}
     V = pf(**tensors, **kwargs)
     _loss(V).backward()
-    return V, {k: t.grad.detach().cpu().numpy() for k, t in tensors.items()}
+    return V, {k: nn(t.grad).detach().cpu().numpy() for k, t in tensors.items()}
 
 
-def _fd(pf, inputs, name, idx, delta, **kwargs):
-    out = []
+def _fd(pf: BatchPowerFlow, inputs: dict[str, FloatArray], name: str, idx: tuple[int, ...], delta: float,
+        **kwargs: Any) -> float:
+    out: list[float] = []
     for sign in (+1., -1.):
         perturbed = {k: v.copy() for k, v in inputs.items()}
         perturbed[name][idx] += sign * delta
@@ -117,15 +135,18 @@ def _fd(pf, inputs, name, idx, delta, **kwargs):
     return (out[0] - out[1]) / (2. * delta)
 
 
-def _check_all(pf, inputs, grads, names=("load_p", "load_q", "gen_p", "gen_v"), atol=1e-6, atol_v=1e-5,
-               **kwargs):
+def _check_all(pf: BatchPowerFlow, inputs: dict[str, FloatArray], grads: dict[str, NDArray[Any]],
+               names: Iterable[str] = ("load_p", "load_q", "gen_p", "gen_v"), atol: float = 1e-6,
+               atol_v: float = 1e-5,
+               **kwargs: Any) -> None:
     for name in names:
         delta = 1e-6 if name == "gen_v" else 1e-4
         tol = atol_v if name == "gen_v" else atol
         g = grads[name]
         for idx in np.ndindex(*g.shape):
             fd = _fd(pf, inputs, name, idx, delta, **kwargs)
-            assert g[idx] == pytest.approx(fd, abs=tol), f"{name}{idx}: adjoint {g[idx]}, central difference {fd}"
+            assert g[idx] == pytest.approx(fd,
+                                           abs=tol), f"{name}{idx}: adjoint {g[idx]}, central difference {fd}"
 
 
 @pytest.mark.parametrize("init_from_n", [False, True])
@@ -221,7 +242,7 @@ def test_generator_contingency():
         assert grads[name][idx] == pytest.approx(fd, abs=tol), f"{name}{idx}"
 
 
-def _redistribute_rows(grid):
+def _redistribute_rows(grid: LSGrid) -> tuple[dict[str, FloatArray], dict[str, Any]]:
     """_inputs' rows (their loads ~10 % up: each row loses that against the grid's set-points,
     which the share of its DistributedSlack loop pushes the capped generator 0 to its bound),
     row 1 also disconnecting generator 2, row 2 islanding the load on bus 14"""
@@ -310,8 +331,9 @@ def test_tap_changer_settled_taps(solver_atol):
     """TransformerVoltageControl moves a ratio tap in the rows: the gradient is the one at the
     taps the loops settled on (the row's last Ybus, put back by the adjoint), and compute_flows
     uses those taps, as the session's own flows"""
-    from test_outer_model_cpu import _tvc_grid
     from gpusim2grid.differentiable import BatchPowerFlow
+
+    from test_outer_model_cpu import _tvc_grid
     grid = _tvc_grid("T4-9-1", 12.4, 0.05)
     assert grid.ac_pf(np.full(grid.total_bus(), 1. + 0j), 30, TOL_MVA).size > 0
     pf = BatchPowerFlow.from_lsgrid(grid, outer_loops=True, keep_outer_trace=True, nb_iter=30,
@@ -339,8 +361,9 @@ def test_compute_flows_at_the_taps_of_its_own_forward(solver_atol):
     """compute_flows(V) uses the taps the loops settled on in the forward that returned V, not
     those of the latest forward; a tensor no forward returned (a clone) names its forward
     through `taps_from`, and is refused without it rather than given another forward's taps"""
-    from test_outer_model_cpu import _tvc_grid
     from gpusim2grid.differentiable import BatchPowerFlow
+
+    from test_outer_model_cpu import _tvc_grid
     grid = _tvc_grid("T4-9-1", 12.4, 0.05)
     assert grid.ac_pf(np.full(grid.total_bus(), 1. + 0j), 30, TOL_MVA).size > 0
     pf = BatchPowerFlow.from_lsgrid(grid, outer_loops=True, nb_iter=30, tol=TOL_MVA / grid.get_sn_mva(),
@@ -412,8 +435,9 @@ def test_distributed_slack_parked_at_a_check_that_does_not_resolve():
 def test_compute_flows_refuses_rows_it_cannot_match_to_their_taps():
     """Another row count than the forward's: nothing says which row is which, the taps the
     loops moved would be silently lost (lightsim2grid d2a80040)"""
-    from test_outer_model_cpu import _tvc_grid
     from gpusim2grid.differentiable import BatchPowerFlow
+
+    from test_outer_model_cpu import _tvc_grid
     grid = _tvc_grid("T4-9-1", 12.4, 0.05)
     assert grid.ac_pf(np.full(grid.total_bus(), 1. + 0j), 30, TOL_MVA).size > 0
     pf = BatchPowerFlow.from_lsgrid(grid, outer_loops=True, nb_iter=30, tol=TOL_MVA / grid.get_sn_mva(),

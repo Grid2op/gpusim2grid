@@ -58,7 +58,7 @@ def test_a_block_of_a_branch_past_the_flow_buffers_is_refused():
 
     grid = case14()
     s = _solved_session()
-    args = list(extract_branch_data(grid)[0])
+    args: list[Any] = list(extract_branch_data(grid)[0])
     n_br: int = len(args[0])
     s.set_row_branch_blocks(*_block_args([1], [n_br - 1]))
     s.compute_flows()  # the last branch is one of them

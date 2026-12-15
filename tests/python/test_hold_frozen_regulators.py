@@ -25,11 +25,22 @@ same set-point (a held machine in an active group); gen 4 on leaf 7, frozen,
 would regulate bus 2 at another set-point (left out).
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, cast
+
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+from gpusim2grid import _gpusim2grid as _cpp
 
 from conftest import requires_gpu
-from gpusim2grid import _gpusim2grid as _cpp
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import ScenarioSweepSession
+    from gpusim2grid._typing import LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -40,23 +51,25 @@ pytestmark = [
                               "set_hold_frozen_regulators"),
 ]
 
-LINES = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2), (1, 4), (2, 5), (2, 6), (2, 7)]
-STEP_UP = {5, 6, 7, 8}
+LINES: list[tuple[int, int]] = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2), (1, 4), (2, 5), (2, 6), (2, 7)]
+STEP_UP: set[int] = {5, 6, 7, 8}
 # (bus, p, vm, q, regulating, min_q, max_q, regulated bus)
-GENS = [(0, 0., 1.03, 0., True, -500., 500., 0),
+GenRow = tuple[int, float, float, float, bool, float, float, int]
+GENS: list[GenRow] = [(0, 0., 1.03, 0., True, -500., 500., 0),
         (4, 30., 1.02, 25., False, -20., 25., 1),
         (5, 20., 1.03, 0., True, -40., 40., 2),
         (6, 15., 1.03, -10., False, -10., 30., 2),
         (7, 10., 1.05, 5., False, -5., 5., 2)]
-CAN_BE_PV = [False, True, False, True, True]
+CAN_BE_PV: list[bool] = [False, True, False, True, True]
 TOL_MVA, TOL_VM = 1e-3, 1e-4
 
 
-def _grid(hold=False, released=(), extra_gens=()):
+def _grid(hold: bool = False, released: Iterable[int] = (),
+          extra_gens: Sequence[GenRow] = ()) -> tuple[LSGrid, NDArray[np.complex128]]:
     """The fixture, solved. ``released``: generators turned back into
     regulators (the reference of a release); ``extra_gens``: more generators."""
     from lightsim2grid.lightsim2grid_cpp import LSGrid
-    gens = [list(g) for g in GENS] + [list(g) for g in extra_gens]
+    gens: list[list[Any]] = [list(g) for g in GENS] + [list(g) for g in extra_gens]
     can_be_pv = list(CAN_BE_PV) + [True] * len(extra_gens)
     for k in released:
         gens[k][4], can_be_pv[k] = True, False
@@ -75,7 +88,7 @@ def _grid(hold=False, released=(), extra_gens=()):
     for k, g in enumerate(gens):
         if g[7] != g[0]:
             grid.set_gen_regulated_bus(k, g[7])
-    grid.set_gen_can_be_pv(np.array(can_be_pv))
+    grid.set_gen_can_be_pv(np.array(can_be_pv))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.add_gen_slackbus(0, 1.)
     grid.set_hold_frozen_regulators(hold)
     grid.tell_solver_need_reset()
@@ -84,12 +97,12 @@ def _grid(hold=False, released=(), extra_gens=()):
     return grid, V
 
 
-def _records(viols):
+def _records(viols: Iterable[Any]) -> list[tuple[int, int, float]]:
     return sorted((int(v.violation_type), int(v.element_id), round(float(v.value), 6))
                   for v in viols)
 
 
-def _ls_contingency(grid, branch):
+def _ls_contingency(grid: LSGrid, branch: int | None) -> tuple[NDArray[np.complex128], list[Any]]:
     """lightsim2grid's own solve of one contingency (islands masked)."""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
     ca = ContingencyAnalysisCPP(grid)
@@ -108,10 +121,10 @@ def _ls_contingency(grid, branch):
     return V, ca.get_physical_violations()[0]
 
 
-def _ctrl_of_gen(sess):
+def _ctrl_of_gen(sess: ScenarioSweepSession) -> dict[int, int]:
     elem = np.asarray(sess.vc_ctrl_elem_id)
     kind = np.asarray(sess.vc_ctrl_kind)
-    return {int(e): j for j, (e, k) in enumerate(zip(elem, kind)) if k == 0}
+    return {int(e): j for j, (e, k) in enumerate(zip(elem, kind, strict=False)) if k == 0}
 
 
 def test_held_controllers_are_read():
@@ -132,7 +145,7 @@ def test_same_solution_with_held_controllers(solver_atol):
     ContingencyAnalysisGPU (islands masked, physical checks) and ScenarioSweepGPU give
     the same answer on the held grid."""
     from gpusim2grid import AcPfGPU, ContingencyAnalysisGPU, ScenarioSweepGPU
-    (g_off, V_off), (g_on, V_on) = _grid(), _grid(hold=True)
+    (g_off, V_off), (g_on, _V_on) = _grid(), _grid(hold=True)
     ac = AcPfGPU(g_on, max_iter=30, tol=1e-11, init_from_n_powerflow=False)
     np.testing.assert_allclose(ac.solve(), V_off, atol=solver_atol, rtol=0)
 
@@ -151,7 +164,8 @@ def test_same_solution_with_held_controllers(solver_atol):
               np.tile([float(x.target_p_mw) for x in grid.get_generators()], (n, 1))]
         ss.set_injections_from_elements(*el)
         ss.compute(batch_size=16)
-        res[name] = (ca.V_results.to_numpy().reshape(n, -1), [_records(r) for r in ca.get_physical_violations()],
+        res[name] = (ca.V_results.to_numpy().reshape(n, -1),
+                     [_records(r) for r in ca.get_physical_violations()],
                      ss.V_results.to_numpy().reshape(n, -1))
     for k in (0, 2):
         np.testing.assert_allclose(res["on"][k], res["off"][k], atol=solver_atol, rtol=0, equal_nan=True)
@@ -200,6 +214,7 @@ def test_tripped_first_controller_next_to_a_held_one(kind, solver_atol):
     (SlotVcHold), which ties the held one to the new reference; the pin of the held one must
     not then rewrite only part of that sharing row."""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
     TRIPPED, HELD, FREE = 2, 3, 5
     extra = [(3, 10., 1.03, 0., False, -50., 50., 2)]           # gen 5, regulating bus 2
@@ -227,7 +242,7 @@ def test_tripped_first_controller_next_to_a_held_one(kind, solver_atol):
         gen_off = np.zeros((1, len(grid.get_generators())), dtype=bool)
         gen_off[0, TRIPPED] = True
         batch.set_contingency_gens(gen_off)
-    ctrl = _ctrl_of_gen(batch.solver._s) if kind == "ss" else None
+    ctrl = _ctrl_of_gen(cast("ScenarioSweepSession", batch.solver._s)) if kind == "ss" else None
     if ctrl is not None:
         assert ctrl[TRIPPED] < min(ctrl[HELD], ctrl[FREE])       # the case at hand: the first one
     batch.compute(batch_size=1)
@@ -260,7 +275,8 @@ def test_outer_loop_releases_remote_regulators(solver_atol):
     """reactive_limits_outer_loop on the plain grid: every contingency reporting
     the release of a frozen remote regulator is re-solved with it regulating --
     lightsim2grid's voltages and physical records for that grid."""
-    from gpusim2grid import ContingencyAnalysisGPU, ReactiveLimitsStatus as S
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid import ReactiveLimitsStatus as S
     grid, _ = _grid()
     n = len(LINES)
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, handle_disconnected_grid=True,
@@ -271,11 +287,11 @@ def test_outer_loop_releases_remote_regulators(solver_atol):
     st, sw = ca.get_outer_loop_status(), ca.get_outer_loop_switches()
     V = ca.V_results.to_numpy().reshape(n, -1)
     phys = ca.get_physical_violations()
-    released = {i: tuple(sorted(sw[i]["vc_release"])) for i in range(n)
-                if st[i] == S.RECOMPUTED and sw[i]["vc_release"]}
+    released = {i: tuple(sorted(nn(sw[i])["vc_release"])) for i in range(n)
+                if st[i] == S.RECOMPUTED and nn(sw[i])["vc_release"]}
     assert len(released) >= 5 and (1, 3) in released.values()
     for i, gens in released.items():
-        assert not sw[i]["to_pq"] and not sw[i]["to_pv"] and not sw[i]["vc_pin"]
+        assert not nn(sw[i])["to_pq"] and not nn(sw[i])["to_pv"] and not nn(sw[i])["vc_pin"]
         ref, _ = _grid(released=gens)
         V_ref, phys_ref = _ls_contingency(ref, i)
         np.testing.assert_allclose(V[i], V_ref, atol=solver_atol, rtol=0, equal_nan=True)

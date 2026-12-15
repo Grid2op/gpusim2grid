@@ -20,12 +20,22 @@ would otherwise make the external-vs-internal comparison spuriously loose.
 (gpusim2grid.warmup() does the same thing without a solve; the throwaway solve
 is kept here because it also warms this module's own kernels.)
 """
+
+from __future__ import annotations
+
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import AcPfTimings, BatchTimings
+    from gpusim2grid._typing import ComplexArray, NDArray
+    from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
+    from gpusim2grid.injection_sweep import _InjectionSweepSolver
 
 pytestmark = requires_gpu
 
@@ -41,7 +51,7 @@ _REL_SLACK = 0.25
 _LOWER_EPS_MS = 1.0
 
 
-def _assert_bracket(external_ms, grand_total_ms):
+def _assert_bracket(external_ms: float, grand_total_ms: float) -> None:
     assert external_ms >= grand_total_ms - _LOWER_EPS_MS, (
         f"external={external_ms:.3f}ms < t_grand_total_ms={grand_total_ms:.3f}ms "
         "(minus noise floor); a C++ timer cannot exceed an external stopwatch "
@@ -53,7 +63,7 @@ def _assert_bracket(external_ms, grand_total_ms):
         "work is happening outside every timed region.")
 
 
-def _check_batch_aggregation(t):
+def _check_batch_aggregation(t: BatchTimings) -> None:
     assert t.t_cpu_preprocess_ms == pytest.approx(t.t_preprocess_ms, abs=1e-9)
     assert t.t_host_to_device_ms == pytest.approx(
         t.t_alloc_ms + t.t_source_init_ms + t.t_branch_data_upload_ms
@@ -72,7 +82,7 @@ def _check_batch_aggregation(t):
         + t.t_gpu_compute_ms + t.t_device_to_host_ms, abs=1e-9)
 
 
-def _check_to_dict(t):
+def _check_to_dict(t: BatchTimings) -> None:
     d = t.to_dict()
     assert d["total"] == pytest.approx(t.t_grand_total_ms, abs=1e-9)
 
@@ -105,7 +115,7 @@ def _check_to_dict(t):
         t.t_copy_violations_to_host_ms, abs=1e-9)
 
 
-def _check_acpf_aggregation(t):
+def _check_acpf_aggregation(t: AcPfTimings) -> None:
     # t_build_J_ms / t_upload_ms aren't exposed to Python (only their
     # t_cpu_preprocess_ms / t_host_to_device_ms aliases are) -- their
     # correctness is guaranteed by construction in C++. Check what's testable
@@ -176,7 +186,7 @@ class TestContingencyTimingsConsistency:
         cont_branch_ids = [[c] for c in range(n_ctg)]
         v_seed = d["v_ref"].copy() if presolved_v else d["v_init"].copy()
 
-        def _build_and_run(seed, presolved):
+        def _build_and_run(seed: ComplexArray, presolved: bool) -> _ContingencyAnalysisSolver:
             solver = _ContingencyAnalysisSolver(
                 d["Ybus"], seed, d["Sbus"],
                 d["slack"], d["slack_weights"], d["pv"], d["pq"],
@@ -221,6 +231,7 @@ class TestContingencyViolationTimingsConsistency:
     def test_violation_timings_are_populated_and_consistent(
             self, ieee14_grid, ieee14_base_case):
         from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
+
         from conftest import branch_data_arrays
 
         d = ieee14_base_case
@@ -229,7 +240,7 @@ class TestContingencyViolationTimingsConsistency:
         cont_branch_ids = [[c] for c in range(n_ctg)]
         n_bus = ieee14_base_case["n_bus"]
 
-        def _build_and_run():
+        def _build_and_run() -> _ContingencyAnalysisSolver:
             solver = _ContingencyAnalysisSolver(
                 d["Ybus"], d["v_init"].copy(), d["Sbus"],
                 d["slack"], d["slack_weights"], d["pv"], d["pq"],
@@ -292,7 +303,7 @@ class TestInjectionTimingsConsistency:
         q_mvar = rng.uniform(-10, 10, (n_scen, n_bus))
         v_seed = d["v_ref"].copy() if presolved_v else d["v_init"].copy()
 
-        def _build_and_run(seed, presolved):
+        def _build_and_run(seed: NDArray[np.complex128], presolved: bool) -> _InjectionSweepSolver:
             solver = _InjectionSweepSolver(
                 d["Ybus"], seed, d["Sbus"],
                 d["slack"], d["slack_weights"], d["pv"], d["pq"],

@@ -10,10 +10,13 @@ three public facades (AcPfGPU, ContingencyAnalysisGPU, InjectionSweepGPU),
 using the explicit-array-tuple constructor path so the tests do not depend on
 whether the lightsim2grid zero-copy bridge was compiled in.
 """
+
+from __future__ import annotations
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
 
 pytestmark = requires_gpu
 
@@ -71,7 +74,7 @@ class TestAcPfGpuReorderingAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         with pytest.raises(ValueError):
             AcPfGPU(grid_tuple, init_from_n_powerflow=False,
-                    reordering_alg='not_a_real_alg')
+                    reordering_alg='not_a_real_alg')  # pyright: ignore[reportArgumentType]  # deliberately wrong
 
 
 class TestContingencyAnalysisGpuReorderingAlg:
@@ -126,7 +129,7 @@ class TestContingencyAnalysisGpuReorderingAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         ca = ContingencyAnalysisGPU(grid_tuple, init_from_n_powerflow=False)
         with pytest.raises(ValueError):
-            ca.reordering_alg = 'not_a_real_alg'
+            ca.reordering_alg = 'not_a_real_alg'  # pyright: ignore[reportAttributeAccessIssue]  # deliberately wrong
 
 
 class TestInjectionSweepGpuReorderingAlg:
@@ -176,4 +179,4 @@ class TestInjectionSweepGpuReorderingAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         sweep = InjectionSweepGPU(grid_tuple, init_from_n_powerflow=False)
         with pytest.raises(ValueError):
-            sweep.reordering_alg = 'not_a_real_alg'
+            sweep.reordering_alg = 'not_a_real_alg'  # pyright: ignore[reportAttributeAccessIssue]  # deliberately wrong

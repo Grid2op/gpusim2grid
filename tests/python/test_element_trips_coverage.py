@@ -151,7 +151,8 @@ def test_batch_power_flow_load_shunt_gen_status_together(solver_atol):
 
     grid, v_ref = _make_grid()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
-    n_rows, n_shunt, n_load, n_gen = 4, len(grid.get_shunts()), len(grid.get_loads()), len(grid.get_generators())
+    n_rows, n_shunt, n_load, n_gen = (4, len(grid.get_shunts()), len(grid.get_loads()),
+                                      len(grid.get_generators()))
     shunt_status = np.ones((n_rows, n_shunt), dtype=bool)
     load_status = np.ones((n_rows, n_load), dtype=bool)
     gen_status = np.ones((n_rows, n_gen), dtype=bool)
@@ -190,8 +191,10 @@ def test_batch_power_flow_load_shunt_gen_status_together(solver_atol):
 
     eps = 1e-6
     for idx in ((0, 5), (2, 1), (3, 7)):
-        xp = load_p.detach().clone(); xp[idx] += eps
-        xm = load_p.detach().clone(); xm[idx] -= eps
+        xp = load_p.detach().clone()
+        xp[idx] += eps
+        xm = load_p.detach().clone()
+        xm[idx] -= eps
         with torch.no_grad():
             fd = (loss(xp)[1].item() - loss(xm)[1].item()) / (2 * eps)
         an = g[idx].item()
@@ -408,5 +411,6 @@ def test_ca_mixed_repeated_trip_kinds_match_lightsim2grid(solver_atol):
     V_ls = _ls_rows(ls, [tuple(sorted(set(el)) for el in t) for t in trips])[:, buses]
     for r, t in enumerate(trips):
         np.testing.assert_allclose(V[r], V_ls[r], atol=10 * solver_atol, err_msg=f"trip {t}")
-        np.testing.assert_allclose(V[r], _reference_full(t)[buses], atol=10 * solver_atol, err_msg=f"trip {t}")
+        np.testing.assert_allclose(V[r], _reference_full(t)[buses], atol=10 * solver_atol,
+                                   err_msg=f"trip {t}")
     np.testing.assert_allclose(V[len(MIXED)], V[0], atol=solver_atol)

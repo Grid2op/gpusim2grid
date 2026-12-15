@@ -19,16 +19,34 @@ bus reactive records that share the report are filtered out here (they are
 pinned in test_bus_q_violations.py).
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+from gpusim2grid._gpusim2grid import have_ls2g_bridge
 
 from conftest import requires_gpu
-from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from test_bus_q_violations import (
-    MAX_IT, TOL, _solve, _ls_enable, _ls_physical, _ls_physical_n, _Ref, _all_n1, _elements,
+    MAX_IT,
+    TOL,
+    _all_n1,
+    _elements,
+    _ls_enable,
+    _ls_physical,
+    _ls_physical_n,
+    _Ref,
+    _solve,
 )
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU
+    from gpusim2grid._typing import ComplexArray, FloatArray, LSGrid, NDArray
 
 pytestmark = requires_gpu
 
@@ -36,12 +54,15 @@ needs_bridge = pytest.mark.skipif(
     not have_ls2g_bridge,
     reason="the active-power plan is built by lightsim2grid through the C++ bridge")
 
+#: one active record: (element type, element id, LOW_P / HIGH_P, value, limit)
+PRecord = tuple[int, int, int, float, float]
+
 GEN, STO = 5, 6          # ViolationElementType.GENERATOR / STORAGE
 HIGH_P, LOW_P = 7, 8     # LimitViolationType
 
 
 # ------------------------------------------------------------------ grids
-def _feeder_grid(w0=1., w1=1.):
+def _feeder_grid(w0: float = 1., w1: float = 1.) -> LSGrid:
     """upstream's fixture: the 4-bus radial feeder 0-1-2-3 with the 80 MW / 60
     MVAr load on bus 3, and the slack SHARED between gen 0 (bus 0, target 0
     MW) and gen 1 (bus 1, target 10 MW). Unsolved."""
@@ -61,7 +82,7 @@ def _feeder_grid(w0=1., w1=1.):
     return grid
 
 
-def _feeder_one_slack_bus(w0=1., w1=3.):
+def _feeder_one_slack_bus(w0: float = 1., w1: float = 3.) -> LSGrid:
     """the feeder with BOTH generators on bus 0 sharing the slack: ONE slack
     bus, so the tuple-mode path (whose trivial ledger has no distributed
     slack: several slack ids become several angle references, and
@@ -84,7 +105,7 @@ def _feeder_one_slack_bus(w0=1., w1=3.):
     return grid
 
 
-def _feeder_storage_grid(w_gen=1., w_sto=1., target_p_mw=-10.):
+def _feeder_storage_grid(w_gen: float = 1., w_sto: float = 1., target_p_mw: float = -10.) -> LSGrid:
     """upstream's fixture: the same feeder with the slack SHARED between gen 0
     (bus 0) and a battery on bus 1 discharging ``-target_p_mw`` MW (the
     storage container works in the LOAD convention). Unsolved."""
@@ -107,7 +128,7 @@ def _feeder_storage_grid(w_gen=1., w_sto=1., target_p_mw=-10.):
     return grid
 
 
-def _ac_pf_res_p(grid):
+def _ac_pf_res_p(grid: LSGrid) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """every machine's converged active power as a single ac_pf publishes it,
     GENERATOR convention (a storage unit's res_p_mw negated): the number the
     check re-derives. Leaves the grid solved."""
@@ -118,7 +139,7 @@ def _ac_pf_res_p(grid):
     return gens, stos
 
 
-def _case14_shared_slack(margin_mw=0.05):
+def _case14_shared_slack(margin_mw: float = 0.05) -> tuple[LSGrid, ComplexArray]:
     """pandapower case14 with the slack SHARED between the ext_grid (the last
     generator of the loader) and two pandapower generators (gens 1 and 2,
     weights 2 / 1, the ext_grid keeping 1), every participant given an active
@@ -136,7 +157,8 @@ def _case14_shared_slack(margin_mw=0.05):
     gens = grid.get_generators()
     n_gen = len(gens)
     assert sum(g.is_slack for g in gens) == 3
-    pmin = np.full(n_gen, np.nan); pmax = np.full(n_gen, np.nan)
+    pmin = np.full(n_gen, np.nan)
+    pmax = np.full(n_gen, np.nan)
     for g in range(n_gen):
         if gens[g].is_slack:
             pmin[g] = gens_p[g] - margin_mw
@@ -147,7 +169,7 @@ def _case14_shared_slack(margin_mw=0.05):
     return grid, v0
 
 
-def _ieee14_storage_slack(margin_mw=0.05):
+def _ieee14_storage_slack(margin_mw: float = 0.05) -> tuple[LSGrid, ComplexArray]:
     """IEEE 14 (pypowsybl) with a battery on bus B3 (limits read off the
     IIDM battery's own min_p / max_p) sharing the distributed slack with
     generators B1-G and B2-G, every participant then given a tight range
@@ -172,7 +194,8 @@ def _ieee14_storage_slack(margin_mw=0.05):
     gens_p, stos_p = _ac_pf_res_p(grid)
     gens = grid.get_generators()
     n_gen = len(gens)
-    pmin = np.full(n_gen, np.nan); pmax = np.full(n_gen, np.nan)
+    pmin = np.full(n_gen, np.nan)
+    pmax = np.full(n_gen, np.nan)
     for g in range(n_gen):
         if gens[g].is_slack:
             pmin[g] = gens_p[g] - margin_mw
@@ -185,7 +208,7 @@ def _ieee14_storage_slack(margin_mw=0.05):
 
 
 # ------------------------------------------------------------------ helpers
-def _p_records(rows):
+def _p_records(rows: Sequence[Sequence[Any]]) -> list[list[PRecord]]:
     """[(element_type, element_id, type, value, limit)] per row, the active
     records only (the bus reactive ones and a generator's PQ -> PV release
     ones share the report)."""
@@ -195,7 +218,7 @@ def _p_records(rows):
              and int(v.violation_type) in (LOW_P, HIGH_P)] for row in rows]
 
 
-def _assert_ranked(rows):
+def _assert_ranked(rows: Sequence[Sequence[PRecord]]) -> None:
     """gpusim2grid's documented order: LOW_P records, then HIGH_P ones
     (generators and storage units ranked together), each type sorted by
     |value - limit|, largest first."""
@@ -203,29 +226,30 @@ def _assert_ranked(rows):
     for r, row in enumerate(rows):
         groups = [group[x[2]] for x in row]
         assert groups == sorted(groups), f"row {r}: types not grouped LOW_P then HIGH_P: {row}"
-        for x, y in zip(row, row[1:]):
+        for x, y in zip(row, row[1:], strict=False):
             if x[2] == y[2]:
                 assert abs(x[3] - x[4]) >= abs(y[3] - y[4]), f"row {r}: not most severe first: {row}"
 
 
-def _assert_same(ref, got, atol_mw):
+def _assert_same(ref: Sequence[Sequence[PRecord]], got: Sequence[Sequence[PRecord]], atol_mw: float) -> None:
     """Same records as lightsim2grid (which reports them in container order;
     ours are ranked by type and severity, so compared as sets)."""
     assert len(ref) == len(got)
     _assert_ranked(got)
-    for r, (a, b) in enumerate(zip(ref, got)):
+    for r, (a, b) in enumerate(zip(ref, got, strict=False)):
         a, b = sorted(a), sorted(b)
         assert [x[:3] for x in a] == [x[:3] for x in b], f"row {r}: {a} vs {b}"
-        for x, y in zip(a, b):
+        for x, y in zip(a, b, strict=False):
             np.testing.assert_allclose(y[3], x[3], atol=atol_mw, err_msg=f"row {r} value")
             np.testing.assert_allclose(y[4], x[4], atol=atol_mw, err_msg=f"row {r} limit")
 
 
-def _mw_atol(grid, solver_atol):
+def _mw_atol(grid: LSGrid, solver_atol: float) -> float:
     return 50. * float(grid.get_sn_mva()) * solver_atol
 
 
-def _ref_ca(grid, v0, contingencies, tol_mw=0.):
+def _ref_ca(grid: LSGrid, v0: ComplexArray, contingencies: Sequence[Sequence[int]],
+            tol_mw: float = 0.) -> _Ref:
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
     ca = ContingencyAnalysisCPP(grid)
     _ls_enable(ca, tol_mw)
@@ -238,7 +262,8 @@ def _ref_ca(grid, v0, contingencies, tol_mw=0.):
     return _Ref(ca, contingencies)
 
 
-def _gpu_ca(grid, contingencies, tol_mw=0., **kwargs):
+def _gpu_ca(grid: LSGrid, contingencies: list[list[int]], tol_mw: float = 0.,
+            **kwargs: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, **kwargs)
     ca.physical_violation_tol_mva = tol_mw
@@ -247,7 +272,7 @@ def _gpu_ca(grid, contingencies, tol_mw=0., **kwargs):
     return ca
 
 
-def _one_row_is(grid, tol_mw=0.):
+def _one_row_is(grid: LSGrid, tol_mw: float = 0.) -> InjectionSweepGPU:
     """the base injections as a one-row injection sweep: row 0 IS the base
     case, and so is the "n" report"""
     from gpusim2grid import InjectionSweepGPU
@@ -330,10 +355,12 @@ def test_reports_the_power_ac_pf_publishes(solver_atol):
     np.testing.assert_allclose(recs[0][3], p_ref[0], atol=_mw_atol(grid, solver_atol))
     # within the limits, or no limit at all: nothing
     grid.set_gen_p_limits(np.full(2, -1e3), p_ref + 5.)
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     assert _p_records([_one_row_is(grid).get_physical_violations_n()]) == [[]]
     grid.set_gen_p_limits(np.array([]), np.array([]))
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     sw = _one_row_is(grid)
     assert _p_records([sw.get_physical_violations_n()]) == [[]]
     assert sw.solver._s.physical_checks.gen_p_plan.n_entries == 0
@@ -347,7 +374,8 @@ def test_each_machine_at_its_own_share(solver_atol):
     p_ref, _ = _ac_pf_res_p(grid)
     np.testing.assert_allclose(p_ref[1] - 10., 3. * p_ref[0], rtol=1e-6)   # three times gen 0's share
     grid.set_gen_p_limits(np.full(2, np.nan), p_ref - 1.)
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     # both 1 MW above their max_p: a tie in severity, so compare by id
     recs = sorted(_p_records([_one_row_is(grid).get_physical_violations_n()])[0])
     assert [r[:3] for r in recs] == [(GEN, 0, HIGH_P), (GEN, 1, HIGH_P)]
@@ -361,7 +389,8 @@ def test_a_non_participant_is_never_reported():
     grid = _feeder_grid(1., 1.)
     grid.remove_gen_slackbus(1)
     grid.set_gen_p_limits(np.full(2, np.nan), np.array([np.nan, 1.]))   # target 10 > 1
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     sw = _one_row_is(grid)
     assert _p_records([sw.get_physical_violations_n()]) == [[]]
     assert _p_records(sw.get_physical_violations()) == [[]]
@@ -381,7 +410,8 @@ def test_storage_reports_the_power_ac_pf_publishes(solver_atol):
     assert p_sto > 10.                       # discharging its 10 MW plus a share of the losses/load
     pmax = p_sto - 1.
     grid.set_storage_p_limits(np.array([np.nan]), np.array([pmax]))
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     sw = _one_row_is(grid)
     for rows in (sw.get_physical_violations(), [sw.get_physical_violations_n()]):
         recs = _p_records(rows)[0]
@@ -393,7 +423,8 @@ def test_storage_reports_the_power_ac_pf_publishes(solver_atol):
     # below min_p
     pmin = p_sto + 1.
     grid.set_storage_p_limits(np.array([pmin]), np.array([np.nan]))
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     recs = _p_records([_one_row_is(grid).get_physical_violations_n()])[0]
     assert len(recs) == 1 and recs[0][:3] == (STO, 0, LOW_P)
     np.testing.assert_allclose(recs[0][3], p_sto, atol=_mw_atol(grid, solver_atol))
@@ -409,14 +440,16 @@ def test_storage_load_convention_is_not_used():
         pytest.skip("this lightsim2grid build has no storage active limits")
     _, p_sto = _ac_pf_res_p(grid)
     grid.set_storage_p_limits(np.array([p_sto[0] - 5.]), np.array([p_sto[0] + 5.]))
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     sw = _one_row_is(grid)
     assert _p_records([sw.get_physical_violations_n()]) == [[]]
     # ... and the two families share ONE slack: the generator's share is a
     # fraction of the raw participation of the whole grid, battery included
     grid.remove_storage_slackbus(0)
     grid.set_storage_p_limits(np.array([np.nan]), np.array([1.]))
-    grid.tell_solver_need_reset(); _solve(grid)
+    grid.tell_solver_need_reset()
+    _solve(grid)
     assert _p_records([_one_row_is(grid).get_physical_violations_n()]) == [[]]
 
 
@@ -435,17 +468,26 @@ def test_scenario_sweep_with_storage_matches_lightsim2grid(solver_atol):
     load_p, load_q, gen_p = _elements(grid)
     n_rows = 4
     rep = lambda a, k=1.0: np.repeat((k * a)[None, :], n_rows, axis=0)   # noqa: E731
-    lines_off = np.zeros((n_rows, n_line), dtype=bool); lines_off[1, 0] = True
-    gens_off = np.zeros((n_rows, n_gen), dtype=bool); gens_off[2, b2] = True
-    gp = rep(gen_p); gp[3] *= 0.97          # row 3: other set-points, same load
-    lp = rep(load_p); lq = rep(load_q); lp[3] *= 0.98; lq[3] *= 0.98
+    lines_off = np.zeros((n_rows, n_line), dtype=bool)
+    lines_off[1, 0] = True
+    gens_off = np.zeros((n_rows, n_gen), dtype=bool)
+    gens_off[2, b2] = True
+    gp = rep(gen_p)
+    gp[3] *= 0.97          # row 3: other set-points, same load
+    lp = rep(load_p)
+    lq = rep(load_q)
+    lp[3] *= 0.98
+    lq[3] *= 0.98
 
-    def ref_run(gp_, lp_, lq_):
+    def ref_run(gp_: NDArray[np.float64], lp_: NDArray[np.float64],
+                lq_: NDArray[np.float64]) -> tuple[list[list[PRecord]], list[list[PRecord]]]:
         ls = ScenarioSweepCPP(grid)
         _ls_enable(ls, 0.)
         ls.set_contingency_lines(lines_off)
         ls.set_contingency_gens(gens_off)
-        ls.modify_load_p(lp_); ls.modify_load_q(lq_); ls.modify_gen_p(gp_)
+        ls.modify_load_p(lp_)
+        ls.modify_load_q(lq_)
+        ls.modify_gen_p(gp_)
         ls.compute(v0.copy(), MAX_IT, TOL)
         assert all(ls.converged_mask())
         return _p_records(_ls_physical(ls)), _p_records([_ls_physical_n(ls)])
@@ -477,7 +519,9 @@ def test_scenario_sweep_with_storage_matches_lightsim2grid(solver_atol):
     ls = ScenarioSweepCPP(grid)
     _ls_enable(ls, 0.)
     ls.set_contingency_lines(lines_off)
-    ls.modify_load_p(lp); ls.modify_load_q(lq); ls.modify_gen_p(gp2)
+    ls.modify_load_p(lp)
+    ls.modify_load_q(lq)
+    ls.modify_gen_p(gp2)
     ls.compute(v0.copy(), MAX_IT, TOL)
     _assert_same(_p_records(_ls_physical(ls)), _p_records(sw.get_physical_violations()), atol)
 
@@ -498,7 +542,9 @@ def test_injection_sweep_targets_vary_per_row(solver_atol):
 
     ls = InjectionSweepCPP(grid)
     _ls_enable(ls, 0.)
-    ls.modify_load_p(lp); ls.modify_load_q(lq); ls.modify_gen_p(gp)
+    ls.modify_load_p(lp)
+    ls.modify_load_q(lq)
+    ls.modify_gen_p(gp)
     ls.compute(v0.copy(), MAX_IT, TOL)
     assert all(ls.converged_mask())
     ref_rows = _p_records(_ls_physical(ls))
@@ -516,15 +562,15 @@ def test_injection_sweep_targets_vary_per_row(solver_atol):
     # check falls back to the grid's own targets, so the same Sbus reported
     # with scaled targets is now reported against the BASE ones
     from gpusim2grid._ls2g_utils import build_bus_injections
-    p_mw, q_mvar = build_bus_injections(sw._elements, lp, lq, gp)
-    sw.set_injections(p_mw, q_mvar, sw._elements.sn_mva)
+    p_mw, q_mvar = build_bus_injections(nn(sw._elements), lp, lq, gp)
+    sw.set_injections(p_mw, q_mvar, nn(sw._elements).sn_mva)
     sw.compute()
     got = _p_records(sw.get_physical_violations())
     assert got[0] == []
     for r in (1, 2):
         # target + share: the base target instead of the row's own, so the
         # value moves by exactly (1 - k) * target
-        for (et, eid, vt, value, limit) in got[r]:
+        for (et, eid, _vt, value, _limit) in got[r]:
             ref = next(x for x in ref_rows[r] if x[:2] == (et, eid))
             np.testing.assert_allclose(value - ref[3], (1. - ks[r]) * gen_p[eid], atol=atol)
 
@@ -542,7 +588,7 @@ def test_targets_changed_while_the_checks_were_off(facade, solver_atol):
     gp_b = np.stack([k * gen_p for k in (1.0, 1.05, 0.95)])
     cls = getattr(gpusim2grid, facade)
 
-    def fresh(gp):
+    def fresh(gp: FloatArray) -> list[list[PRecord]]:
         sw = cls(grid, nb_iter=10, compute_physical_violations=True)
         sw.physical_violation_tol_mva = 0.
         sw.set_injections_from_elements(rep(load_p), rep(load_q), gp)
@@ -585,8 +631,7 @@ def test_tuple_mode_matches_lightsim2grid(solver_atol):
     InjectionSweepCPP = pytest.importorskip("lightsim2grid.lightsim2grid_cpp").InjectionSweepCPP
     from gpusim2grid import InjectionSweepGPU
     from gpusim2grid import _gpusim2grid as _cpp
-    from gpusim2grid._ls2g_utils import (
-        extract_grid_arrays, extract_injection_elements, build_bus_injections)
+    from gpusim2grid._ls2g_utils import build_bus_injections, extract_grid_arrays, extract_injection_elements
     grid = _feeder_one_slack_bus()
     p_ref, _ = _ac_pf_res_p(grid)
     np.testing.assert_allclose(p_ref[1] - 10., 3. * p_ref[0], rtol=1e-6)
@@ -595,12 +640,15 @@ def test_tuple_mode_matches_lightsim2grid(solver_atol):
     v0 = _solve(grid)
     load_p, load_q, gen_p = _elements(grid)
     ks = [1.0, 0.9, 0.8]   # the feeder is near its nose already
-    lp = np.stack([k * load_p for k in ks]); lq = np.stack([k * load_q for k in ks])
+    lp = np.stack([k * load_p for k in ks])
+    lq = np.stack([k * load_q for k in ks])
     gp = np.repeat(gen_p[None, :], len(ks), axis=0)
 
     ls = InjectionSweepCPP(grid)
     _ls_enable(ls, 0.)
-    ls.modify_load_p(lp); ls.modify_load_q(lq); ls.modify_gen_p(gp)
+    ls.modify_load_p(lp)
+    ls.modify_load_q(lq)
+    ls.modify_gen_p(gp)
     ls.compute(v0.copy(), MAX_IT, TOL)
     assert all(ls.converged_mask())
     ref = _p_records(_ls_physical(ls))
@@ -638,9 +686,11 @@ def test_tuple_mode_matches_lightsim2grid(solver_atol):
             _assert_same(ref, got, atol)
             _assert_same(ref_n, _p_records([sw.get_physical_violations_n()]), atol)
     # a plan that does not fit the grid is refused
-    bad = list(arrays); bad[2] = np.array([10**6, 0], dtype=np.int32)
+    bad = list(arrays)
+    bad[2] = np.array([10**6, 0], dtype=np.int32)
     with pytest.raises(RuntimeError):
         sw.set_gen_p_capability(tuple(bad))
-    bad = list(arrays); bad[0] = np.array([1, 5], dtype=np.int32)
+    bad = list(arrays)
+    bad[0] = np.array([1, 5], dtype=np.int32)
     with pytest.raises(RuntimeError):
         sw.set_gen_p_capability(tuple(bad))

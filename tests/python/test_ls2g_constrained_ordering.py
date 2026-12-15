@@ -16,13 +16,25 @@ elimination order changes the rounding only), and a ledger whose indices moved
 is refused rather than ordered wrongly.
 """
 
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+import gpusim2grid._gpusim2grid as _cpp
 
 from conftest import requires_gpu
-import gpusim2grid._gpusim2grid as _cpp
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import LSGrid
+    from gpusim2grid.enums import ReorderingAlgorithmLike
 
 pytestmark = [
     requires_gpu,
@@ -31,17 +43,17 @@ pytestmark = [
     pytest.mark.skipif(bool(_cpp.is_fp32), reason="parity with lightsim2grid's double-precision NR"),
 ]
 
-MAX_IT = 30
-TOL_MVA = 1e-8
+MAX_IT: int = 30
+TOL_MVA: float = 1e-8
 
 
-def _case14_remote_group():
+def _case14_remote_group() -> LSGrid:
     """case14, its generators short of reactive power, the bus 8 generator regulating
     bus 7 remotely: a VoltageControl group, whose rows the outer loops switch by value
     (the case lightsim2grid declares ordering constraints for)"""
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.
     net.gen["max_q_mvar"] = 15.
     net.gen.loc[net.gen.bus == 7, ["min_q_mvar", "max_q_mvar"]] = (-300., 300.)
@@ -58,7 +70,7 @@ def _case14_remote_group():
     return grid
 
 
-def _outer_ca(grid, reordering_alg):
+def _outer_ca(grid: LSGrid, reordering_alg: ReorderingAlgorithmLike) -> tuple[ContingencyAnalysisGPU, int]:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
                                 tol=TOL_MVA / grid.get_sn_mva(), reordering_alg=reordering_alg)
@@ -82,8 +94,8 @@ def test_cudss_uses_lightsim2grids_order_and_converges_alike(alg, solver_atol):
     V = ca.V_results.to_numpy().reshape(n, -1)[ok]
     V_ref = ref.V_results.to_numpy().reshape(n, -1)[ok]
     np.testing.assert_allclose(V, V_ref, atol=solver_atol, rtol=0)
-    assert ([r.nb_outer_iterations for r in ca.get_outer_results()]
-            == [r.nb_outer_iterations for r in ref.get_outer_results()])
+    assert ([nn(r).nb_outer_iterations for r in ca.get_outer_results()]
+            == [nn(r).nb_outer_iterations for r in ref.get_outer_results()])
 
 
 @pytest.mark.parametrize("alg", ["ls2g_constrained", "ls2g_constrained_nd"])
@@ -92,8 +104,9 @@ def test_renumbered_ledger_is_refused(alg):
     longer name the right unknowns, so the order is refused, not computed wrongly"""
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ContingencyAnalysisGPU
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         grid = init_from_pandapower(net)

@@ -10,13 +10,23 @@ Oracles: the grid itself holding the row's values (``update_powerlines_parameter
 one-off ``ac_pf``), and lightsim2grid's own ``ScenarioSweepCPP`` given the same parameters --
 on a transformer with a tap changer too, where r and x are the NEUTRAL values.
 """
+
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-from conftest import parity_tol, requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ScenarioSweepGPU
+    from gpusim2grid._typing import ComplexArray, FloatArray, LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -26,23 +36,23 @@ pytestmark = [
 needs_fp64 = pytest.mark.skipif(bool(_cpp.is_fp32), reason="parity tolerances are FP64 ones")
 
 MAX_IT, TOL = 20, 1e-10
-NAN_C = complex(np.nan, np.nan)
-N_ROWS = 6
+NAN_C: complex = complex(np.nan, np.nan)
+N_ROWS: int = 6
 
 
-def _nan(shape):
+def _nan(shape: tuple[int, ...]) -> NDArray[np.float64]:
     return np.full(shape, np.nan)
 
 
-def _nan_c(shape):
+def _nan_c(shape: tuple[int, ...]) -> NDArray[np.complex128]:
     return np.full(shape, NAN_C, dtype=complex)
 
 
-def _case14():
+def _case14() -> LSGrid:
     """pandapower's case14, solved (NR_KLU)."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -53,13 +63,13 @@ def _case14():
     return grid
 
 
-def _tapped_ieee14():
+def _tapped_ieee14() -> LSGrid:
     """pypowsybl's IEEE 14 with a ratio tap changer on T4-9-1, away from its neutral step, whose
     steps correct r and x: a transformer whose r, x at the tap differ from the neutral ones."""
     pp = pytest.importorskip("pypowsybl")
     import pandas as pd
-    from lightsim2grid.network import init_from_pypowsybl
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pypowsybl
 
     net = pp.network.create_ieee14()
     rtc = pd.DataFrame.from_records(
@@ -82,7 +92,8 @@ class _Params:
     """Some rows of parameters for 3 lines and 2 transformers of `grid`; row 2 changes nothing
     (all NaN)."""
 
-    def __init__(self, grid, line_ids=(0, 3, 7), trafo_ids=(0, 2)):
+    def __init__(self, grid: LSGrid, line_ids: Sequence[int] = (0, 3, 7),
+                 trafo_ids: Sequence[int] = (0, 2)) -> None:
         rng = np.random.default_rng(0)
         lines, trafos = grid.get_lines(), grid.get_trafos()
         self.line_ids = np.array(line_ids)
@@ -109,12 +120,12 @@ class _Params:
         self.trafo_shift[4, :] = 0.05
         self.trafo_r[5, 1] = 3. * trafos[int(self.trafo_ids[1])].r_pu
 
-    def apply(self, sw):
+    def apply(self, sw: ScenarioSweepGPU) -> None:
         sw.set_line_parameters(self.line_ids, self.line_r, self.line_x, self.line_h1, self.line_h2)
         sw.set_trafo_parameters(self.trafo_ids, self.trafo_r, self.trafo_x, self.trafo_h1, self.trafo_h2,
                                 self.trafo_ratio, self.trafo_shift)
 
-    def grid_of_row(self, grid, row):
+    def grid_of_row(self, grid: LSGrid, row: int) -> LSGrid:
         """`grid` holding row `row`'s values, given the way LSGrid takes them (an untapped grid:
         the transformers' r, x read off them are their neutral ones)"""
         g = grid.copy()
@@ -127,7 +138,7 @@ class _Params:
             vects = [np.array([el.r_pu for el in container]), np.array([el.x_pu for el in container]),
                      np.array([el.h1_pu for el in container]), np.array([el.h2_pu for el in container])]
             for k, el_id in enumerate(ids):
-                for vect, mat in zip(vects, mats):
+                for vect, mat in zip(vects, mats, strict=False):
                     if not np.isnan(mat[row, k]):
                         vect[el_id] = mat[row, k]
             update(*vects)
@@ -139,7 +150,8 @@ class _Params:
         return g
 
 
-def _sweep(grid, n_rows=N_ROWS, params=None, topology=None, **kwargs):
+def _sweep(grid: LSGrid, n_rows: int = N_ROWS, params: _Params | None = None,
+           topology: list[list[int]] | None = None, **kwargs: Any) -> ScenarioSweepGPU:
     from gpusim2grid import ScenarioSweepGPU
 
     sw = ScenarioSweepGPU(grid, nb_iter=MAX_IT, tol_base=TOL, **kwargs)
@@ -154,7 +166,8 @@ def _sweep(grid, n_rows=N_ROWS, params=None, topology=None, **kwargs):
     return sw
 
 
-def _results(sw, grid, n_rows=N_ROWS):
+def _results(sw: ScenarioSweepGPU, grid: LSGrid,
+             n_rows: int = N_ROWS) -> tuple[ComplexArray, NDArray[np.float64], NDArray[np.float64]]:
     sw.compute(batch_size=n_rows)
     n_bus = sw.n_bus
     V = sw.solver.V_results.to_numpy().reshape(n_rows, n_bus)
@@ -165,7 +178,7 @@ def _results(sw, grid, n_rows=N_ROWS):
     return V, a_or, a_ex
 
 
-def _assert_amps(gpu_a, ref_ka, atol_pu, err_msg):
+def _assert_amps(gpu_a: FloatArray, ref_ka: Any, atol_pu: float, err_msg: str) -> None:
     """Currents (A) against a reference solved by another solver (kA): the NR tolerance
     relative to the flows' scale."""
     ref = 1e3 * np.asarray(ref_ka)
@@ -284,7 +297,8 @@ def test_current_violations_read_the_rows_block():
     sw2.compute(batch_size=N_ROWS)
     viols = sw2.get_violations()
     for row in range(N_ROWS):
-        cur = [v for v in viols[row] if v.violation_type == LimitViolationType.CURRENT and v.element_id == line]
+        cur = [v for v in viols[row]
+               if v.violation_type == LimitViolationType.CURRENT and v.element_id == line]
         assert cur, f"row {row}: no CURRENT record on line {line}"
         got = max(v.value for v in cur) * 1e3
         want = max(a_or[row, line], a_ex[row, line])
@@ -398,7 +412,7 @@ def test_branch_data_must_hold_the_rows_branches(solver_atol):
     sw = _sweep(grid, params=p)
     args, n_lines, _ = extract_branch_data(grid)
     n_keep = n_lines + int(np.max(p.trafo_ids))   # without the last transformer the rows name
-    short = tuple(np.asarray(a)[:n_keep] for a in args[:6]) + tuple(args[6:])
+    short: tuple[Any, ...] = tuple(np.asarray(a)[:n_keep] for a in args[:6]) + tuple(args[6:])
     with pytest.raises(RuntimeError, match="set_line_parameters / set_trafo_parameters"):
         sw.set_branch_data(*short)
     _results(sw, grid)
@@ -411,8 +425,9 @@ def test_outer_loops_regulated_transformer_is_left_out(solver_atol):
     changing a line is solved."""
     if not getattr(_cpp, "have_ls2g_outer_loops", False):
         pytest.skip("lightsim2grid without its outer loops")
-    import test_outer_loops_batch as olb
     from gpusim2grid import ScenarioSweepGPU
+
+    import test_outer_loops_batch as olb
 
     grid, trafo = olb._tvc()
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=olb.MAX_IT, init_from_n_powerflow=False,

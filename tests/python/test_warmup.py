@@ -11,6 +11,9 @@ library/context initialization left to do. The absolute cost of the *first*
 warm-up is not asserted -- it depends entirely on whether some earlier test in
 the same process already touched CUDA.
 """
+
+from __future__ import annotations
+
 import numpy as np
 import pytest
 
@@ -65,7 +68,8 @@ def test_context_init_is_negligible_after_warmup(ieee14_base_case):
 def test_context_init_is_reported_separately_from_gpu_compute(
         ieee14_grid, ieee14_base_case):
     """t_context_init_ms is its own bucket, never folded into gpu_compute."""
-    from gpusim2grid import warmup, ContingencyAnalysisGPU
+    from gpusim2grid import ContingencyAnalysisGPU, warmup
+
     from conftest import branch_data_arrays
 
     warmup()

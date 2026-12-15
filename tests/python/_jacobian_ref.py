@@ -18,7 +18,8 @@ from scipy.sparse import bmat, csc_matrix, csr_matrix, diags
 from gpusim2grid._typing import ComplexArray, IntArray
 
 
-def compute_jacobian(V: ComplexArray, Ybus: csc_matrix | csr_matrix, pvpq: IntArray, pq: IntArray) -> csr_matrix:
+def compute_jacobian(V: ComplexArray, Ybus: csc_matrix | csr_matrix, pvpq: IntArray,
+                     pq: IntArray) -> csr_matrix:
     """Assemble the NR Jacobian using the MATPOWER sparse formulation.
 
     Shape: (|pvpq| + |pq|) x (|pvpq| + |pq|), real CSR.

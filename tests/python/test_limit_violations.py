@@ -20,10 +20,21 @@ concern there, so it is exercised separately (and does not need
 ``requires_gpu``, though it's still guarded here since it lives in a
 GPU-focused module for discoverability).
 """
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
+from _typing_helpers import nn
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import LSGrid
+    from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
 
 pytestmark = requires_gpu
 
@@ -36,7 +47,9 @@ def test_compute_violations_n_classification():
     """Hand-built synthetic case exercising every LimitViolationType,
     including the "not configured" (None) skip paths, with no GPU/grid."""
     from gpusim2grid.contingency_analysis._limit_violations import (
-        compute_violations_n, ViolationElementType, LimitViolationType,
+        LimitViolationType,
+        ViolationElementType,
+        compute_violations_n,
     )
 
     # 2-bus, 1-branch toy system. V in pu; bus_vn_kv chosen so vm_kv is
@@ -112,12 +125,14 @@ def test_compute_violations_n_classification():
 # GPU-backed helpers
 # ---------------------------------------------------------------------------
 
-def _build_solver(ieee14_grid, ieee14_base_case, cont_branch_ids, *,
-                  batch_size=8, nb_iter=10, violation_capacity=16, violation_tol=1e-6):
+def _build_solver(ieee14_grid: LSGrid, ieee14_base_case: dict[str, Any], cont_branch_ids: list[list[int]], *,
+                  batch_size: int = 8, nb_iter: int = 10, violation_capacity: int = 16,
+                  violation_tol: float = 1e-6) -> tuple[_ContingencyAnalysisSolver, int, int]:
     """Fresh _ContingencyAnalysisSolver (array API) for IEEE 14, branch data +
     contingencies set, NOT yet run(). Callers configure limits / run().
     """
     from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
+
     from conftest import branch_data_arrays
 
     grid = ieee14_grid
@@ -194,7 +209,7 @@ def test_tight_limits_reproduce_low_high_voltage_and_current(ieee14_grid, ieee14
     assert bus_low != bus_high
     # Use a branch NOT tripped by this contingency (a tripped branch's amps
     # are zeroed device-side, so its current would trivially never violate).
-    branch_l = next(l for l in range(n_branches) if l not in cont_branch_ids[0])
+    branch_l = next(br for br in range(n_branches) if br not in cont_branch_ids[0])
 
     bus_vmin_kv = np.full(n_bus, np.nan)
     bus_vmax_kv = np.full(n_bus, np.nan)
@@ -253,7 +268,8 @@ def test_diverged_via_tight_violation_tol(ieee14_grid, ieee14_base_case):
     contingency into a single GRID/DIVERGENCE entry -- isolates the
     divergence path from actual solver (non-)convergence, precision-agnostic."""
     from gpusim2grid.contingency_analysis._limit_violations import (
-        LimitViolationType, ViolationElementType,
+        LimitViolationType,
+        ViolationElementType,
     )
 
     cont_branch_ids = [[0], [1]]
@@ -353,7 +369,7 @@ def test_truncation_keeps_most_severe_per_type(ieee14_grid, ieee14_base_case):
     limit_a1_ka = rng.uniform(1e-3, 5e-2, n_branches)
     limit_a2_ka = rng.uniform(1e-3, 5e-2, n_branches)
 
-    def run(capacity):
+    def run(capacity: int) -> _ContingencyAnalysisSolver:
         solver, _, _ = _build_solver(ieee14_grid, ieee14_base_case, cont_branch_ids,
                                      violation_capacity=capacity)
         solver.set_limits(bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines)
@@ -368,9 +384,13 @@ def test_truncation_keeps_most_severe_per_type(ieee14_grid, ieee14_base_case):
     trunc = capped.get_violations_truncated()
     order = [LimitViolationType.CURRENT, LimitViolationType.LOW_VOLTAGE,
              LimitViolationType.HIGH_VOLTAGE]
-    sev = lambda v: abs(v.value / v.limit - 1.)
-    key = lambda v: (int(v.element_type), v.element_id, v.side, int(v.violation_type))
-    for r, (all_rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations())):
+    def sev(v: Any) -> float:
+        return abs(v.value / v.limit - 1.)
+
+    def key(v: Any) -> tuple[int, int, int, int]:
+        return (int(v.element_type), v.element_id, v.side, int(v.violation_type))
+
+    for r, (all_rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations(), strict=False)):
         expected, n_of = [], []
         for t in order:
             of_type = [v for v in all_rows if v.violation_type == t]
@@ -385,23 +405,23 @@ def test_truncation_keeps_most_severe_per_type(ieee14_grid, ieee14_base_case):
         np.testing.assert_array_equal(got, full.get_violation_counts()[name])
 
 
-_TYPE_ORDER = ("CURRENT", "LOW_VOLTAGE", "HIGH_VOLTAGE")
+_TYPE_ORDER: tuple[str, ...] = ("CURRENT", "LOW_VOLTAGE", "HIGH_VOLTAGE")
 
 
-def _scan_key(v, n_lines):
+def _scan_key(v: Any, n_lines: int) -> int:
     """The kernel's scan order inside a type: branch (lines then trafos) then
     side for CURRENT, bus for the voltage types."""
     if v.violation_type.name == "CURRENT":
-        l = v.element_id + (n_lines if v.element_type.name == "TRAFO" else 0)
-        return 2 * l + (v.side - 1)
+        br = v.element_id + (n_lines if v.element_type.name == "TRAFO" else 0)
+        return 2 * br + (v.side - 1)
     return v.element_id
 
 
-def _ranked(records, n_lines, K=None):
+def _ranked(records: Sequence[Any], n_lines: int, K: int | None = None) -> list[Any]:
     """The documented record order: types CURRENT, LOW_VOLTAGE, HIGH_VOLTAGE,
     each sorted by |value/limit - 1| largest first, ties in scan order, the K
     first of each type kept (all of them with K=None)."""
-    out = []
+    out: list[Any] = []
     for t in _TYPE_ORDER:
         of_type = [v for v in records if v.violation_type.name == t]
         with np.errstate(divide="ignore"):
@@ -411,7 +431,7 @@ def _ranked(records, n_lines, K=None):
     return out
 
 
-def _record_key(v):
+def _record_key(v: Any) -> tuple[int, int, int, int]:
     return (int(v.element_type), v.element_id, v.side, int(v.violation_type))
 
 
@@ -453,7 +473,7 @@ def test_truncation_ties_keep_scan_order(ieee14_grid, ieee14_base_case, solver_a
     limit_a1_ka[1::3] = 0.                    # CURRENT ties at +inf
     limit_a2_ka[::4] = 0.
 
-    def run(capacity):
+    def run(capacity: int) -> _ContingencyAnalysisSolver:
         solver, _, _ = _build_solver(ieee14_grid, ieee14_base_case, cont_branch_ids,
                                      violation_capacity=capacity,
                                      violation_tol=residual_atol)
@@ -465,14 +485,16 @@ def test_truncation_ties_keep_scan_order(ieee14_grid, ieee14_base_case, solver_a
     full = run(n_bus + 2 * n_branches)
     assert not full.get_violations_truncated().any()
     counts = full.get_violation_counts()
-    np.testing.assert_array_equal(counts["low_voltage"] + counts["high_voltage"], n_bus)   # every bus violates
+    # every bus violates
+    np.testing.assert_array_equal(counts["low_voltage"] + counts["high_voltage"], n_bus)
     n_ties = [len(odd[::2]), len(even[::2])]   # LOW, HIGH ties per row
     n_current_ties = max(sum(1 for v in row if v.violation_type.name == "CURRENT" and v.limit == 0.)
                          for row in full.get_violations())
     assert n_current_ties > max(n_ties) + 2
     for K in (2, max(n_ties) + 2, n_current_ties + 2):
         capped = run(K)
-        for r, (all_rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations())):
+        for r, (all_rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations(),
+                                                 strict=False)):
             assert all_rows, f"row {r} must converge with violations"
             # the uncapped list is itself in the documented order
             assert [_record_key(v) for v in all_rows] == \
@@ -491,13 +513,14 @@ def test_truncation_ties_keep_scan_order(ieee14_grid, ieee14_base_case, solver_a
 
 
 @pytest.fixture(scope="module")
-def case300():
+def case300() -> tuple[LSGrid, dict[str, Any]]:
     """pandapower case300 (300 buses, 411 branches): more elements than one
     block of the violation kernel has threads."""
     import warnings
+
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         grid = init_from_pandapower(pn.case300())
@@ -521,8 +544,9 @@ def test_truncation_multi_tile_matches_numpy(case300, solver_atol, residual_atol
     row's voltages (tripped branch excluded) -- up to the elements within
     rounding of their limit, which either may report -- in the documented
     order, and the capped ones are their K most severe per type."""
-    from conftest import branch_data_arrays
     from gpusim2grid.contingency_analysis._limit_violations import compute_violations_n
+
+    from conftest import branch_data_arrays
     grid, d = case300
     # an FP32 Newton stalls a few times residual_atol above it on case300
     violation_tol = 10. * residual_atol
@@ -548,7 +572,7 @@ def test_truncation_multi_tile_matches_numpy(case300, solver_atol, residual_atol
     limit_a2_ka = rng.uniform(0., 0.5, n_branches)
     limit_a1_ka[rng.random(n_branches) < 0.1] = np.nan
 
-    def run(capacity):
+    def run(capacity: int) -> _ContingencyAnalysisSolver:
         solver, _, _ = _build_solver(grid, d, cont_branch_ids, batch_size=4,
                                      violation_capacity=capacity, violation_tol=violation_tol)
         solver.set_limits(bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines)
@@ -589,7 +613,8 @@ def test_truncation_multi_tile_matches_numpy(case300, solver_atol, residual_atol
                counts["high_voltage"].min()) > 20
     for K in (1, 5, 20):
         capped = run(K)
-        for r, (all_rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations())):
+        for r, (all_rows, kept) in enumerate(zip(full.get_violations(), capped.get_violations(),
+                                                 strict=False)):
             expected = _ranked(all_rows, n_lines, K)
             assert [_record_key(v) for v in kept] == [_record_key(v) for v in expected], \
                 f"row {r}, K={K}"
@@ -621,7 +646,7 @@ def test_compute_limit_violations_clear_on_change(ieee14_grid, ieee14_base_case)
         solver.get_violations()
 
     solver.compute_limit_violations = True
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017  # the binding's C++ exception, whichever type pybind maps it to
         # limits/results were cleared by the flag toggle; get_violation_* on
         # the C++ session raises until run() is called again.
         solver._s.get_violation_count()
@@ -639,6 +664,7 @@ def test_handle_disconnected_grid_masks_excluded_from_violations(solver_atol):
     the actual device masking path, not just the classification math."""
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
     from test_handle_disconnected_grid import _solved_spur_grid
 
     if not have_ls2g_bridge:
@@ -649,7 +675,7 @@ def test_handle_disconnected_grid_masks_excluded_from_violations(solver_atol):
     ca = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True,
                                 precision=None, nb_iter=15, tol_base=1e-10)
     n_lines = len(grid.get_lines())
-    n_branches = ca.n_branches
+    n_branches = nn(ca.n_branches)
     # Tight vmin high enough to violate every live bus AND the masked bus (if
     # it were checked) -- the masked bus's NaN voltage must exclude it.
     bus_vmin_kv = np.full(n_bus, 1e6)   # kV -- absurdly high, guaranteed "violation" if checked
@@ -685,8 +711,10 @@ def test_not_simulated_contingency_reports_grid_entry():
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid._gpusim2grid import have_ls2g_bridge
     from gpusim2grid.contingency_analysis._limit_violations import (
-        LimitViolationType, ViolationElementType,
+        LimitViolationType,
+        ViolationElementType,
     )
+
     from test_handle_disconnected_grid import _solved_spur_grid
 
     if not have_ls2g_bridge:
@@ -697,7 +725,7 @@ def test_not_simulated_contingency_reports_grid_entry():
     ca = ContingencyAnalysisGPU(grid, handle_disconnected_grid=False,
                                 precision=None, nb_iter=15, tol_base=1e-10)
     n_lines = len(grid.get_lines())
-    n_branches = ca.n_branches
+    n_branches = nn(ca.n_branches)
     ca.solver._s.set_limits(np.full(n_bus, np.nan), np.full(n_bus, np.nan),
                             np.full(n_branches, np.nan), np.full(n_branches, np.nan),
                             n_lines)
@@ -722,7 +750,7 @@ def test_set_limits_from_grid_without_configured_limits(ieee14_base_case):
     returns EMPTY limit vectors, not NaN-filled ones) must still give
     n_lines + n_trafos NaN entries, so set_limits_from_grid() works and the
     fused check reports no violation."""
-    from gpusim2grid import ScenarioSweepGPU, ContingencyAnalysisGPU
+    from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
     grid = ieee14_base_case["grid"]
     n_branch = len(grid.get_lines()) + len(grid.get_trafos())
     sw = ScenarioSweepGPU(grid, nb_iter=6, tol_base=1e-10)
@@ -796,7 +824,7 @@ def test_violation_rel_tol_on_the_limit(ieee14_grid, ieee14_base_case):
     n_bus = ieee14_base_case["n_bus"]
     bus_low, bus_high = 0, 1
 
-    def run(vmin, vmax, lim1, rel_tol=None):
+    def run(vmin: Any, vmax: Any, lim1: Any, rel_tol: float | None = None) -> tuple[list[Any], int]:
         solver, n_lines, _ = _build_solver(ieee14_grid, ieee14_base_case, cont)
         n_br = solver._s.n_branches
         if rel_tol is not None:
@@ -809,7 +837,7 @@ def test_violation_rel_tol_on_the_limit(ieee14_grid, ieee14_base_case):
     # harvest: limits every value clearly violates
     solver, _, _ = _build_solver(ieee14_grid, ieee14_base_case, cont)
     n_br = solver._s.n_branches
-    branch_l = next(l for l in range(n_br) if l not in cont[0])
+    branch_l = next(br for br in range(n_br) if br not in cont[0])
     vmin = np.full(n_bus, np.nan)
     vmax = np.full(n_bus, np.nan)
     vmin[bus_low] = 1e6
@@ -844,6 +872,7 @@ def test_violation_rel_tol_property():
     the facade, and the facade forwards it (also to get_violations_n)."""
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
 
     grid = init_from_pandapower(pn.case14())

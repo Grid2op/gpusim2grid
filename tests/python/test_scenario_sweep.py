@@ -22,10 +22,20 @@ tripped-branch list, independently of every other row. Tests validate:
   8. Facade coverage: ScenarioSweepGPU via the lightsim2grid bridge, both
      set_injections and set_injections_from_elements, set_topology optional.
 """
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import NDArray
+    from gpusim2grid.scenario_sweep import _ScenarioSweepSolver
 
 
 pytestmark = requires_gpu
@@ -35,7 +45,9 @@ _VOLTAGE_ATOL = 5e-4          # |V_gpu| vs reference
 _RESIDUAL_CONVERGED = 1e-4    # threshold used to call a row "converged"
 
 
-def _make_solver(ieee14_base_case, branch_data=None, batch_size=5, nb_iter=10):
+def _make_solver(ieee14_base_case: dict[str, Any], branch_data: tuple[Any, ...] | None = None,
+                 batch_size: int = 5,
+                 nb_iter: int = 10) -> _ScenarioSweepSolver:
     from gpusim2grid.scenario_sweep import _ScenarioSweepSolver
 
     d = ieee14_base_case
@@ -49,7 +61,8 @@ def _make_solver(ieee14_base_case, branch_data=None, batch_size=5, nb_iter=10):
     return solver
 
 
-def _scaled_injections(ieee14_base_case, scales):
+def _scaled_injections(ieee14_base_case: dict[str, Any],
+                       scales: Sequence[float]) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
     """Return (p_mw, q_mvar, sn_mva) — one row per scale, base Sbus * scale."""
     d = ieee14_base_case
     sn_mva = d["grid"].get_sn_mva()
@@ -251,9 +264,7 @@ class TestRowAlignedZip:
 
 class TestIslandedRowHandling:
     def test_islanded_row_is_nan_others_unaffected(self, ieee14_grid, ieee14_base_case):
-        d = ieee14_base_case
         branch_data, n_lines, n_trafos = branch_data_arrays(ieee14_grid)
-        n_bus = d["n_bus"]
         n_ctg = n_lines + n_trafos
 
         # One row per N-1 branch trip, base-case injection throughout -- IEEE14
@@ -283,7 +294,6 @@ class TestIslandedRowHandling:
 
 class TestTrippedBranchZeroFlow:
     def test_tripped_branch_has_zero_or_amps(self, ieee14_grid, ieee14_base_case):
-        d = ieee14_base_case
         branch_data, n_lines, n_trafos = branch_data_arrays(ieee14_grid)
         n_branches = n_lines + n_trafos
         n_ctg = n_branches
@@ -326,7 +336,6 @@ class TestScenarioSweepStrategies:
     ):
         from gpusim2grid._gpusim2grid import ContingencySolverType
 
-        d = ieee14_base_case
         branch_data, n_lines, n_trafos = branch_data_arrays(ieee14_grid)
 
         scales = [0.9, 0.95, 1.0, 1.05, 1.1]
@@ -366,9 +375,9 @@ class TestScenarioSweepFacade:
         V_dlpack = sweep.compute(batch_size=2)
         try:
             import torch
-            V = torch.from_dlpack(V_dlpack).cpu().numpy()
+            _ = torch.from_dlpack(V_dlpack).cpu().numpy()
         except ImportError:
-            V = np.asarray(sweep.V_results.to_numpy()).reshape(2, n_bus)
+            _ = np.asarray(sweep.V_results.to_numpy()).reshape(2, n_bus)
 
         res = sweep.last_residuals()
         assert res.shape == (2,)
@@ -408,7 +417,6 @@ class TestScenarioSweepFacade:
         """compute() must work without ever calling set_topology()."""
         from gpusim2grid import ScenarioSweepGPU
 
-        d = ieee14_base_case
         sweep = ScenarioSweepGPU(ieee14_grid, nb_iter=10)
         scales = [1.0, 1.05]
         p_mw, q_mvar, sn_mva = _scaled_injections(ieee14_base_case, scales)

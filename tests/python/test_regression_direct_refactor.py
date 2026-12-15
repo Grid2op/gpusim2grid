@@ -26,10 +26,18 @@ Driven through the public ``_ContingencyAnalysisSolver`` (session) API with the
 (lines first, then trafos) — the same order as lightsim2grid's ``add_all_n1()``.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import BatchTimings
+    from gpusim2grid._typing import LSGrid, NDArray
 
 pytestmark = requires_gpu
 
@@ -37,7 +45,8 @@ _VOLTAGE_ATOL_VS_CPU = 5e-4    # |V_gpu| vs |V_cpu| pu for converged cases
 _RESIDUAL_CONVERGED  = 1e-4    # threshold to declare a contingency converged
 
 
-def _run_gpu_ca(ieee14_grid, ieee14_base_case, batch_size=5, nb_iter=10):
+def _run_gpu_ca(ieee14_grid: LSGrid, ieee14_base_case: dict[str, Any], batch_size: int = 5,
+                nb_iter: int = 10) -> tuple[NDArray[Any], NDArray[Any], BatchTimings, int]:
     """Run GPU contingency analysis (DirectRefactorEvery).
 
     Returns (V_2d, residuals, timings, n_ctg).

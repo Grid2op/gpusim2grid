@@ -30,13 +30,18 @@ assumed):
   test_single_system_max_diag_product_and_auto_produce_nan below. Do not
   treat MaxDiagProduct/Auto as safe defaults.
 """
+
+from __future__ import annotations
+
 import ctypes
 import os
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
 
 pytestmark = requires_gpu
 
@@ -51,7 +56,7 @@ _BATCH_UNSUPPORTED_ALGS = [
 ]
 
 
-def _cudss_major():
+def _cudss_major() -> int | None:
     """Major version of the cuDSS the extension loaded (cudssGetProperty),
     None if it cannot be read."""
     import gpusim2grid._gpusim2grid  # noqa: F401 -- loads libcudss
@@ -66,7 +71,7 @@ def _cudss_major():
     return None
 
 
-def _check_batch_auto(compute, residuals, residual_atol):
+def _check_batch_auto(compute: Callable[[], Any], residuals: Callable[[], Any], residual_atol: float) -> None:
     """'auto' in uniform-batch mode: cuDSS 0.8 refuses it at ANALYSIS,
     cuDSS >= 1.0 accepts it (and it converges on IEEE-14)."""
     major = _cudss_major()
@@ -148,7 +153,7 @@ class TestAcPfGpuMatchingAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         with pytest.raises(ValueError):
             AcPfGPU(grid_tuple, init_from_n_powerflow=False,
-                    matching_alg='not_a_real_alg')
+                    matching_alg='not_a_real_alg')  # pyright: ignore[reportArgumentType]  # deliberately wrong
 
 
 class TestContingencyAnalysisGpuMatchingAlg:
@@ -214,7 +219,7 @@ class TestContingencyAnalysisGpuMatchingAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         ca = ContingencyAnalysisGPU(grid_tuple, init_from_n_powerflow=False)
         with pytest.raises(ValueError):
-            ca.matching_alg = 'not_a_real_alg'
+            ca.matching_alg = 'not_a_real_alg'  # pyright: ignore[reportAttributeAccessIssue]  # deliberately wrong
 
 
 class TestInjectionSweepGpuMatchingAlg:
@@ -276,4 +281,4 @@ class TestInjectionSweepGpuMatchingAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         sweep = InjectionSweepGPU(grid_tuple, init_from_n_powerflow=False)
         with pytest.raises(ValueError):
-            sweep.matching_alg = 'not_a_real_alg'
+            sweep.matching_alg = 'not_a_real_alg'  # pyright: ignore[reportAttributeAccessIssue]  # deliberately wrong

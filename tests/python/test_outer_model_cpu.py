@@ -13,27 +13,39 @@ the same decisions (loop, iteration, action, element). A difference here is a
 difference in the port, not in the GPU solve.
 """
 
+from __future__ import annotations
+
 import re
 import warnings
+from collections.abc import Callable, Collection, Iterable
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
 import gpusim2grid._gpusim2grid as _cpp
 
+if TYPE_CHECKING:
+    from lightsim2grid.lightsim2grid_cpp import OuterLoopStats
+
+    from gpusim2grid._gpusim2grid import OuterRowResult
+    from gpusim2grid._typing import ComplexArray, FloatArray, IntArray, LSGrid, NDArray
+
 pytestmark = pytest.mark.skipif(not getattr(_cpp, "have_ls2g_outer_loops", False),
                                 reason="gpusim2grid built against a lightsim2grid without NROuter_*")
 
-OUTER = "NROuter_KLU"
-MAX_IT = 30
-TOL_MVA = 1e-8
+OUTER: str = "NROuter_KLU"
+MAX_IT: int = 30
+TOL_MVA: float = 1e-8
 CONVERGED, MAX_ITER, DIVERGED = 0, 1, 2
 RESOLVE, DONE = 0, 1
 
-_DECISION = re.compile(r"(?:OuterDecision\()?(\w+) #(\d+) (\w+)( \(not taken\))?, element (-?\d+)")
+_DECISION: re.Pattern[str] = re.compile(r"(?:OuterDecision\()?(\w+) #(\d+) (\w+)( \(not taken\))?, "
+                                        r"element (-?\d+)")
 
 
-def _decision_keys(decisions, grid=None):
+def _decision_keys(decisions: Iterable[Any],
+                   grid: LSGrid | None = None) -> list[tuple[str, int, str, bool, int]]:
     """(loop, outer iteration, action, taken, element) of each decision, the model's
     trace strings and lightsim2grid's OuterDecision alike, sorted: the decisions of one
     outer iteration are applied together, the order the two sides list them in (bus or
@@ -42,7 +54,7 @@ def _decision_keys(decisions, grid=None):
     solver does, lightsim2grid as the grid does: with `grid`, lightsim2grid's bus
     decisions are moved to the solver's numbering."""
     to_solver = None if grid is None else np.asarray(grid.id_me_to_ac_solver(), dtype=int)
-    keys = []
+    keys: list[tuple[str, int, str, bool, int]] = []
     for d in decisions:
         m = _DECISION.match(str(d))
         assert m is not None, str(d)
@@ -53,12 +65,15 @@ def _decision_keys(decisions, grid=None):
     return sorted(keys)
 
 
-def _case14(q_limit=15., distributed=True, load_scale=1., line_off=None, extra_load=None, algo=OUTER):
+def _case14(q_limit: float = 15., distributed: bool = True, load_scale: float = 1.,
+            line_off: int | None = None,
+            extra_load: tuple[int, float, float] | None = None, algo: str = OUTER) -> LSGrid:
     """`extra_load`: (bus, p_mw, q_mvar) of one more load, the last one"""
     import pandapower as pp
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
-    net = pn.case14()
+    from pandapower.auxiliary import pandapowerNet
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -q_limit
     net.gen["max_q_mvar"] = q_limit
     if extra_load is not None:
@@ -79,7 +94,8 @@ def _case14(q_limit=15., distributed=True, load_scale=1., line_off=None, extra_l
     return grid
 
 
-def _newton(Ybus, V, Sbus, ref, vm_unknown, tol, max_it, skip=()):
+def _newton(Ybus: Any, V: ComplexArray, Sbus: ComplexArray, ref: int, vm_unknown: NDArray[Any], tol: float,
+            max_it: int, skip: Collection[int] = ()) -> tuple[ComplexArray, bool, int]:
     """A dense polar Newton: P at every bus but the reference, Q (and a Vm
     unknown) where vm_unknown. Returns (V, converged, iterations); lightsim2grid
     checks the residual before each step, so does this one. The buses in `skip`
@@ -111,7 +127,9 @@ def _newton(Ybus, V, Sbus, ref, vm_unknown, tol, max_it, skip=()):
     return V, False, max_it
 
 
-def _run_row(h, row, Ybus, Sbus_row, ref, tol_mva=TOL_MVA, sn_mva=100., masked=()):
+def _run_row(h: _cpp._OuterModelHarness, row: int, Ybus: Any, Sbus_row: ComplexArray, ref: int,
+             tol_mva: float = TOL_MVA, sn_mva: float = 100.,
+             masked: Collection[int] = ()) -> tuple[ComplexArray, int]:
     """one row through the model, the inner solves in numpy (a masked bus keeps
     the V it was loaded with, as on the device)"""
     pin_bus = np.asarray(h.pin_bus, dtype=int)
@@ -125,9 +143,9 @@ def _run_row(h, row, Ybus, Sbus_row, ref, tol_mva=TOL_MVA, sn_mva=100., masked=(
     for _ in range(100):
         c = h.controls(0)
         Sbus = Sbus_row.copy()
-        for b, dp, dq in zip(c["sbus_bus"], c["sbus_dp"], c["sbus_dq"]):
+        for b, dp, dq in zip(c["sbus_bus"], c["sbus_dp"], c["sbus_dq"], strict=False):
             Sbus[b] += dp + 1j * dq
-        for b, vm in zip(c["vm_reset_bus"], c["vm_reset_vm"]):
+        for b, vm in zip(c["vm_reset_bus"], c["vm_reset_vm"], strict=False):
             V[b] = vm * V[b] / abs(V[b])
         h.clear_vm_reset(0)
         vm_unknown = np.zeros(n, dtype=bool)
@@ -265,22 +283,27 @@ def test_ample_reactive_limits_only_the_slack_is_shared():
     np.testing.assert_allclose(V, V_ref[buses], rtol=0., atol=1e-8)
 
 
-def _ieee300(load_scale=1.):
+def _ieee300(load_scale: float = 1.) -> LSGrid:
     """pypowsybl's IEEE 300-bus grid with ReactiveLimits alone, as lightsim2grid's
     own test against OpenLoadFlow builds it (every unit regulates its own bus)"""
     pp = pytest.importorskip("pypowsybl")
-    import sys, os
+    import os
+    import sys
+
     import lightsim2grid
-    sys.path.insert(0, os.path.join(os.path.dirname(lightsim2grid.__file__), "tests"))
-    from _olf_reference import reference_parameters
-    from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl, OlfLoadingParameters
+    sys.path.insert(0, os.path.join(os.path.dirname(cast(str, lightsim2grid.__file__)), "tests"))
+    from _olf_reference import reference_parameters  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
+    from lightsim2grid.network.from_pypowsybl import OlfLoadingParameters
+    from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl
     from lightsim2grid.network.from_pypowsybl._aux_add_slack import _default_distributed_slack
     net = pp.network.create_ieee300()
     if load_scale != 1.:
         loads = net.get_loads()
         net.update_loads(id=loads.index, p0=loads["p0"] * load_scale)
     gen = net.get_generators()
-    slack_gen = next(iter(_default_distributed_slack(net, gen)))
+    participants = _default_distributed_slack(net, gen)
+    assert participants is not None
+    slack_gen = next(iter(participants))
     params = reference_parameters(
         provider={"slackBusSelectionMode": "NAME", "slackBusesIds": gen.loc[slack_gen, "bus_id"],
                   "outerLoopNames": "ReactiveLimits",
@@ -290,7 +313,9 @@ def _ieee300(load_scale=1.):
         warnings.filterwarnings("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id=slack_gen, sort_index=False, buses_for_sub=False,
                                    keep_half_open_lines=True, fuse_zero_impedance_branches=True,
-                                   olf_rules=OlfLoadingParameters(reactive_limits=True), olf_parameters=params)
+                                   # lightsim2grid types olf_rules by its default (bool)
+                                   olf_rules=OlfLoadingParameters(reactive_limits=True),  # pyright: ignore[reportArgumentType]
+                                   olf_parameters=params)
     grid.change_algorithm(OUTER)
     return grid
 
@@ -331,13 +356,14 @@ def test_ieee300_reactive_limits(load_scale):
 # The full inner system: VoltageControl (lightsim2grid's held-controller formulation)
 # and the droop hvdc lines, Jacobian by central differences
 # --------------------------------------------------------------------------------------
-def _hvdc_recv(p, side1, lf1, lf2, r):
+def _hvdc_recv(p: float, side1: bool, lf1: float, lf2: float, r: float) -> float:
     lf_c, lf_r = (lf1, lf2) if side1 else (lf2, lf1)
     line_in = (1. - lf_c) * p
     return (1. - lf_r) * (line_in - r * line_in * line_in)
 
 
-def _hvdc_flows(st, raw, lf1, lf2, r, pmax12, pmax21):
+def _hvdc_flows(st: int, raw: float, lf1: float, lf2: float, r: float, pmax12: float,
+                pmax21: float) -> tuple[float, float]:
     if st == 0:
         if raw >= 0.:
             return raw, -_hvdc_recv(raw, True, lf1, lf2, r)
@@ -348,8 +374,8 @@ def _hvdc_flows(st, raw, lf1, lf2, r, pmax12, pmax21):
 
 
 class _FullSystem:
-    def __init__(self, h, Ybus):
-        self.L = h.ledger
+    def __init__(self, h: _cpp._OuterModelHarness, Ybus: Any) -> None:
+        self.L: dict[str, Any] = h.ledger
         self.Y = Ybus
         n = Ybus.shape[0]
         self.n = n
@@ -371,8 +397,10 @@ class _FullSystem:
         # BranchControl: the transformers whose block follows their shift / ratio, the ones
         # solving for their shift (a column, a row)
         self.nb = len(L["bc_trafo"])
-        self.bc_col = np.flatnonzero(np.asarray(L["bc_shift_col"], dtype=int) >= 0) if self.nb else np.zeros(0, int)
-        self.bc_rcol = np.flatnonzero(np.asarray(L["bc_ratio_col"], dtype=int) >= 0) if self.nb else np.zeros(0, int)
+        self.bc_col = np.flatnonzero(np.asarray(L["bc_shift_col"],
+                                                dtype=int) >= 0) if self.nb else np.zeros(0, int)
+        self.bc_rcol = np.flatnonzero(np.asarray(L["bc_ratio_col"],
+                                                 dtype=int) >= 0) if self.nb else np.zeros(0, int)
         yeff = np.asarray(L["bc_yeff0"], dtype=float).reshape(-1, 4, 2) if self.nb else np.zeros((0, 4, 2))
         self.bc_yeff = yeff[:, :, 0] + 1j * yeff[:, :, 1]
         # ShuntControl: the shunt controllers (one susceptance per bus), the ones solving for it
@@ -394,7 +422,7 @@ class _FullSystem:
         self.bc_rho_tap = np.ones(self.nb)
         self.bc_tap = np.zeros((self.nb, 4), dtype=complex)
 
-    def apply_sc_controls(self, c, first):
+    def apply_sc_controls(self, c: dict[str, Any], first: bool) -> None:
         """NROuterInner::apply_controls on ShuntControl: sections, then the controls"""
         if self.ns == 0:
             return
@@ -410,7 +438,7 @@ class _FullSystem:
             if req == 0:
                 self.sc_b_target[e] = self.sc_b[e]
 
-    def apply_bc_controls(self, c, first):
+    def apply_bc_controls(self, c: dict[str, Any], first: bool) -> None:
         """NROuterInner::apply_controls on BranchControl: re-taps, then the controls"""
         if self.nb == 0:
             return
@@ -445,7 +473,7 @@ class _FullSystem:
             if req == 0:
                 self.bc_rho_target[e] = self.bc_rho[e]
 
-    def block(self, e, a, rho):
+    def block(self, e: int | np.integer[Any], a: float, rho: float) -> ComplexArray:
         """BranchControl::_block_at"""
         if self.bc_out[e]:
             return np.zeros(4, dtype=complex)
@@ -455,7 +483,7 @@ class _FullSystem:
         t = self.bc_tap[e]
         return np.array([t[0] * f * f, t[1] * f * rot, t[2] * f * np.conj(rot), t[3]])
 
-    def ybus(self, a, rho=None, b=None):
+    def ybus(self, a: FloatArray, rho: FloatArray | None = None, b: FloatArray | None = None) -> Any:
         """the slot's Ybus at shifts `a`, ratios `rho` and shunt susceptances `b`: the row's (the
         grid's blocks) patched by value"""
         rho = self.bc_rho if rho is None else rho
@@ -475,7 +503,10 @@ class _FullSystem:
             Y[b2, b2] += d[3]
         return Y
 
-    def residual(self, V, q, Sbus, c, vm_bus, a=None, rho=None, b=None, sa=0.):
+    def residual(self, V: ComplexArray, q: FloatArray, Sbus: ComplexArray, c: dict[str, Any],
+                 vm_bus: IntArray,
+                 a: FloatArray | None = None, rho: FloatArray | None = None, b: FloatArray | None = None,
+                 sa: float = 0.) -> FloatArray:
         L = self.L
         a = self.bc_a if a is None else a
         rho = self.bc_rho if rho is None else rho
@@ -497,13 +528,15 @@ class _FullSystem:
         plan_held = np.asarray(c["plan_held"], dtype=bool)
         for j in range(self.nc):
             mis[L["vc_bus"][j]] -= 1j * (q[j] - (self.q_plan[j] if plan_held[j] else 0.))
-        rows = [mis.real[self.p_bus], mis.imag[vm_bus]]
+        rows: list[Any] = [mis.real[self.p_bus], mis.imag[vm_bus]]
         held = plan_held | np.isfinite(held_q)
         hq = np.where(np.isfinite(held_q), held_q, self.q_plan)
         for g in range(len(L["vc_reg_bus"])):
             first, cnt = L["vc_grp_start"][g], L["vc_grp_count"][g]
             ref = next((off for off in range(cnt) if not held[first + off]), -1)
-            Q = lambda off: q[first + off]
+            def Q(off: int, first: int = first) -> Any:   # bound now: used in this iteration only
+                return q[first + off]
+
             if ref < 0:
                 rows.append([Q(0) - hq[first]])
             else:
@@ -554,7 +587,8 @@ class _FullSystem:
                     rows.append([mean - b[m]])
         return np.concatenate([np.asarray(r, dtype=float) for r in rows])
 
-    def solve(self, V, q, Sbus, c, tol, max_it):
+    def solve(self, V: ComplexArray, q: FloatArray, Sbus: ComplexArray, c: dict[str, Any], tol: float,
+              max_it: int) -> tuple[ComplexArray, FloatArray, bool, int, NDArray[Any]]:
         vm_unknown = self.vm_col.copy()
         vm_unknown[self.pin_bus[np.asarray(c["pin"], dtype=bool)]] = False
         vm_bus = np.flatnonzero(vm_unknown)
@@ -562,7 +596,8 @@ class _FullSystem:
 
         nq, na, nr, ns = len(q), self.bc_col.size, self.bc_rcol.size, self.sc_col.size
 
-        def unpack(x):
+        def unpack(x: FloatArray) -> tuple[ComplexArray, FloatArray, FloatArray, FloatArray,
+                                           FloatArray, float]:
             Va, Vm = np.angle(V0).copy(), np.abs(V0).copy()
             Va[self.th_bus] = x[:nt]
             Vm[vm_bus] = x[nt:nt + nv]
@@ -603,7 +638,8 @@ class _FullSystem:
         raise AssertionError("unreachable")
 
 
-def _run_row_full(h, row, Ybus, Sbus_row, tol_pu):
+def _run_row_full(h: _cpp._OuterModelHarness, row: int, Ybus: Any, Sbus_row: ComplexArray,
+                  tol_pu: float) -> tuple[ComplexArray, int]:
     sysm = _FullSystem(h, Ybus)
     watch = np.asarray(h.watch_bus, dtype=int)
     realistic = np.asarray(h.realistic_bus, dtype=int)
@@ -614,9 +650,9 @@ def _run_row_full(h, row, Ybus, Sbus_row, tol_pu):
     for _ in range(100):
         c = h.controls(0)
         Sbus = Sbus_row.copy()
-        for b, dp, dq in zip(c["sbus_bus"], c["sbus_dp"], c["sbus_dq"]):
+        for b, dp, dq in zip(c["sbus_bus"], c["sbus_dp"], c["sbus_dq"], strict=False):
             Sbus[b] += dp + 1j * dq
-        for b, vm in zip(c["vm_reset_bus"], c["vm_reset_vm"]):
+        for b, vm in zip(c["vm_reset_bus"], c["vm_reset_vm"], strict=False):
             V[b] = vm * V[b] / abs(V[b])
         sysm.apply_bc_controls(c, first)
         sysm.apply_sc_controls(c, first)
@@ -635,7 +671,10 @@ def _run_row_full(h, row, Ybus, Sbus_row, tol_pu):
     raise AssertionError("the row never ended")
 
 
-def _compare_single_solve(make_grid, tol_mva=TOL_MVA, start=None, branch_off=None, **row_kwargs):
+def _compare_single_solve(make_grid: Callable[..., LSGrid], tol_mva: float = TOL_MVA,
+                          start: Callable[[LSGrid], NDArray[np.complex128]] | None = None,
+                          branch_off: Iterable[int] | None = None,
+                          **row_kwargs: Any) -> tuple[OuterRowResult, OuterLoopStats]:
     """the model on make_grid()'s rows (its inner solves in numpy) against
     lightsim2grid's single NROuter solve of the same grid, from the same start;
     `branch_off`: the branches the row opens (lines then trafos), told to the model
@@ -665,19 +704,20 @@ def _compare_single_solve(make_grid, tol_mva=TOL_MVA, start=None, branch_off=Non
     return res, stats
 
 
-def _ls2g_tests_dir():
+def _ls2g_tests_dir() -> str:
     import os
     import sys
+
     import lightsim2grid
-    d = os.path.join(os.path.dirname(lightsim2grid.__file__), "tests")
+    d = os.path.join(os.path.dirname(cast(str, lightsim2grid.__file__)), "tests")
     if d not in sys.path:
         sys.path.insert(0, d)
     return d
 
 
-def _case14_hvdc(**kwargs):
+def _case14_hvdc(**kwargs: Any) -> LSGrid:
     _ls2g_tests_dir()
-    from _aux_make_hvdc import make_case14_hvdc
+    from _aux_make_hvdc import make_case14_hvdc  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
     params = dict(loss_factor1=0.011, loss_factor2=0.011, droop_enabled=True, p0=10.,
                   droop_mw_per_deg=5., pmax12=15., pmax21=300.)
     params.update(kwargs)
@@ -698,11 +738,12 @@ def test_hvdc_ac_emulation_limits(kwargs):
         assert any("SATURATE" in d for d in res.decisions)
 
 
-def _ieee14_standby_svc(low_pu, high_pu, b0=0.):
+def _ieee14_standby_svc(low_pu: float, high_pu: float, b0: float = 0.) -> LSGrid:
     pp = pytest.importorskip("pypowsybl")
     _ls2g_tests_dir()
-    from _olf_reference import reference_parameters
-    from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl, OlfLoadingParameters
+    from _olf_reference import reference_parameters  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
+    from lightsim2grid.network.from_pypowsybl import OlfLoadingParameters
+    from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl
     net = pp.network.create_ieee14()
     vn = float(net.get_voltage_levels().loc["VL9", "nominal_v"])
     net.create_static_var_compensators(id="SVC9", voltage_level_id="VL9", bus_id="B9",
@@ -721,7 +762,7 @@ def _ieee14_standby_svc(low_pu, high_pu, b0=0.):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id="B1-G", sort_index=False, buses_for_sub=False,
-                                   olf_rules=OlfLoadingParameters(reactive_limits=True),
+                                   olf_rules=OlfLoadingParameters(reactive_limits=True),  # pyright: ignore[reportArgumentType]  # bool by its default
                                    olf_parameters=params)
     grid.change_algorithm(OUTER)
     return grid
@@ -736,14 +777,17 @@ def test_voltage_monitoring(low_pu, high_pu):
     assert switched == ((low_pu, high_pu) != (0.90, 1.20))
 
 
-def _ieee14_remote_group(qmax, regulators=("B6-G", "B8-G"), scale=1., qmin=None):
+def _ieee14_remote_group(qmax: Iterable[float], regulators: Iterable[str] = ("B6-G", "B8-G"),
+                         scale: float = 1.,
+                         qmin: Iterable[float] | None = None) -> LSGrid:
     """pypowsybl's IEEE14, the generators `regulators` all holding load bus B9 at
     1.05 pu (one voltage-control group), with reactive limits `qmax` (MVAr, one per
     regulator): ReactiveLimits freezes the group's controllers at their limits"""
     pp = pytest.importorskip("pypowsybl")
     _ls2g_tests_dir()
-    from _olf_reference import reference_parameters
-    from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl, OlfLoadingParameters
+    from _olf_reference import reference_parameters  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
+    from lightsim2grid.network.from_pypowsybl import OlfLoadingParameters
+    from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl
     net = pp.network.create_ieee14()
     vn9 = float(net.get_voltage_levels().loc["VL9", "nominal_v"])
     ids = list(regulators)
@@ -761,7 +805,7 @@ def _ieee14_remote_group(qmax, regulators=("B6-G", "B8-G"), scale=1., qmin=None)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id="B1-G", sort_index=False, buses_for_sub=False,
-                                   olf_rules=OlfLoadingParameters(reactive_limits=True),
+                                   olf_rules=OlfLoadingParameters(reactive_limits=True),  # pyright: ignore[reportArgumentType]  # bool by its default
                                    olf_parameters=params)
     grid.change_algorithm(OUTER)
     return grid
@@ -836,7 +880,6 @@ def test_rows_resume_from_the_n_solve(q_limit):
     h = _cpp._OuterModelHarness(base, keep_trace=True, resume_from_n=True)
     h.begin(1, n_rows)
     h.set_row_targets(n_rows, list(np.outer(np.ones(n_rows), gen_p).ravel()))
-    ref = int(np.asarray(h.slack)[0])
     buses = np.asarray(base.id_ac_solver_to_me(), dtype=int)
     resumed = 0
     for i in range(n_rows):
@@ -900,14 +943,16 @@ def test_weighted_row_of_a_resumed_batch_starts_at_the_set_points(solver_atol):
 # then rounded to the closest tap), or limiting its current (one tap at a time); its pi
 # block patched by value at every Newton iteration (BranchControl)
 # --------------------------------------------------------------------------------------
-def _pst_module():
+def _pst_module() -> Any:
     pytest.importorskip("pypowsybl")
     _ls2g_tests_dir()
-    import test_phase_control as P
+    import test_phase_control as P  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
     return P
 
 
-def _pst_grid(mode, target, load_scale=1., line_off=None, pst_off=False, regulating=True):
+def _pst_grid(mode: str, target: float, load_scale: float = 1., line_off: int | None = None,
+              pst_off: bool = False,
+              regulating: bool = True) -> LSGrid:
     """lightsim2grid's PhaseControl test grid (IEEE 14, a phase tap changer on T5-6-1, -10 ..
     10 degrees) with its default loops and PhaseControl"""
     P = _pst_module()
@@ -935,11 +980,11 @@ def _pst_grid(mode, target, load_scale=1., line_off=None, pst_off=False, regulat
     return grid
 
 
-def _pst_id(grid):
+def _pst_id(grid: LSGrid) -> int:
     return next(i for i, t in enumerate(grid.get_trafos()) if t.name == _pst_module().PST)
 
 
-def _pst_flow():
+def _pst_flow() -> tuple[float, float]:
     """the shifter's flow and current with no control (MW, kA)"""
     grid = _pst_grid("ACTIVE_POWER_CONTROL", 0., regulating=False)
     assert grid.ac_pf(np.full(grid.total_bus(), 1. + 0j), MAX_IT, 1e-10).size > 0
@@ -947,7 +992,8 @@ def _pst_flow():
     return t.res_p1_mw, t.res_a1_ka * 1000.
 
 
-def _check_pst(mode, target, branch_off=None, **row_kwargs):
+def _check_pst(mode: str, target: float, branch_off: Iterable[int] | None = None,
+               **row_kwargs: Any) -> tuple[OuterRowResult, OuterLoopStats]:
     res, stats = _compare_single_solve(lambda **kw: _pst_grid(mode, target, **kw), tol_mva=1e-10,
                                        branch_off=branch_off, **row_kwargs)
     row = _pst_grid(mode, target, **row_kwargs)
@@ -1039,12 +1085,14 @@ def test_phase_control_rows_resume_from_the_n_solve(mode):
 # Newton unknown, then rounded), the low voltage generators frozen meanwhile; lightsim2grid's
 # own test grid (IEEE 14, a tap changer on a transformer, 0.9 .. 1.1 in 21 steps)
 # --------------------------------------------------------------------------------------
-def _tvc_grid(trafo, target_kv, deadband_kv, reactive_limits=False, line_off=None, trafo_off=False,
-              load_scale=1., **loop_kw):
+def _tvc_grid(trafo: str, target_kv: float, deadband_kv: float, reactive_limits: bool = False,
+              line_off: int | None = None, trafo_off: bool = False, load_scale: float = 1.,
+              **loop_kw: Any) -> LSGrid:
     pytest.importorskip("pypowsybl")
     _ls2g_tests_dir()
-    import test_transformer_voltage_control as T
     from lightsim2grid.algorithm import ReactiveLimits, TransformerVoltageControl
+
+    import test_transformer_voltage_control as T  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
     grid = T._grid(T._net(trafo, target_kv, deadband_kv), reactive_limits=reactive_limits)
     grid.clear_outer_loops()
     if reactive_limits:
@@ -1061,9 +1109,12 @@ def _tvc_grid(trafo, target_kv, deadband_kv, reactive_limits=False, line_off=Non
     return grid
 
 
-def _check_tvc(trafo, target_kv, deadband_kv, branch_off=None, row_kwargs=None, **grid_kw):
+def _check_tvc(trafo: str, target_kv: float, deadband_kv: float, branch_off: Iterable[int] | None = None,
+               row_kwargs: dict[str, Any] | None = None, **grid_kw: Any) -> OuterRowResult:
     row_kwargs = row_kwargs or {}
-    make = lambda **kw: _tvc_grid(trafo, target_kv, deadband_kv, **grid_kw, **kw)
+    def make(**kw: Any) -> LSGrid:
+        return _tvc_grid(trafo, target_kv, deadband_kv, **grid_kw, **kw)
+
     res, stats = _compare_single_solve(make, tol_mva=1e-10, branch_off=branch_off, **row_kwargs)
     base = make()
     base.ac_pf(np.full(base.total_bus(), 1. + 0j), MAX_IT, 1e-10)
@@ -1107,7 +1158,8 @@ def test_transformer_voltage_control_rows(row_kwargs, branch_off):
 def test_transformer_voltage_control_row_opening_the_transformer():
     grid = _tvc_grid("T4-9-1", 12.6, 0.1)
     t = next(i for i, tr in enumerate(grid.get_trafos()) if tr.name == "T4-9-1")
-    res = _check_tvc("T4-9-1", 12.6, 0.1, branch_off=[len(grid.get_lines()) + t], row_kwargs=dict(trafo_off=True))
+    res = _check_tvc("T4-9-1", 12.6, 0.1, branch_off=[len(grid.get_lines()) + t],
+                     row_kwargs=dict(trafo_off=True))
     assert not res.ratio_tap
 
 
@@ -1116,11 +1168,14 @@ def test_transformer_voltage_control_row_opening_the_transformer():
 # first solve, then dispatched to sections (largest shunt first); lightsim2grid's own test grid
 # (IEEE 14, two linear shunts on a bus, 10 x 0.02 S and 4 x 0.05 S)
 # --------------------------------------------------------------------------------------
-def _shunt_grid(bus, target_kv, sections=(3, 1), with_trafo_control=False, line_off=None, load_scale=1.):
+def _shunt_grid(bus: str, target_kv: float, sections: tuple[int, int] = (3, 1),
+                with_trafo_control: bool = False,
+                line_off: int | None = None, load_scale: float = 1.) -> LSGrid:
     pytest.importorskip("pypowsybl")
     _ls2g_tests_dir()
-    import test_shunt_voltage_control as S
     from lightsim2grid.algorithm import ShuntVoltageControl, TransformerVoltageControl
+
+    import test_shunt_voltage_control as S  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
     grid = S._grid(S._net(bus, target_kv, sections, with_trafo_control))
     grid.clear_outer_loops()
     if with_trafo_control:
@@ -1135,9 +1190,13 @@ def _shunt_grid(bus, target_kv, sections=(3, 1), with_trafo_control=False, line_
     return grid
 
 
-def _check_shunts(*args, branch_off=None, row_kwargs=None, **kw):
+def _check_shunts(*args: Any, branch_off: Iterable[int] | None = None, row_kwargs: dict[str,
+                                                                                        Any] | None = None,
+                  **kw: Any) -> OuterRowResult:
     row_kwargs = row_kwargs or {}
-    make = lambda **k: _shunt_grid(*args, **kw, **k)
+    def make(**k: Any) -> LSGrid:
+        return _shunt_grid(*args, **kw, **k)
+
     res, _ = _compare_single_solve(make, tol_mva=1e-10, branch_off=branch_off, **row_kwargs)
     base = make()
     base.ac_pf(np.full(base.total_bus(), 1. + 0j), MAX_IT, 1e-10)
@@ -1176,11 +1235,12 @@ def test_shunt_voltage_control_rows(row_kwargs, branch_off):
 # unknown shared on the participants by weights each solve sets, the DistributedSlack loop
 # only capping the units that sharing pushes past a limit (parked: weight 0)
 # --------------------------------------------------------------------------------------
-DIST = "NROuterDist_KLU"
+DIST: str = "NROuterDist_KLU"
 CAPPED_GEN, CAPPED_MAX_P = 1, 1.   # case14's generator 1 (bus 2, 0 MW): its share is more
 
 
-def _case14_dist(capped=True, only_ds=False, fail_on_residue=True, max_p=None, **kwargs):
+def _case14_dist(capped: bool = True, only_ds: bool = False, fail_on_residue: bool = True,
+                 max_p: Iterable[float] | None = None, **kwargs: Any) -> LSGrid:
     """lightsim2grid's test_outer_dist_batch grid: _case14 with one unit that has little room
     above its target, solved by NROuterDist_KLU; `only_ds`: DistributedSlack its only loop;
     `max_p`: the generators'"""
@@ -1228,7 +1288,7 @@ def test_dist_matches_single_nrouterdist_solve(load_scale, line_off, solver_atol
     res, stats = _compare_single_solve(
         lambda **kw: _case14_dist(**kw), load_scale=load_scale, line_off=line_off)
     assert any(d.action == "PARK" and d.element_id == CAPPED_GEN for d in stats.decisions)
-    assert any(" PARK, element %d," % CAPPED_GEN in d for d in res.decisions), res.decisions
+    assert any(f" PARK, element {CAPPED_GEN:d}," in d for d in res.decisions), res.decisions
     # what each generator produces, the reference's included: the Newton left nothing on it
     row = _case14_dist(load_scale=load_scale, line_off=line_off)
     row.ac_pf(np.asarray(_solved(_case14_dist()).get_V(), dtype=complex), MAX_IT, TOL_MVA)
@@ -1238,14 +1298,15 @@ def test_dist_matches_single_nrouterdist_solve(load_scale, line_off, solver_atol
         assert moved[g] == pytest.approx(gen.res_p_mw, abs=solver_atol * row.get_sn_mva()), f"generator {g}"
 
 
-def _solved(grid):
+def _solved(grid: LSGrid) -> LSGrid:
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     return grid
 
 
 def test_dist_no_unit_at_a_limit_needs_no_outer_iteration():
     """the Newton's share is the answer: no outer iteration, nothing parked"""
-    res, stats = _compare_single_solve(lambda **kw: _case14_dist(capped=False, only_ds=True, **kw), load_scale=1.1)
+    res, stats = _compare_single_solve(lambda **kw: _case14_dist(capped=False, only_ds=True, **kw),
+                                       load_scale=1.1)
     assert res.nb_outer_iterations == stats.nb_outer_iterations == 0
     assert not any("PARK" in d for d in res.decisions)
 
@@ -1267,14 +1328,14 @@ def test_dist_every_unit_at_its_limit(fail_on_residue):
     else:
         moved = dict(res.gen_target_p)
         for g, p in enumerate(max_p):
-            assert any(" PARK, element %d," % g in d for d in res.decisions), (g, res.decisions)
+            assert any(f" PARK, element {g:d}," in d for d in res.decisions), (g, res.decisions)
             assert moved[g] == pytest.approx(p), (g, moved)
 
 
 def test_dist_without_the_loop_is_the_single_slack(solver_atol):
     """no DistributedSlack loop: the reference takes it all (weight 1, every other bus 0), and
     the row lands where NROuter_*'s single-slack Newton does"""
-    def make(algo=DIST, **kw):
+    def make(algo: str = DIST, **kw: Any) -> LSGrid:
         grid = _case14_dist(capped=False, **kw)
         grid.clear_outer_loops()
         from lightsim2grid.algorithm import ReactiveLimits
@@ -1334,9 +1395,10 @@ def test_dist_rows_resume_with_the_parked_units(only_ds, solver_atol):
         assert res.nb_outer_iterations == res_ls[i].nb_outer_iterations, msg
         assert int(res.status) == int(res_ls[i].status), msg
         np.testing.assert_allclose(V, V_ls[i][buses], rtol=0., atol=solver_atol, err_msg=msg)
-        assert dict(res.gen_target_p)[CAPPED_GEN] == pytest.approx(CAPPED_MAX_P, abs=solver_atol * base.get_sn_mva())
+        assert dict(res.gen_target_p)[CAPPED_GEN] == pytest.approx(CAPPED_MAX_P,
+                                                                   abs=solver_atol * base.get_sn_mva())
         # parked from the start: no check of the row parks it (again)
-        assert not any(" PARK, element %d," % CAPPED_GEN in d for d in res.decisions), msg
+        assert not any(f" PARK, element {CAPPED_GEN:d}," in d for d in res.decisions), msg
         if only_ds:
             assert res.nb_outer_iterations == res_ls[i].nb_outer_iterations == 0, msg
 
@@ -1348,7 +1410,7 @@ def test_distributed_slack_run_without_participant(run, fail, algo):
     slack bus and, with fail_on_residue, fails at its first check when the slack bus' mismatch
     is above the threshold; without it the single slack is kept."""
     from lightsim2grid.algorithm import DistributedSlack
-    def make():
+    def make() -> LSGrid:
         grid = _case14(distributed=False, load_scale=1.2, algo=algo)
         nb_gen = len(grid.get_generators())
         grid.set_gen_can_participate_slack([False] * nb_gen, np.ones(nb_gen))

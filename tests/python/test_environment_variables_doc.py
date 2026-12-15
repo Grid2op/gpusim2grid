@@ -12,6 +12,8 @@ sources, the Python package or the build backend -- include guards and macros ar
 quoted, so they are not picked up. Reads the files only: no GPU, no extension needed.
 """
 
+from __future__ import annotations
+
 import pathlib
 import re
 
@@ -25,8 +27,8 @@ pytestmark = pytest.mark.skipif(not (ROOT / "src" / "_cpp").is_dir(), reason="ne
 NAME = re.compile(r"""["'](GPUSIM2GRID_[A-Z0-9_]+)["']""")
 
 
-def _names_in_sources():
-    names = {}
+def _names_in_sources() -> dict[str, pathlib.Path]:
+    names: dict[str, pathlib.Path] = {}
     for d in SOURCE_DIRS:
         for path in (ROOT / d).rglob("*"):
             if path.suffix not in SOURCE_SUFFIXES or "eigen" in path.parts:
@@ -36,7 +38,7 @@ def _names_in_sources():
     return names
 
 
-def _names_in_doc():
+def _names_in_doc() -> set[str]:
     doc = (ROOT / "docs" / "environment_variables.md").read_text()
     return set(re.findall(r"`(GPUSIM2GRID_[A-Z0-9_]+)`", doc))
 

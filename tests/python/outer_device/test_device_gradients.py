@@ -10,13 +10,18 @@ test_outer_gradients.py checks against central differences."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
-from _outer_device_helpers import needs_fp64, needs_outer_loops
 
+from _outer_device_helpers import needs_fp64, needs_outer_loops
 from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid.enums import OuterLoopsBackendLike
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
@@ -37,7 +42,7 @@ def _grad_grid(
     from lightsim2grid.algorithm import DistributedSlack, ReactiveLimits
     from lightsim2grid.network import init_from_pandapower
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.0
     net.gen["max_q_mvar"] = 15.0
     with warnings.catch_warnings():
@@ -84,7 +89,7 @@ def _same_adjoint_rows(
     their decisions trace)"""
     from gpusim2grid import ScenarioSweepGPU
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ss = ScenarioSweepGPU(
             grid,
             outer_loops=True,

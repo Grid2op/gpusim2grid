@@ -16,10 +16,13 @@ generator sits on.  This validates:
   4. Disconnected loads are ignored whatever their column holds.
   5. Shape / mode misuse raises a clear error.
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
-
-from conftest import requires_gpu
 
 from gpusim2grid import InjectionSweepGPU
 from gpusim2grid._ls2g_utils import (
@@ -27,21 +30,26 @@ from gpusim2grid._ls2g_utils import (
     extract_injection_elements,
 )
 
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+
 pytestmark = requires_gpu
 
 
 _NB_ITER = 12    # plenty for the small perturbations used here
 
 
-def _fresh_grid():
+def _fresh_grid() -> LSGrid:
     """A private, solved IEEE-14 grid — safe to mutate.
 
     The session-scoped ``ieee14_grid`` fixture is shared, so tests that
     deactivate or re-target elements must not touch it.
     """
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     grid = init_from_pandapower(pn.case14())
     grid.change_algorithm(AlgorithmType.NR_KLU)
@@ -49,7 +57,7 @@ def _fresh_grid():
     return grid
 
 
-def _solve(grid):
+def _solve(grid: LSGrid) -> ComplexArray:
     """Run the CPU AC power flow; return V in grid-model numbering."""
     n_bus_model = grid.get_bus_vn_kv().shape[0]
     v0 = grid.dc_pf(np.ones(n_bus_model, dtype=complex), 1, 1e-6)
@@ -58,7 +66,7 @@ def _solve(grid):
     return v
 
 
-def _base_injections(grid):
+def _base_injections(grid: LSGrid) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """(load_p, load_q, gen_p) as lightsim2grid itself stamped them into Sbus.
 
     Loads are pure PQ, so their *results* are the targets (0 when
@@ -71,7 +79,7 @@ def _base_injections(grid):
             np.asarray(grid.get_gen_target_p(), dtype=float))
 
 
-def _to_solver_numbering(grid, v_model):
+def _to_solver_numbering(grid: LSGrid, v_model: ComplexArray) -> ComplexArray:
     """Gather a model-numbered per-bus vector onto AC-solver buses."""
     solver_to_me = np.asarray(grid.id_ac_solver_to_me())
     if solver_to_me.size == 0:

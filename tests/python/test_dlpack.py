@@ -14,6 +14,11 @@ For each path, asserts:
   - dtype matches the compiled precision (complex64 / FP32, complex128 / FP64)
   - values agree with the copy-to-host path (get_V_results)
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
@@ -25,6 +30,12 @@ torch = pytest.importorskip("torch", reason="PyTorch not installed — skipping 
 
 from gpusim2grid._gpusim2grid import is_fp32  # noqa: E402
 
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import AcPfNrSession, ContingencyAnalysisSession, InjectionSweepSession
+    from gpusim2grid._typing import ComplexArray, LSGrid
+    from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
+    from gpusim2grid.injection_sweep import _InjectionSweepSolver
+
 _EXPECTED_DTYPE = torch.complex64 if is_fp32 else torch.complex128
 _ABS_TOL = 1e-5 if is_fp32 else 1e-12
 
@@ -34,7 +45,7 @@ _ABS_TOL = 1e-5 if is_fp32 else 1e-12
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
-def branch_data(ieee14_grid):
+def branch_data(ieee14_grid: LSGrid) -> dict[str, Any]:
     """Branch admittance arrays and bus connectivity for the IEEE 14-bus grid."""
     grid   = ieee14_grid
     lines  = grid.get_lines()
@@ -66,7 +77,8 @@ def branch_data(ieee14_grid):
 
 
 @pytest.fixture(scope="module")
-def cas_session_ran(ieee14_base_case, branch_data):
+def cas_session_ran(ieee14_base_case: dict[str, Any],
+                    branch_data: dict[str, Any]) -> tuple[ContingencyAnalysisSession, int, int]:
     """ContingencyAnalysisSession after a full N-1 run (for v_results_dlpack)."""
     from gpusim2grid._gpusim2grid import ContingencyAnalysisSession as _CAS
 
@@ -88,7 +100,7 @@ def cas_session_ran(ieee14_base_case, branch_data):
 
 
 @pytest.fixture(scope="module")
-def iss_session_ran(ieee14_base_case):
+def iss_session_ran(ieee14_base_case: dict[str, Any]) -> tuple[InjectionSweepSession, int, int]:
     """InjectionSweepSession after a small injection sweep (for v_results_dlpack)."""
     from gpusim2grid._gpusim2grid import InjectionSweepSession as _ISS
 
@@ -153,7 +165,8 @@ class TestContingencySessionDLPack:
 
 class TestContingencyWrapperDLPack:
     @pytest.fixture(scope="class")
-    def solver(self, ieee14_base_case, branch_data):
+    def solver(self, ieee14_base_case: dict[str, Any],
+               branch_data: dict[str, Any]) -> tuple[_ContingencyAnalysisSolver, int, int]:
         from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
 
         d = ieee14_base_case
@@ -228,7 +241,7 @@ class TestInjectionSessionDLPack:
 
 class TestInjectionWrapperDLPack:
     @pytest.fixture(scope="class")
-    def solver(self, ieee14_base_case):
+    def solver(self, ieee14_base_case: dict[str, Any]) -> tuple[_InjectionSweepSolver, int, int]:
         from gpusim2grid.injection_sweep import _InjectionSweepSolver
 
         d = ieee14_base_case
@@ -267,7 +280,7 @@ class TestInjectionWrapperDLPack:
 
 class TestAcPfNrSessionDLPack:
     @pytest.fixture(scope="class")
-    def session(self, ieee14_base_case):
+    def session(self, ieee14_base_case: dict[str, Any]) -> tuple[AcPfNrSession, int, ComplexArray]:
         from gpusim2grid._gpusim2grid import AcPfNrSession
 
         d = ieee14_base_case

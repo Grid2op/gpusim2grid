@@ -5,10 +5,15 @@
 """The CUDA build requirements the in-tree backend picks, and the checks of
 ``import gpusim2grid`` (no GPU needed)."""
 
+from __future__ import annotations
+
 import os
 import sys
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
 
 import pytest
+from _typing_helpers import nn
 
 from gpusim2grid import _build_checks as bc
 
@@ -16,7 +21,7 @@ _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
 @pytest.fixture
-def backend():
+def backend() -> Iterator[Any]:
     pytest.importorskip("scikit_build_core")
     sys.path.insert(0, os.path.join(_REPO, "_build_backend"))
     try:
@@ -26,13 +31,13 @@ def backend():
         sys.path.pop(0)
 
 
-def _fake_nvcc(versions):
-    def nvcc_major(path):
+def _fake_nvcc(versions: Mapping[str, int]) -> Callable[[str], int]:
+    def nvcc_major(path: str) -> int:
         return versions[path]
     return nvcc_major
 
 
-def _no_which(_):
+def _no_which(_: str) -> None:
     return None
 
 
@@ -128,13 +133,13 @@ def test_driver_check():
     assert bc.driver_mismatch(13, 0) is None          # no driver: GPU-less CI
     assert bc.driver_mismatch(13, 13000) is None
     assert bc.driver_mismatch(12, 13000) is None
-    assert "12.8" in bc.driver_mismatch(13, 12080)
+    assert "12.8" in nn(bc.driver_mismatch(13, 12080))
 
 
 def test_lightsim2grid_check():
     assert bc.lightsim2grid_mismatch("1.3.1", "1.3.1") is None
     assert bc.lightsim2grid_mismatch("", "1.3.1") is None   # built without the bridge
-    assert "1.3.2" in bc.lightsim2grid_mismatch("1.3.1", "1.3.2")
+    assert "1.3.2" in nn(bc.lightsim2grid_mismatch("1.3.1", "1.3.2"))
 
 
 def test_this_process_loaded_the_build_major():

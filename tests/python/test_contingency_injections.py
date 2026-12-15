@@ -26,7 +26,7 @@ import pytest
 
 import gpusim2grid._gpusim2grid as _cpp
 from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
-from gpusim2grid._typing import ComplexArray, IntArray, LSGrid
+from gpusim2grid._typing import ComplexArray, IntArray, LSGrid, NDArray
 
 from conftest import requires_gpu
 
@@ -56,7 +56,7 @@ TRIPS: list[Trip] = [
 ]
 
 
-def _make_grid(algo: str = "NR_KLU") -> tuple[LSGrid, ComplexArray]:
+def _make_grid(algo: str = "NR_KLU") -> tuple[LSGrid, NDArray[np.complex128]]:
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
 
@@ -82,8 +82,8 @@ def _reference_V(trip: Trip) -> ComplexArray:
             grid.deactivate_trafo(int(b) - n_line)
     for s in shunts:
         grid.deactivate_shunt(int(s))
-    for l in loads:
-        grid.deactivate_load(int(l))
+    for ld in loads:
+        grid.deactivate_load(int(ld))
     for g in gens:
         grid.deactivate_gen(int(g))
     grid.tell_solver_need_reset()
@@ -164,8 +164,10 @@ def test_ca_shortcuts_append(case, solver_atol):
     ca.add_contingency_load([3, 1])
     ca.add_contingency_gen(1)
     nothing = ([], [], [], [])     # static generators, storage units, SVCs, hvdc lines
-    assert ca.get_contingencies() == [([3], [], [], [], [], []) + nothing, ([5], [], [], [], [], []) + nothing,
-                                      ([], [0], [], [], [], []) + nothing, ([], [], [1, 3], [], [], []) + nothing,
+    assert ca.get_contingencies() == [([3], [], [], [], [], []) + nothing, ([5], [], [], [], [],
+                                                                            []) + nothing,
+                                      ([], [0], [], [], [], []) + nothing, ([], [], [1, 3], [], [],
+                                                                            []) + nothing,
                                       ([], [], [], [1], [], []) + nothing]
     ca.compute(batch_size=8)
     V = ca.V_results.to_numpy().reshape(5, case["n_bus"])
@@ -173,7 +175,8 @@ def test_ca_shortcuts_append(case, solver_atol):
     ref.add_contingencies([((3,), (), (), ()), ((5,), (), (), ()), ((), (0,), (), ()),
                            ((), (), (1, 3), ()), ((), (), (), (1,))])
     ref.compute(batch_size=8)
-    np.testing.assert_allclose(V, ref.V_results.to_numpy().reshape(5, case["n_bus"]), rtol=0., atol=solver_atol)
+    np.testing.assert_allclose(V, ref.V_results.to_numpy().reshape(5, case["n_bus"]), rtol=0.,
+                               atol=solver_atol)
     with pytest.raises(RuntimeError, match="no shunt with id"):
         ca.add_contingency_shunt(len(case["grid"].get_shunts()))
 
@@ -431,8 +434,9 @@ def test_sweep_redistribute_slack_counts_a_tripped_shunt(outer_loops, solver_ato
     load_p, load_q = grid.get_loads_res_full()[:2]
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=np.float64)
     rep = lambda a: np.repeat(np.asarray(a, dtype=np.float64)[None, :], n_rows, axis=0)   # noqa: E731
-    kw: dict[str, Any] = dict(outer_loops=True, scheduling="continuous", nb_iter=30, init_from_n_powerflow=False,
-              tol=TOL / grid.get_sn_mva(), ir_n_steps=1) if outer_loops else dict(nb_iter=10, **GPU_TOL)
+    kw: dict[str, Any] = (dict(outer_loops=True, scheduling="continuous", nb_iter=30,
+                               init_from_n_powerflow=False, tol=TOL / grid.get_sn_mva(), ir_n_steps=1)
+                          if outer_loops else dict(nb_iter=10, **GPU_TOL))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         sw = ScenarioSweepGPU(grid, redistribute_slack=True, **kw)
@@ -512,10 +516,10 @@ def test_batch_power_flow_statuses(case, solver_atol):
         with torch.no_grad():
             Vh = pf(load_p=lp, **statuses)
             return float((Vh.real.sum() + Vh.imag.sum()).item())
-    for r, l in ((0, 3), (1, 2), (2, 1)):
+    for r, col in ((0, 3), (1, 2), (2, 1)):
         plus = load_p.detach().clone()
         minus = load_p.detach().clone()
-        plus[r, l] += h
-        minus[r, l] -= h
+        plus[r, col] += h
+        minus[r, col] -= h
         fd = (f(plus) - f(minus)) / (2 * h)
-        assert g[r, l] == pytest.approx(fd, rel=1e3 * solver_atol, abs=solver_atol), (r, l)
+        assert g[r, col] == pytest.approx(fd, rel=1e3 * solver_atol, abs=solver_atol), (r, col)

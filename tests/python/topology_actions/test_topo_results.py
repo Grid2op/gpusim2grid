@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
 
 from gpusim2grid import ResultRows, StrategyCondition
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
@@ -93,7 +94,7 @@ def test_max_loading_matches_the_flows(settings: dict[str, Any]):
     n = len(ctgs) + len(strategies)
     assert rho.shape == (n,) and branch.shape == (n,)
     ca.compute_flows()
-    nb = ca.n_branches
+    nb = nn(ca.n_branches)
     i1: np.ndarray = ca.or_amps.to_numpy().reshape(n, nb) * 1e-3  # A -> kA, as the limits
     i2: np.ndarray = ca.ex_amps.to_numpy().reshape(n, nb) * 1e-3
     lim1 = np.array([ln.limit_a1_ka for ln in grid.get_lines()] + [t.limit_a1_ka for t in grid.get_trafos()])
@@ -296,9 +297,9 @@ def test_outer_results_on_the_strategy_rows():
     res = ca.get_outer_results()
     assert len(res) == n_ctg + len(strategies)
     assert all(r is not None for r in res[:n_ctg])
-    assert all(r is None for r, p in zip(res[n_ctg:], picked) if not p)
-    run = [r for r, p in zip(res[n_ctg:], picked) if p]
-    session = [r for r, p in zip(ca._inner._s.get_outer_results()[n_ctg:], picked) if p]
+    assert all(r is None for r, p in zip(res[n_ctg:], picked, strict=False) if not p)
+    run = [nn(r) for r, p in zip(res[n_ctg:], picked, strict=False) if p]
+    session = [nn(r) for r, p in zip(ca._inner._s.get_outer_results()[n_ctg:], picked, strict=False) if p]
     assert [r.status for r in run] == [r.status for r in session]
     assert [r.nb_nr_iterations for r in run] == [r.nb_nr_iterations for r in session]
 
@@ -321,7 +322,7 @@ def test_release_needs_the_continuous_schedule():
         StrategyCondition.ANY_VIOLATION
     )  # its string value converts
     with pytest.raises(ValueError, match="StrategyCondition"):
-        ContingencyAnalysisGPU(grid, strategy_condition="ALL")
+        ContingencyAnalysisGPU(grid, strategy_condition="ALL")  # pyright: ignore[reportArgumentType]  # deliberately wrong
 
     def with_strategy(**kw: Any) -> ContingencyAnalysisGPU:
         ca = ContingencyAnalysisGPU(grid, **kw)

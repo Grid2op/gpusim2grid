@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
 import gpusim2grid._gpusim2grid as _cpp
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
 
 __all__ = ["MAX_IT", "OUTER", "TOL_MVA", "case14_outer", "needs_fp64", "needs_outer_loops"]
 
@@ -40,7 +43,7 @@ def case14_outer(q_limit: float = 15.0, distributed: bool = True) -> Any:
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -q_limit
     net.gen["max_q_mvar"] = q_limit
     with warnings.catch_warnings():

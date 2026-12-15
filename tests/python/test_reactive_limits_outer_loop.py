@@ -20,13 +20,23 @@ machine frozen PQ at its min_q on bus 4 (flagged ``can_be_pv``, target 1.005
 pu) that tripping line 1-4 releases. Its N state is within every limit.
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+from gpusim2grid import _gpusim2grid as _cpp
 
 from conftest import requires_gpu
-from gpusim2grid import _gpusim2grid as _cpp
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
+    from gpusim2grid._typing import LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -36,11 +46,15 @@ pytestmark = [
                        reason="needs the bridge built against a lightsim2grid with can_be_pv"),
 ]
 
-VN_KV = 138.
-LINES = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0), (1, 4), (2, 6), (6, 7), (7, 3), (0, 6), (5, 7)]
-LOADS = [(3, 60., 25.), (4, 50., 20.), (5, 40., 15.), (6, 30., 10.), (7, 45., 18.)]
+VN_KV: float = 138.
+LINES: list[tuple[int, int]] = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0), (1, 4), (2, 6), (6, 7),
+                                (7, 3), (0, 6), (5, 7)]
+LOADS: list[tuple[int, float, float]] = [(3, 60., 25.), (4, 50., 20.), (5, 40., 15.), (6, 30., 10.),
+                                         (7, 45., 18.)]
 # (bus, p_mw, vm_pu, q_mvar, voltage_regulator_on, min_q, max_q)
-GENS = [
+#: (bus, target_p_mw, target_vm_pu, target_q_mvar, voltage_regulator_on, min_q_mvar, max_q_mvar)
+GenRow = tuple[int, float, float, float, bool, float, float]
+GENS: list[GenRow] = [
     (0, 0., 1.03, 0., True, -500., 500.),   # the slack
     (2, 60., 1.04, 0., True, 30., 56.),     # PV, narrow range
     (4, 20., 1.005, -8., False, -8., 30.),  # PQ frozen at min_q, flagged can_be_pv
@@ -55,7 +69,8 @@ SWITCHED = {2, 5, 6, 9, 11}
 RELEASING = 6
 
 
-def _build(gens=GENS, can_be_pv=CAN_BE_PV):
+def _build(gens: Sequence[Sequence[Any]] = GENS,
+           can_be_pv: Sequence[bool] = CAN_BE_PV) -> tuple[LSGrid, NDArray[np.complex128]]:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
     grid = LSGrid()
     grid.set_sn_mva(100.)
@@ -65,13 +80,13 @@ def _build(gens=GENS, can_be_pv=CAN_BE_PV):
     grid.init_powerlines(np.full(len(LINES), 0.01), np.full(len(LINES), 0.08),
                          np.full(len(LINES), 0.02j),
                          np.array([a for a, _ in LINES]), np.array([b for _, b in LINES]))
-    grid.init_loads(np.array([l[1] for l in LOADS]), np.array([l[2] for l in LOADS]),
-                    np.array([l[0] for l in LOADS]))
+    grid.init_loads(np.array([ld[1] for ld in LOADS]), np.array([ld[2] for ld in LOADS]),
+                    np.array([ld[0] for ld in LOADS]))
     grid.init_generators_full(np.array([g[1] for g in gens]), np.array([g[2] for g in gens]),
                               np.array([g[3] for g in gens]), [g[4] for g in gens],
                               np.array([g[5] for g in gens]), np.array([g[6] for g in gens]),
                               np.array([g[0] for g in gens]))
-    grid.set_gen_can_be_pv(np.array(can_be_pv))
+    grid.set_gen_can_be_pv(np.array(can_be_pv))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.add_gen_slackbus(0, 1.)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(n_bus, 1.0 + 0j), 30, 1e-12)
@@ -79,7 +94,8 @@ def _build(gens=GENS, can_be_pv=CAN_BE_PV):
     return grid, V
 
 
-def _ca(grid, outer_loop, batch_size=16, min_last_chunk=250):
+def _ca(grid: LSGrid, outer_loop: bool, batch_size: int = 16,
+        min_last_chunk: int = 250) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
                                 reactive_limits_outer_loop=outer_loop,
@@ -91,34 +107,34 @@ def _ca(grid, outer_loop, batch_size=16, min_last_chunk=250):
     return ca
 
 
-def _switched_grid(switches, gens=GENS):
+def _switched_grid(switches: dict[str, dict[int, Any]], gens: Sequence[Sequence[Any]] = GENS) -> LSGrid:
     """The grid with one contingency's switches applied by hand: a switched
     bus' regulating generators PQ at the limit it was switched at (flagged
     can_be_pv, so that lightsim2grid reports their release), a released
     generator PV at its target (no longer flagged)."""
-    gens = [list(g) for g in gens]
+    gen_rows: list[list[Any]] = [list(g) for g in gens]
     can_be_pv = list(CAN_BE_PV)
     for b, (_q, at_min) in switches["to_pq"].items():
-        for k, g in enumerate(gens):
+        for k, g in enumerate(gen_rows):
             if g[0] == b and g[4]:
                 g[4] = False
                 g[3] = g[5] if at_min else g[6]
                 can_be_pv[k] = True
     for _b, (gen_ids, vm) in switches["to_pv"].items():
         for k in gen_ids:
-            gens[k][4] = True
-            gens[k][2] = vm
+            gen_rows[k][4] = True
+            gen_rows[k][2] = vm
             can_be_pv[k] = False
-    return _build([tuple(g) for g in gens], tuple(can_be_pv))[0]
+    return _build([tuple(g) for g in gen_rows], tuple(can_be_pv))[0]
 
 
-def _records(viols):
+def _records(viols: Iterable[Any]) -> list[tuple[int, int, float]]:
     return sorted((int(v.violation_type), int(v.element_id), round(float(v.value), 6))
                   for v in viols)
 
 
 @pytest.fixture(scope="module")
-def runs():
+def runs() -> tuple[LSGrid, NDArray[np.complex128], ContingencyAnalysisGPU, ContingencyAnalysisGPU]:
     grid, V0 = _build()
     return grid, V0, _ca(grid, False), _ca(grid, True)
 
@@ -244,7 +260,7 @@ def test_left_out_rows_keep_the_first_pass(runs, solver_atol):
         _records(ca_off.get_physical_violations()[last])
 
 
-def _remote_feeder(remote_on=False):
+def _remote_feeder(remote_on: bool = False) -> LSGrid:
     """test_gen_pv_release_violations.py's remote feeder (the machine on leaf bus
     4 regulates bus 1, released in the N state already) with line 0-1 doubled,
     so that tripping one of them leaves the grid connected. ``remote_on``: the
@@ -261,7 +277,7 @@ def _remote_feeder(remote_on=False):
                               [True, remote_on], np.array([-1e3, -5.]), np.array([1e3, 20.]),
                               np.array([0, 4]))
     grid.set_gen_regulated_bus(1, 1)
-    grid.set_gen_can_be_pv(np.array([False, not remote_on]))
+    grid.set_gen_can_be_pv(np.array([False, not remote_on]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.add_gen_slackbus(0, 1.)
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.full(5, 1.0 + 0j), 30, 1e-11).shape[0] > 0
@@ -273,7 +289,8 @@ def test_remote_release(solver_atol):
     VoltageControl group (through lightsim2grid's held controllers, when it has
     them): lightsim2grid's solve with the machine regulating; without them the
     contingency keeps its first pass (UNSUPPORTED)."""
-    from gpusim2grid import ContingencyAnalysisGPU, ReactiveLimitsStatus as S
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid import ReactiveLimitsStatus as S
     grid = _remote_feeder()
     ca_off, ca_on = [ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
                                             reactive_limits_outer_loop=loop) for loop in (False, True)]
@@ -294,7 +311,7 @@ def test_remote_release(solver_atol):
             np.testing.assert_allclose(V[i], ca_off.V_results.to_numpy().reshape(2, -1)[i],
                                        atol=solver_atol, rtol=0)
             continue
-        assert st[i] == S.RECOMPUTED and list(sw[i]["vc_release"]) == [1]
+        assert st[i] == S.RECOMPUTED and list(nn(sw[i])["vc_release"]) == [1]
         ref = _remote_feeder(remote_on=True)
         ref.deactivate_powerline([0, 4][i])
         V_ref = ref.ac_pf(grid.get_V().copy(), 30, 1e-12)
@@ -309,7 +326,8 @@ def test_warm_start(runs, solver_atol):
     (outer_loop_warm_start, the default; ``runs`` uses it): 2 Newton
     iterations then land on the 10-iteration cold result, where a cold start
     with 2 leaves some contingencies DIVERGED."""
-    from gpusim2grid import ContingencyAnalysisGPU, ReactiveLimitsStatus as S
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid import ReactiveLimitsStatus as S
     grid, _, _, _ = runs
     n = len(LINES)
     out = {}
@@ -333,7 +351,8 @@ def test_warm_start(runs, solver_atol):
         b = sorted(rec_ref[i], key=lambda v: (int(v.violation_type), int(v.element_id)))
         assert [(int(v.violation_type), int(v.element_id)) for v in a] == \
             [(int(v.violation_type), int(v.element_id)) for v in b]
-        np.testing.assert_allclose([v.value for v in a], [v.value for v in b], atol=VN_KV * solver_atol, rtol=0)
+        np.testing.assert_allclose([v.value for v in a], [v.value for v in b], atol=VN_KV * solver_atol,
+                                   rtol=0)
     assert any(out[(False, 2)][0][i] == S.DIVERGED for i in rows)
 
 
@@ -347,12 +366,12 @@ def test_session_v_init_rows(solver_atol):
     loads = grid.get_loads()
     gens = grid.get_generators()
 
-    def sweep(topo, nb_iter):
+    def sweep(topo: list[list[int]], nb_iter: int) -> ScenarioSweepGPU:
         ss = ScenarioSweepGPU(grid, nb_iter=nb_iter, handle_disconnected_grid=True)
         ss.set_topology(topo)
         k = len(topo)
-        ss.set_injections_from_elements(np.tile([l.target_p_mw for l in loads], (k, 1)),
-                                        np.tile([l.target_q_mvar for l in loads], (k, 1)),
+        ss.set_injections_from_elements(np.tile([ld.target_p_mw for ld in loads], (k, 1)),
+                                        np.tile([ld.target_q_mvar for ld in loads], (k, 1)),
                                         np.tile([g.target_p_mw for g in gens], (k, 1)))
         return ss
 
@@ -415,8 +434,8 @@ def test_overwrite_rows_checks_the_source_rows():
     ca = _ca(grid, False)
     ss = ScenarioSweepGPU(grid, nb_iter=10)
     loads, gens = grid.get_loads(), grid.get_generators()
-    ss.set_injections_from_elements(np.tile([l.target_p_mw for l in loads], (2, 1)),
-                                    np.tile([l.target_q_mvar for l in loads], (2, 1)),
+    ss.set_injections_from_elements(np.tile([ld.target_p_mw for ld in loads], (2, 1)),
+                                    np.tile([ld.target_q_mvar for ld in loads], (2, 1)),
                                     np.tile([g.target_p_mw for g in gens], (2, 1)))
     ss.compute(batch_size=4)
     with pytest.raises((RuntimeError, ValueError), match="source row"):

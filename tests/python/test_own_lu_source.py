@@ -4,7 +4,10 @@
 
 """The own LU's kernels compute in their template type (no GPU needed)."""
 
+from __future__ import annotations
+
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -12,7 +15,7 @@ import pytest
 SRC = Path(__file__).resolve().parents[2] / "src" / "_cpp"
 
 
-def _kernels(text):
+def _kernels(text: str) -> Iterator[tuple[str, str]]:
     """(name, source) of every __global__ function, comments removed."""
     text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
     for m in re.finditer(r"__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s*)?(\w+)\s*\(", text):

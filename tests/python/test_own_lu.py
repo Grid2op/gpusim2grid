@@ -15,30 +15,51 @@ cuDSS: same statuses and iterations, same V to the solver tolerance; with
 lightsim2grid's constrained order no pivot is clamped.
 """
 
+from __future__ import annotations
+
+import pathlib
 import warnings
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import parity_tol, requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
+    from gpusim2grid._gpusim2grid import BatchTimings, OuterRowResult
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+    from gpusim2grid.enums import (
+        LinearSolverKindLike,
+        LinearSolverKindName,
+        PrecisionName,
+        ReorderingAlgorithmLike,
+        ReorderingAlgorithmName,
+        SchedulingLike,
+    )
+
+    #: (statuses, iterations, V) of a run's rows
+    Outcome = tuple[NDArray[Any], NDArray[Any], ComplexArray]
 
 pytestmark = requires_gpu
 
-PREC = "fp32" if _cpp.is_fp32 else "fp64"
-CONVERGED = 0
-SOLVERS = ("cudss", "own_lu")
-needs_outer = [
+PREC: PrecisionName = "fp32" if _cpp.is_fp32 else "fp64"
+CONVERGED: int = 0
+SOLVERS: tuple[LinearSolverKindName, ...] = ("cudss", "own_lu")
+needs_outer: list[pytest.MarkDecorator] = [
     pytest.mark.skipif(not getattr(_cpp, "have_ls2g_outer_loops", False),
                        reason="gpusim2grid built against a lightsim2grid without NROuter_*"),
     pytest.mark.skipif(bool(_cpp.is_fp32), reason="parity with lightsim2grid's double-precision NR"),
 ]
 
 
-def _grid(case):
+def _grid(case: str) -> LSGrid:
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         grid = init_from_pandapower(getattr(pn, case)())
@@ -49,16 +70,16 @@ def _grid(case):
 
 
 @pytest.fixture(scope="module")
-def case118():
+def case118() -> LSGrid:
     return _grid("case118")
 
 
-def _outcome(obj, n_rows):
+def _outcome(obj: ContingencyAnalysisGPU | ScenarioSweepGPU | InjectionSweepGPU, n_rows: int) -> Outcome:
     return (np.asarray(obj.get_row_status()), np.asarray(obj.get_row_iterations()),
             obj.V_results.to_numpy().reshape(n_rows, -1))
 
 
-def _same_rows(run, ref, atol):
+def _same_rows(run: Outcome, ref: Outcome, atol: float) -> None:
     st0, it0, V0 = ref
     st, it, V = run
     np.testing.assert_array_equal(st, st0)
@@ -70,7 +91,7 @@ def _same_rows(run, ref, atol):
     np.testing.assert_allclose(V[m], V0[m], rtol=0, atol=atol)
 
 
-def _same_rows_as_without_the_tail(run, ref):
+def _same_rows_as_without_the_tail(run: Outcome, ref: Outcome) -> None:
     """The tail moves rows between slots and runs a prefix of the same solver: two paths of
     one algorithm, the same arithmetic on each row. Statuses and iterations are identical in
     both precisions; V is compared to the lockstep bound, an FP64 one (FP32: not compared)."""
@@ -81,7 +102,7 @@ def _same_rows_as_without_the_tail(run, ref):
         _same_rows(run, ref, parity_tol("lockstep"))
 
 
-def _assert_solver(timings, linear_solver):
+def _assert_solver(timings: BatchTimings, linear_solver: LinearSolverKindLike) -> None:
     """The batch really ran on that solver: the own LU creates no cuDSS object,
     so cuDSS's memory estimates stay unreported (-1)."""
     if linear_solver == "own_lu":
@@ -91,14 +112,15 @@ def _assert_solver(timings, linear_solver):
         assert timings.cudss_mem_device_permanent_bytes > 0
 
 
-def _dumped_solvers(path):
+def _dumped_solvers(path: pathlib.Path) -> dict[str, str]:
     """GPUSIM2GRID_DUMP_J: one meta file per batch solver initialized; only a
     cuDSS one writes the order cuDSS chose (perm_cudss)."""
     ids = sorted(m.name.split("_")[0] for m in path.glob("h*_meta.txt"))
     return {h: ("cudss" if (path / f"{h}_perm_cudss.i32").exists() else "own_lu") for h in ids}
 
 
-def _n1(grid, linear_solver, scheduling="chunked", **kw):
+def _n1(grid: LSGrid, linear_solver: LinearSolverKindLike, scheduling: SchedulingLike = "chunked",
+        **kw: Any) -> tuple[ContingencyAnalysisGPU, int]:
     from gpusim2grid import ContingencyAnalysisGPU
     nbr = len(grid.get_lines()) + len(grid.get_trafos())
     ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling=scheduling,
@@ -129,7 +151,8 @@ def test_raw_benchmark_solves_the_jacobian(case118, residual_atol):
         assert r1.max_rel_residual <= max(r0.max_rel_residual, 1e-13)
     amd = _cpp.benchmark_cudss_batch_raw(*args, n_refactorize=1, reordering_alg=_cpp.ReorderingAlg.Amd,
                                          linear_solver=_cpp.LinearSolver.OwnLu)
-    ident = _cpp.benchmark_cudss_batch_raw(*args, n_refactorize=1, reordering_alg=_cpp.ReorderingAlg.NoReordering,
+    ident = _cpp.benchmark_cudss_batch_raw(*args, n_refactorize=1,
+                                           reordering_alg=_cpp.ReorderingAlg.NoReordering,
                                            linear_solver=_cpp.LinearSolver.OwnLu)
     default = _cpp.benchmark_cudss_batch_raw(*args, n_refactorize=1, linear_solver=_cpp.LinearSolver.OwnLu)
     assert 0 < amd.lu_nnz < ident.lu_nnz      # AMD reduces the fill
@@ -163,7 +186,8 @@ def test_refinement_only_where_a_pivot_was_clamped(case118, monkeypatch, top, sc
     above): the others' factors are those of their own matrix, a step changes their solution by
     rounding only, and it cost a second triangular solve of every matrix (PtFige N-1: 53 ms of
     0.354 s). case118's N-1 clamps nothing, so ir_n_steps=1 gives ir_n_steps=0's statuses and
-    iterations, and its V to rounding (two sessions), on both own LUs; GPUSIM2GRID_OWN_LU_IR=all refines every matrix as before, which
+    iterations, and its V to rounding (two sessions), on both own LUs; GPUSIM2GRID_OWN_LU_IR=all refines every
+    matrix as before, which
     moves V by rounding only."""
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", top)
     monkeypatch.setenv("GPUSIM2GRID_COUNT_PIVOTS", "1")
@@ -196,8 +220,11 @@ def test_top_lu_writes_the_entries_without_a_value_or_a_contribution(monkeypatch
     nblk = 200
     n = 2 * nblk
 
-    def blocks(a01):   # CSR of nblk blocks [[2, a01], [1, 3]] (a01 = None: the entry absent)
-        indptr, indices, data = [0], [], []
+    # CSR of nblk blocks [[2, a01], [1, 3]] (a01 = None: the entry absent)
+    def blocks(a01: float | None) -> tuple[int, list[int], list[int], list[float]]:
+        indptr: list[int] = [0]
+        indices: list[int] = []
+        data: list[float] = []
         for k in range(nblk):
             indices += [2 * k] + ([2 * k + 1] if a01 is not None else [])
             data += [2.] + ([a01] if a01 is not None else [])
@@ -207,7 +234,8 @@ def test_top_lu_writes_the_entries_without_a_value_or_a_contribution(monkeypatch
             indptr.append(len(indices))
         return n, indptr, indices, data
 
-    kw = dict(n_refactorize=1, reordering_alg=_cpp.ReorderingAlg.NoReordering, linear_solver=_cpp.LinearSolver.OwnLu,
+    kw: dict[str, Any] = dict(n_refactorize=1, reordering_alg=_cpp.ReorderingAlg.NoReordering,
+                              linear_solver=_cpp.LinearSolver.OwnLu,
               own_lu_config=cfg)
     full = _cpp.benchmark_cudss_batch_raw(*blocks(1.), 64, **kw)
     assert full.n_nonfinite_slots == 0 and full.max_rel_residual < residual_atol
@@ -243,7 +271,8 @@ def test_low_rank_first_steps(case118, scheduling, monkeypatch):
             continue
         n_cand = diag["forward/low_rank", "candidates"]
         assert n_cand >= nbr // 2, str(diag)     # most rows' first iteration
-        by_rows = sum(v for k, v in diag.to_dict()["forward/low_rank"].items() if k.startswith("candidates with "))
+        by_rows = sum(v for k,
+                      v in diag.to_dict()["forward/low_rank"].items() if k.startswith("candidates with "))
         assert by_rows == n_cand
         by_cols = diag["forward/low_rank", "candidates solved by columns"]
         assert (by_cols > 0) == (name == "on"), str(diag)
@@ -343,7 +372,9 @@ def test_continuous_tail_on_the_active_prefix(case118, G, monkeypatch, tmp_path)
     (~1e-14 in FP64: the prefix SpMV). G: the own LU's decrease_step_size, the
     cuDSS group_size."""
     runs, timings, solvers = {}, {}, {}
-    for ls, on in (("own_lu", False), ("own_lu", True), ("cudss", True)):
+    configs: tuple[tuple[LinearSolverKindName, bool], ...] = (("own_lu", False), ("own_lu", True),
+                                                              ("cudss", True))
+    for ls, on in configs:
         d = tmp_path / f"{ls}_{on}"
         d.mkdir()
         monkeypatch.setenv("GPUSIM2GRID_DUMP_J", str(d))
@@ -382,7 +413,7 @@ def test_own_lu_tail_slot_counts(case118, f, k):
     assert all(a > 0 for a in allowed)
     rr = t.round_records
     prev = S
-    for n_cur, n_live in zip(rr["n_cur"], rr["n_live"]):
+    for n_cur, n_live in zip(rr["n_cur"], rr["n_live"], strict=False):
         assert n_live <= n_cur <= prev
         if n_cur < S:
             want = 1 if n_live == 1 else min(a for a in allowed if a >= n_live)
@@ -426,13 +457,15 @@ def test_array_mode_takes_amd(case118, solver_atol):
     fill of an explicit 'amd', not that of the identity order), and the own LU
     ends every row as cuDSS does."""
     from gpusim2grid import ContingencyAnalysisGPU
-    from gpusim2grid._ls2g_utils import extract_grid_arrays, extract_branch_data
+    from gpusim2grid._ls2g_utils import extract_branch_data, extract_grid_arrays
     d = extract_grid_arrays(case118)
     arrays = (d["Ybus"], d["v_converged"], d["Sbus"], d["slack"], d["slack_weights"], d["pv"], d["pq"])
     branch_args, _, _ = extract_branch_data(case118)
     nbr = len(branch_args[0])
     runs, nnz = {}, {}
-    for ls, alg in (("cudss", "default"), ("own_lu", "default"), ("own_lu", "amd"), ("own_lu", "none")):
+    configs: tuple[tuple[LinearSolverKindName, ReorderingAlgorithmName], ...] = (
+        ("cudss", "default"), ("own_lu", "default"), ("own_lu", "amd"), ("own_lu", "none"))
+    for ls, alg in configs:
         ca = ContingencyAnalysisGPU(arrays, precision=PREC, nb_iter=10, linear_solver=ls, reordering_alg=alg)
         ca.set_branch_data(*branch_args)
         ca.add_contingencies_by_branch_id([[i] for i in range(nbr)])
@@ -491,8 +524,17 @@ def test_refusals(case118, facade):
 # =============================================================================
 # The outer loops: lightsim2grid's constrained order by default, nothing clamped
 # =============================================================================
-def _outer_ca(grid, linear_solver, reordering_alg):
+def _outer_results(ca: ContingencyAnalysisGPU) -> list[OuterRowResult]:
+    """get_outer_results() of an analysis whose every row ran (None for a row it did not run)"""
+    res = ca.get_outer_results()
+    assert all(r is not None for r in res)
+    return cast("list[OuterRowResult]", res)
+
+
+def _outer_ca(grid: LSGrid, linear_solver: LinearSolverKindLike,
+              reordering_alg: ReorderingAlgorithmLike) -> tuple[ContingencyAnalysisGPU, int]:
     from gpusim2grid import ContingencyAnalysisGPU
+
     from test_ls2g_constrained_ordering import MAX_IT, TOL_MVA
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
                                 tol=TOL_MVA / grid.get_sn_mva(), reordering_alg=reordering_alg,
@@ -519,12 +561,12 @@ def test_outer_loops_orders(dummy, monkeypatch, solver_atol):
     st0 = np.asarray(ref.get_row_status())
     assert (st0 == CONVERGED).any()
     V0 = ref.V_results.to_numpy().reshape(n, -1)
-    outer0 = [r.nb_outer_iterations for r in ref.get_outer_results()]
+    outer0 = [r.nb_outer_iterations for r in _outer_results(ref)]
     t = {}
     for alg in ("default", "ls2g_constrained", "amd"):
         ca, _ = _outer_ca(grid, "own_lu", alg)
         np.testing.assert_array_equal(np.asarray(ca.get_row_status()), st0, err_msg=alg)
-        assert [r.nb_outer_iterations for r in ca.get_outer_results()] == outer0, alg
+        assert [r.nb_outer_iterations for r in _outer_results(ca)] == outer0, alg
         ok = st0 == CONVERGED
         np.testing.assert_allclose(ca.V_results.to_numpy().reshape(n, -1)[ok], V0[ok],
                                    atol=solver_atol, rtol=0, err_msg=alg)
@@ -537,7 +579,7 @@ def test_outer_loops_orders(dummy, monkeypatch, solver_atol):
     assert t["amd"].cudss_npivots_total > 0
 
 
-def _ieee118_outer(min_fill):
+def _ieee118_outer(min_fill: bool) -> LSGrid:
     """pypowsybl's ieee118 on NROuter_KLU (it declares ordering constraints),
     its Newton set to lightsim2grid's minimum-fill order or not, solved. AMD
     and MinFill give it different fills."""
@@ -593,7 +635,7 @@ def test_batch_power_flow_gradient(ieee14_base_case, monkeypatch, tmp_path):
     central differences on every differentiable input (load_p, load_q, gen_p,
     gen_v), a row with a tripped line included."""
     torch = pytest.importorskip("torch")
-    from test_batch_power_flow import _pf, _base_inputs, _all_connected, _fd_check, RDT
+    from test_batch_power_flow import RDT, _all_connected, _base_inputs, _fd_check, _pf
     monkeypatch.setenv("GPUSIM2GRID_DUMP_J", str(tmp_path))
     monkeypatch.setenv("GPUSIM2GRID_DUMP_J_MAX", "0")
     pf = _pf(ieee14_base_case["grid"], linear_solver="own_lu")
@@ -623,7 +665,7 @@ def test_mutated_reordering_alg_gets_its_own_order(monkeypatch):
     grid = _ieee118_outer(False)
     sn = grid.get_sn_mva()
 
-    def ca_(alg, solver):
+    def ca_(alg: ReorderingAlgorithmLike, solver: LinearSolverKindLike) -> ContingencyAnalysisGPU:
         ca = ContingencyAnalysisGPU(grid, precision=PREC, outer_loops=True, nb_iter=30, tol=1e-6 / sn,
                                     reordering_alg=alg, linear_solver=solver)
         ca.add_contingencies_by_branch_id([[0], [1], [2]])
@@ -718,8 +760,10 @@ def test_fused_solve_levels_give_the_same_residual(case118, residual_atol, monke
     for fuse in ("0", "1"):
         cfg = _cpp.OwnLuConfig()
         cfg.fuse = int(fuse)
-        r = _cpp.benchmark_cudss_batch_raw(n, indptr.tolist(), indices.tolist(), data.astype(float).tolist(), 40,
-                                           n_refactorize=1, ir_n_steps=1, linear_solver=_cpp.LinearSolver.OwnLu,
+        r = _cpp.benchmark_cudss_batch_raw(n, indptr.tolist(), indices.tolist(), data.astype(float).tolist(),
+                                           40,
+                                           n_refactorize=1, ir_n_steps=1,
+                                           linear_solver=_cpp.LinearSolver.OwnLu,
                                            own_lu_config=cfg)
         res[fuse] = r.max_rel_residual
     assert 0. < res["0"] < residual_atol

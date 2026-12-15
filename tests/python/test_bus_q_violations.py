@@ -15,13 +15,27 @@ grid-model bus id, gpusim2grid the solver one (like its voltage records), so
 the reference ids go through ``id_me_to_ac_solver``.
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import BoolArray, ComplexArray, IntArray, LSGrid, NDArray
+
+#: one reactive record: (solver bus, LOW_Q / HIGH_Q, q produced, summed capability)
+QRecord = tuple[int, int, float, float]
 
 pytestmark = requires_gpu
 
@@ -34,7 +48,7 @@ LOW_Q, HIGH_Q = 5, 6     # LimitViolationType
 
 
 # ------------------------------------------------------------------ grids
-def _solve(grid):
+def _solve(grid: LSGrid) -> NDArray[np.complex128]:
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
     grid.change_algorithm(AlgorithmType.NR_KLU)
     v0 = np.full(grid.total_bus(), grid.get_init_vm_pu() + 0j)
@@ -43,13 +57,13 @@ def _solve(grid):
     return v0
 
 
-def _tight_net(max_q_mvar):
+def _tight_net(max_q_mvar: float) -> pandapowerNet:
     """pandapower case14 with every generator's reactive range narrowed to
     +/- max_q_mvar (upstream's fixture): the buses they hold then ask for far
     more reactive power than they own. Limits influence nothing but the
     report."""
     pn = pytest.importorskip("pandapower.networks")
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -max_q_mvar
     net.gen["max_q_mvar"] = max_q_mvar
     net.ext_grid["min_q_mvar"] = -max_q_mvar
@@ -57,7 +71,7 @@ def _tight_net(max_q_mvar):
     return net
 
 
-def _case14_tight_q(max_q_mvar=5.):
+def _case14_tight_q(max_q_mvar: float = 5.) -> tuple[LSGrid, ComplexArray]:
     from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
@@ -66,7 +80,7 @@ def _case14_tight_q(max_q_mvar=5.):
     return grid, v0
 
 
-def _case14_default():
+def _case14_default() -> tuple[LSGrid, ComplexArray]:
     pn = pytest.importorskip("pandapower.networks")
     from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
@@ -76,7 +90,7 @@ def _case14_default():
     return grid, v0
 
 
-def _tight_spur_grid(max_q_mvar=5.):
+def _tight_spur_grid(max_q_mvar: float = 5.) -> tuple[LSGrid, ComplexArray, int]:
     """Tight case14 plus a radial spur bus (one line, one load): tripping the
     spur line islands exactly that bus. Returns (grid, v0, spur_line_id)."""
     pp = pytest.importorskip("pandapower")
@@ -95,7 +109,7 @@ def _tight_spur_grid(max_q_mvar=5.):
     return grid, v0, spur_line_id
 
 
-def _tight_voltage_control_grid(max_q_mvar=5.):
+def _tight_voltage_control_grid(max_q_mvar: float = 5.) -> tuple[LSGrid, ComplexArray]:
     """Tight case14 with a bordered VoltageControl group: a second generator
     co-located with gen 3 on bus 7, both regulating remote bus 9 -- the
     reactive output of those two is a solved unknown (Q_c), not part of the
@@ -117,7 +131,7 @@ def _tight_voltage_control_grid(max_q_mvar=5.):
     return grid, v0
 
 
-def _tight_svc_grid(max_q_mvar=5., b_max=0.05):
+def _tight_svc_grid(max_q_mvar: float = 5., b_max: float = 0.05) -> tuple[LSGrid, ComplexArray]:
     """Tight case14 with a voltage-mode SVC on bus 10 holding bus 9 (remote):
     its capability is a SUSCEPTANCE range, worth b * |V|^2 * sn_mva at the
     row's own voltage."""
@@ -136,7 +150,7 @@ def _tight_svc_grid(max_q_mvar=5., b_max=0.05):
 
 
 # ------------------------------------------------------------------ helpers
-def _ls_physical(computer):
+def _ls_physical(computer: Any) -> list[list[Any]]:
     """lightsim2grid's per-row physical report, whichever name the installed
     build has (compute_physical_violations, or PR #206's first
     compute_physical_violations)."""
@@ -145,67 +159,68 @@ def _ls_physical(computer):
     return computer.get_bus_q_violations()
 
 
-def _ls_physical_n(computer):
+def _ls_physical_n(computer: Any) -> list[Any]:
     if hasattr(computer, "get_physical_violations_n"):
         return computer.get_physical_violations_n()
     return computer.get_bus_q_violations_n()
 
 
-def _ls_enable(computer, tol):
+def _ls_enable(computer: Any, tol: float) -> None:
     if hasattr(computer, "compute_physical_violations"):
         computer.compute_physical_violations = True
         computer.physical_violation_tol_mva = tol
     else:   # PR #206's first naming
-        setattr(computer, "compute_bus_q_violations", True)
-        setattr(computer, "bus_q_violation_tol_mvar", tol)
+        computer.compute_bus_q_violations = True
+        computer.bus_q_violation_tol_mvar = tol
 
 
-def _me2s(grid):
+def _me2s(grid: LSGrid) -> IntArray:
     return np.asarray(grid.id_me_to_ac_solver(), dtype=int)
 
 
-def _is_bus_q(v):
+def _is_bus_q(v: Any) -> bool:
     # the reactive records only: a generator's PQ -> PV release records
     # (LOW_VOLTAGE_AT_MIN_Q / HIGH_VOLTAGE_AT_MAX_Q) share the report
     return int(v.violation_type) in (5, 6)   # LOW_Q, HIGH_Q
 
 
-def _ref_rows(rows, me2s):
+def _ref_rows(rows: Sequence[Sequence[Any]], me2s: IntArray) -> list[list[QRecord]]:
     """lightsim2grid records -> [(solver bus, type, value, limit)] per row."""
     return [[(int(me2s[v.element_id]), int(v.violation_type), float(v.value), float(v.limit))
              for v in row if _is_bus_q(v)] for row in rows]
 
 
-def _got_rows(rows):
+def _got_rows(rows: Sequence[Sequence[Any]]) -> list[list[QRecord]]:
     return [[(int(v.element_id), int(v.violation_type), float(v.value), float(v.limit))
              for v in row if _is_bus_q(v)] for row in rows]
 
 
-def _assert_ranked(rows):
+def _assert_ranked(rows: Sequence[Sequence[QRecord]]) -> None:
     """gpusim2grid's documented order: LOW_Q records, then HIGH_Q ones, each
     type sorted by |value - limit|, largest first."""
     for r, row in enumerate(rows):
         types = [x[1] for x in row]
         assert types == sorted(types), f"row {r}: types not grouped LOW_Q then HIGH_Q: {row}"
-        for x, y in zip(row, row[1:]):
+        for x, y in zip(row, row[1:], strict=False):
             if x[1] == y[1]:
                 assert abs(x[2] - x[3]) >= abs(y[2] - y[3]), f"row {r}: not most severe first: {row}"
 
 
-def _assert_same(ref, got, atol_mvar):
+def _assert_same(ref: Sequence[Sequence[QRecord]], got: Sequence[Sequence[QRecord]],
+                 atol_mvar: float) -> None:
     """Same records as lightsim2grid (which reports them in plan order; ours
     are ranked by type and severity, so compared as sets)."""
     assert len(ref) == len(got)
     _assert_ranked(got)
-    for r, (a, b) in enumerate(zip(ref, got)):
+    for r, (a, b) in enumerate(zip(ref, got, strict=False)):
         a, b = sorted(a), sorted(b)
         assert [x[:2] for x in a] == [x[:2] for x in b], f"row {r}: {a} vs {b}"
-        for x, y in zip(a, b):
+        for x, y in zip(a, b, strict=False):
             np.testing.assert_allclose(y[2], x[2], atol=atol_mvar, err_msg=f"row {r} value")
             np.testing.assert_allclose(y[3], x[3], atol=atol_mvar, err_msg=f"row {r} limit")
 
 
-def _mvar_atol(grid, solver_atol):
+def _mvar_atol(grid: LSGrid, solver_atol: float) -> float:
     # a voltage tolerance turns into a reactive-power one through sn_mva
     return 50. * float(grid.get_sn_mva()) * solver_atol
 
@@ -213,7 +228,7 @@ def _mvar_atol(grid, solver_atol):
 class _Ref:
     """lightsim2grid's ContingencyAnalysisCPP report, put back in the CALLER's
     contingency order (the C++ object keeps its own, ``my_defaults()``)."""
-    def __init__(self, ca, contingencies):
+    def __init__(self, ca: Any, contingencies: Sequence[Sequence[int]]) -> None:
         defaults = [sorted(int(x) for x in c) for c in ca.my_defaults()]
         order = [defaults.index(sorted(int(x) for x in c)) for c in contingencies]
         rows = _ls_physical(ca)
@@ -222,17 +237,18 @@ class _Ref:
         self.converged = np.asarray([conv[i] for i in order], dtype=bool)
         self.rows_n = _ls_physical_n(ca)
 
-    def get_physical_violations(self):
+    def get_physical_violations(self) -> list[list[Any]]:
         return self.rows
 
-    def get_physical_violations_n(self):
+    def get_physical_violations_n(self) -> list[Any]:
         return self.rows_n
 
-    def converged_mask(self):
+    def converged_mask(self) -> BoolArray:
         return self.converged
 
 
-def _ref_ca(grid, v0, contingencies, tol_mvar=0., handle_disconnected_grid=False):
+def _ref_ca(grid: LSGrid, v0: ComplexArray, contingencies: Sequence[Sequence[int]], tol_mvar: float = 0.,
+            handle_disconnected_grid: bool = False) -> _Ref:
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
     ca = ContingencyAnalysisCPP(grid)
     _ls_enable(ca, tol_mvar)
@@ -246,7 +262,8 @@ def _ref_ca(grid, v0, contingencies, tol_mvar=0., handle_disconnected_grid=False
     return _Ref(ca, contingencies)
 
 
-def _gpu_ca(grid, contingencies, tol_mvar=0., **kwargs):
+def _gpu_ca(grid: LSGrid, contingencies: list[list[int]], tol_mvar: float = 0.,
+            **kwargs: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, **kwargs)
     ca.physical_violation_tol_mva = tol_mvar
@@ -255,7 +272,7 @@ def _gpu_ca(grid, contingencies, tol_mvar=0., **kwargs):
     return ca
 
 
-def _all_n1(grid):
+def _all_n1(grid: LSGrid) -> list[list[int]]:
     return [[i] for i in range(len(grid.get_lines()) + len(grid.get_trafos()))]
 
 
@@ -376,7 +393,7 @@ def test_capacity_truncation(solver_atol):
     trunc = ca.get_physical_violations_truncated()
     ref_rows = _ref_rows(ref.get_physical_violations(), _me2s(grid))
     saw_truncation = False
-    for r, (a, b) in enumerate(zip(ref_rows, got)):
+    for r, (a, b) in enumerate(zip(ref_rows, got, strict=False)):
         # capacity 1 is per TYPE: the single most severe LOW_Q and HIGH_Q
         kept = []
         for vtype in (LOW_Q, HIGH_Q):
@@ -448,8 +465,8 @@ def test_voltage_control_grids_match(solver_atol, make):
     # there -- keep the rows both sides solved
     conv = np.asarray(ref.converged_mask(), dtype=bool)
     assert conv.sum() >= 4
-    ref_rows = [r for r, c in zip(ref_rows, conv) if c]
-    got_rows = [r for r, c in zip(got_rows, conv) if c]
+    ref_rows = [r for r, c in zip(ref_rows, conv, strict=False) if c]
+    got_rows = [r for r, c in zip(got_rows, conv, strict=False) if c]
     assert sum(len(r) for r in ref_rows) > 0
     _assert_same(ref_rows, got_rows, _mvar_atol(grid, solver_atol))
     _assert_same(_ref_rows([ref.get_physical_violations_n()], _me2s(grid)),
@@ -459,7 +476,7 @@ def test_voltage_control_grids_match(solver_atol, make):
 STORAGE_BUS, STORAGE_MAX_Q = 9, 0.5
 
 
-def _tight_storage_grid(max_q_mvar=5.):
+def _tight_storage_grid(max_q_mvar: float = 5.) -> tuple[LSGrid, ComplexArray]:
     """Tight case14 with a storage unit regulating its own bus 9 (a load bus,
     no generator): a PV bus like a local generator's, whose [min_q, max_q]
     joins that bus' capability as a fixed term (no row disconnects it)."""
@@ -489,8 +506,9 @@ def test_storage_unit_capability_matches(solver_atol):
     atol = _mvar_atol(grid, solver_atol)
     conv = np.asarray(ref.converged_mask(), dtype=bool)
     assert conv.sum() >= 4
-    ref_rows = [r for r, c in zip(_ref_rows(ref.get_physical_violations(), _me2s(grid)), conv) if c]
-    got_rows = [r for r, c in zip(_got_rows(gpu.get_physical_violations()), conv) if c]
+    ref_rows = [r for r, c in zip(_ref_rows(ref.get_physical_violations(), _me2s(grid)), conv,
+                                  strict=False) if c]
+    got_rows = [r for r, c in zip(_got_rows(gpu.get_physical_violations()), conv, strict=False) if c]
     _assert_same(ref_rows, got_rows, atol)
     ref_n = _ref_rows([ref.get_physical_violations_n()], _me2s(grid))
     _assert_same(ref_n, _got_rows([gpu.get_physical_violations_n()]), atol)
@@ -507,7 +525,7 @@ def test_tuple_mode_matches_bridge(solver_atol):
     BusQPlanData object) and the report equals the bridge path's."""
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid import _gpusim2grid as _cpp
-    from gpusim2grid._ls2g_utils import extract_grid_arrays, extract_branch_data
+    from gpusim2grid._ls2g_utils import extract_branch_data, extract_grid_arrays
     grid, _ = _case14_tight_q()
     ctgs = _all_n1(grid)[:6]
     ref = _gpu_ca(grid, ctgs)
@@ -535,8 +553,10 @@ def test_tuple_mode_matches_bridge(solver_atol):
         _assert_same(_got_rows(ref.get_physical_violations()), _got_rows(ca.get_physical_violations()),
                      _mvar_atol(grid, solver_atol))
     # a plan that does not fit the grid is refused
-    bad = list(arrays); bad[0] = np.array([10**6], dtype=np.int32)
-    bad[3] = np.array([0], dtype=np.int32); bad[1] = bad[2] = bad[4] = bad[5] = np.zeros(1)
+    bad = list(arrays)
+    bad[0] = np.array([10**6], dtype=np.int32)
+    bad[3] = np.array([0], dtype=np.int32)
+    bad[1] = bad[2] = bad[4] = bad[5] = np.zeros(1)
     bad[6] = np.array([0, 0], dtype=np.int32)
     with pytest.raises(RuntimeError):
         ca.set_bus_q_capability(tuple(bad))
@@ -545,8 +565,12 @@ def test_tuple_mode_matches_bridge(solver_atol):
 def test_enum_parity_with_lightsim2grid():
     ls = pytest.importorskip("lightsim2grid.lightsim2grid_cpp")
     from gpusim2grid.contingency_analysis import (
-        LimitViolationType, ViolationCategory, ViolationElementType, LimitViolation,
-        violation_category)
+        LimitViolation,
+        LimitViolationType,
+        ViolationCategory,
+        ViolationElementType,
+        violation_category,
+    )
     if not hasattr(ls, "ViolationCategory"):
         pytest.skip("this lightsim2grid build predates ViolationCategory")
     for name, member in ls.LimitViolationType.__members__.items():
@@ -565,7 +589,7 @@ def test_enum_parity_with_lightsim2grid():
 
 
 # ---------------------------------------------------------- scenario sweep
-def _elements(grid):
+def _elements(grid: LSGrid) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     load_p, load_q = grid.get_loads_res_full()[:2]
     return (np.asarray(load_p, dtype=np.float64), np.asarray(load_q, dtype=np.float64),
             np.asarray(grid.get_gen_target_p(), dtype=np.float64))
@@ -593,7 +617,7 @@ def test_scenario_sweep_matches_lightsim2grid(solver_atol):
     load_p, load_q, gen_p = _elements(grid)
     rep = lambda a, k=1.0: np.repeat((k * a)[None, :], n_rows, axis=0)   # noqa: E731
 
-    def ref_run(k_load):
+    def ref_run(k_load: float) -> tuple[list[list[QRecord]], list[list[QRecord]]]:
         ls = ScenarioSweepCPP(grid)
         _ls_enable(ls, 0.)
         ls.set_contingency_lines(lines_off)
@@ -660,12 +684,15 @@ def test_injection_sweep_matches_lightsim2grid(solver_atol):
     grid, v0 = _case14_tight_q()
     load_p, load_q, gen_p = _elements(grid)
     ks = [0.9, 1.0, 1.1, 50.0]   # the last one diverges on both sides
-    lp = np.stack([k * load_p for k in ks]); lq = np.stack([k * load_q for k in ks])
+    lp = np.stack([k * load_p for k in ks])
+    lq = np.stack([k * load_q for k in ks])
     gp = np.repeat(gen_p[None, :], len(ks), axis=0)
 
     ls = InjectionSweepCPP(grid)
     _ls_enable(ls, 0.)
-    ls.modify_load_p(lp); ls.modify_load_q(lq); ls.modify_gen_p(gp)
+    ls.modify_load_p(lp)
+    ls.modify_load_q(lq)
+    ls.modify_gen_p(gp)
     ls.compute(v0.copy(), MAX_IT, TOL)
     conv = np.asarray(ls.converged_mask(), dtype=bool)
     assert conv[:3].all() and not conv[3]
@@ -675,8 +702,8 @@ def test_injection_sweep_matches_lightsim2grid(solver_atol):
     sw.set_injections_from_elements(lp, lq, gp)
     sw.compute()
     got = sw.get_physical_violations()
-    assert got[3] == [] and sw.last_residuals()[3] > sw.solver.violation_tol \
-        if hasattr(sw.solver, "violation_tol") else got[3] == []
+    assert (got[3] == [] and sw.last_residuals()[3] > sw.solver.violation_tol  # pyright: ignore[reportAttributeAccessIssue]  # behind hasattr
+            if hasattr(sw.solver, "violation_tol") else got[3] == [])
     atol = _mvar_atol(grid, solver_atol)
     _assert_same(_ref_rows(_ls_physical(ls), _me2s(grid))[:3], _got_rows(got)[:3], atol)
     _assert_same(_ref_rows([_ls_physical_n(ls)], _me2s(grid)),

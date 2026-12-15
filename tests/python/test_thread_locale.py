@@ -14,12 +14,12 @@ Each check runs in a fresh interpreter: NVRTC compiles only once per process, an
 ``warmup()`` returns at once when it already ran.
 """
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
 import textwrap
-
-import pytest
 
 from conftest import requires_gpu
 

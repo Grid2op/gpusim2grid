@@ -319,7 +319,6 @@ def ieee14_cpu_n1_reference(ieee14_grid: LSGrid, ieee14_base_case: BaseCase) -> 
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
 
     grid = ieee14_grid
-    n_bus = ieee14_base_case["n_bus"]
     v_init = ieee14_base_case["v_init"]
     v_init_ca = 1. * v_init
 
@@ -368,7 +367,8 @@ def ieee14_solver_with_flows(ieee14_grid: LSGrid, ieee14_base_case: BaseCase) ->
     vn_kv = grid.get_bus_vn_kv().copy()
     sn_mva = grid.get_sn_mva()
 
-    cont_branch_ids: list[list[int]] = [[l] for l in range(n_lines)] + [[n_lines + t] for t in range(n_trafos)]
+    cont_branch_ids: list[list[int]] = [[br] for br in range(n_lines)] + [[n_lines + t] for t in
+    range(n_trafos)]
 
     solver = _ContingencyAnalysisSolver(
         d["Ybus"], d["v_init"].copy(), d["Sbus"],

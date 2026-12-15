@@ -16,10 +16,13 @@ and 'static' are tested for convergence on all three facades exactly like
 for how those restrictions were discovered empirically; this file follows the
 same approach rather than presuming one here.
 """
+
+from __future__ import annotations
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
 
 pytestmark = requires_gpu
 
@@ -69,7 +72,7 @@ class TestAcPfGpuPivotEpsilonAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         with pytest.raises(ValueError):
             AcPfGPU(grid_tuple, init_from_n_powerflow=False,
-                    pivot_epsilon_alg='not_a_real_alg')
+                    pivot_epsilon_alg='not_a_real_alg')  # pyright: ignore[reportArgumentType]  # deliberately wrong
 
 
 class TestContingencyAnalysisGpuPivotEpsilonAlg:
@@ -116,7 +119,7 @@ class TestContingencyAnalysisGpuPivotEpsilonAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         ca = ContingencyAnalysisGPU(grid_tuple, init_from_n_powerflow=False)
         with pytest.raises(ValueError):
-            ca.pivot_epsilon_alg = 'not_a_real_alg'
+            ca.pivot_epsilon_alg = 'not_a_real_alg'  # pyright: ignore[reportAttributeAccessIssue]  # deliberately wrong
 
 
 class TestInjectionSweepGpuPivotEpsilonAlg:
@@ -162,4 +165,4 @@ class TestInjectionSweepGpuPivotEpsilonAlg:
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         sweep = InjectionSweepGPU(grid_tuple, init_from_n_powerflow=False)
         with pytest.raises(ValueError):
-            sweep.pivot_epsilon_alg = 'not_a_real_alg'
+            sweep.pivot_epsilon_alg = 'not_a_real_alg'  # pyright: ignore[reportAttributeAccessIssue]  # deliberately wrong

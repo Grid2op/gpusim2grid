@@ -12,13 +12,23 @@ extension (distributed slack in the Jacobian). The reference is the solved
 The augmented path requires the C++ bridge (``have_ls2g_bridge``) since the
 NRLedger + J skeleton are read off the solved C++ grid.
 """
+
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid._typing import LSGrid
 
 pytestmark = requires_gpu
 
@@ -27,16 +37,16 @@ needs_bridge = pytest.mark.skipif(
     reason="augmented features need the lightsim2grid C++ bridge")
 
 
-def _solved_multislack_grid(extra_slack_bus=3):
+def _solved_multislack_grid(extra_slack_bus: int = 3) -> LSGrid:
     """case14 with a 2nd ext_grid → genuine distributed slack (N=2), ac-solved."""
     pp = pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         pp.create_ext_grid(net, bus=extra_slack_bus, vm_pu=1.0, va_degree=0.0,
                            slack_weight=1.0)
         net.ext_grid.loc[0, "slack_weight"] = 1.0
@@ -71,24 +81,25 @@ def test_acpf_gpu_single_slack_augmented_matches(ieee14_base_case, solver_atol):
     np.testing.assert_allclose(V_gpu, V_ref, atol=10 * solver_atol)
 
 
-_BIG_Q = 1.0e6
+_BIG_Q: float = 1.0e6
 
 
-def _solved_hvdc_droop_grid(b1=3, b2=9, p0=10.0, droop_mw_per_deg=5.0,
-                            lf1=0.01, lf2=0.02, r_ohm=0.0, nominal_v_kv=0.0):
+def _solved_hvdc_droop_grid(b1: int = 3, b2: int = 9, p0: float = 10.0, droop_mw_per_deg: float = 5.0,
+                            lf1: float = 0.01, lf2: float = 0.02, r_ohm: float = 0.0,
+                            nominal_v_kv: float = 0.0) -> LSGrid:
     """case14 with one droop-enabled HVDC line, ac-solved (mirrors the
     lightsim2grid HVDC test helper ``make_case14_hvdc``). ``r_ohm`` /
     ``nominal_v_kv`` (both 0 by default: a lossless dc line) give the line a
     resistive loss ``r_ohm * line_in^2 / nominal_v_kv^2``, quadratic in the
     flow -- what makes the droop Jacobian slope depend on the operating point."""
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
         if not hasattr(model, "init_hvdc_lines"):
             pytest.skip("this lightsim2grid build has no init_hvdc_lines")
@@ -175,7 +186,7 @@ def test_contingency_distributed_slack_converges(solver_atol):
     assert finite.size > 0 and np.all(finite < 1e3 * solver_atol)
 
 
-def _solve_with_fallback(model, nb_bus):
+def _solve_with_fallback(model: LSGrid, nb_bus: int) -> None:
     """Solve with NR_KLU; fall back to NRSing_SparseLU if a flat start diverges
     (NR_KLU can struggle to start an SVC from a flat profile)."""
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
@@ -194,13 +205,13 @@ def test_acpf_gpu_remote_gen_voltage_control_matches(solver_atol):
     """Remote-regulating generator (bordered VoltageControl): gen on bus 7
     regulating remote bus 9. The augmented J gains a q-column + voltage row."""
     from gpusim2grid import AcPfGPU
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
     from lightsim2grid.gridmodel import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
         if not hasattr(model, "set_gen_regulated_bus"):
             pytest.skip("this lightsim2grid build has no set_gen_regulated_bus")
@@ -216,7 +227,7 @@ def test_acpf_gpu_remote_gen_voltage_control_matches(solver_atol):
     np.testing.assert_allclose(ac.solve(), V_ref, atol=10 * solver_atol)
 
 
-def _solved_shared_bus_vc_grid():
+def _solved_shared_bus_vc_grid() -> LSGrid:
     """case14 + a 2nd controllable generator CO-LOCATED with gen 3 (bus 7),
     both regulating remote bus 9 -- a bordered VoltageControl group with N=2
     members sharing one vc_bus, ac-solved. Reproduces the structural collision
@@ -233,7 +244,7 @@ def _solved_shared_bus_vc_grid():
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         # co-locate a second controllable generator on bus 7 (same bus as gen 3)
         pp.create_gen(net, bus=7, p_mw=0.0, vm_pu=1.09, controllable=True,
                       min_q_mvar=-50., max_q_mvar=50.)
@@ -320,13 +331,13 @@ def test_contingency_voltage_control_shared_bus_converges(solver_atol):
 def test_acpf_gpu_svc_matches(solver_atol, slope_pu, reg_bus):
     """Voltage-mode SVC (a sloped SVC exercises the (v_row, q_col)=slope feature)."""
     from gpusim2grid import AcPfGPU
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
     from lightsim2grid.gridmodel import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
         if not hasattr(model, "init_svcs"):
             pytest.skip("this lightsim2grid build has no init_svcs")
@@ -373,7 +384,7 @@ def test_acpf_gpu_distributed_slack_matches(solver_atol):
 # ls2g_bridge.cpp.
 # =============================================================================
 
-def _n_slack_participants(grid):
+def _n_slack_participants(grid: LSGrid) -> int:
     return int(np.count_nonzero(np.asarray(grid.get_slack_weights_solver())))
 
 
@@ -410,14 +421,14 @@ def test_single_slack_mode_is_exact_for_a_non_distributed_slack(solver_atol):
     """With ONE participant the augmentation is block-triangular, so dropping
     it moves no other row: both modes give the same V, and dim_J differs by 1."""
     from gpusim2grid import AcPfGPU
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         grid = init_from_pandapower(net)
         grid.change_algorithm(AlgorithmType.NR_KLU)
         n_model = grid.get_bus_vn_kv().shape[0]
@@ -452,13 +463,13 @@ def test_single_slack_mode_keeps_voltage_control(solver_atol):
     """The bordered VoltageControl rows/columns survive
     use_distributed_slack=False (only the MultiSlack pair is removed)."""
     from gpusim2grid import AcPfGPU
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
     from lightsim2grid.gridmodel import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
         if not hasattr(model, "set_gen_regulated_bus"):
             pytest.skip("this lightsim2grid build has no set_gen_regulated_bus")
@@ -480,14 +491,14 @@ def test_single_slack_mode_keeps_voltage_control(solver_atol):
 def test_injection_sweep_single_slack_mode_matches(solver_atol):
     """Both slack modes agree scenario-by-scenario on a single-slack grid."""
     from gpusim2grid import InjectionSweepGPU
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         grid = init_from_pandapower(net)
         grid.change_algorithm(AlgorithmType.NR_KLU)
         n_model = grid.get_bus_vn_kv().shape[0]

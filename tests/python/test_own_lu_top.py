@@ -5,13 +5,20 @@
 """own_lu with its trailing block in shared memory (``GPUSIM2GRID_OWN_LU_TOP=1``,
 ``src/_cpp/fused_lu/``): what several solvers of one process share."""
 
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-from conftest import parity_tol, requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
 
 pytestmark = [
     requires_gpu,
@@ -20,14 +27,15 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def own_lu_top(monkeypatch):
+def own_lu_top(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
 
 
-def _n1(case):
+def _n1(case: str) -> ContingencyAnalysisGPU:
     """An N-1 analysis of a pandapower case on own_lu, not run yet."""
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ContingencyAnalysisGPU
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -71,9 +79,10 @@ def test_clear_solver_cache_gives_the_device_memory_back():
     sp = pytest.importorskip("scipy.sparse")
     import gpusim2grid
 
-    def solve(n, seed):
+    def solve(n: int, seed: int) -> None:
         rng = np.random.default_rng(seed)
-        A = sp.coo_matrix((np.ones(3 * n), (rng.integers(0, n, 3 * n), rng.integers(0, n, 3 * n))), shape=(n, n))
+        A = sp.coo_matrix((np.ones(3 * n), (rng.integers(0, n, 3 * n), rng.integers(0, n, 3 * n))),
+                          shape=(n, n))
         A = (A + A.T + sp.diags([40.] * n)).tocsr()
         A.sort_indices()
         cfg = _cpp.OwnLuConfig()
@@ -83,7 +92,7 @@ def test_clear_solver_cache_gives_the_device_memory_back():
                                            own_lu_config=cfg)
         assert r.n_nonfinite_slots == 0
 
-    def free_mb():
+    def free_mb() -> float:
         return torch.cuda.mem_get_info()[0] / 1e6
 
     solve(100, 0)

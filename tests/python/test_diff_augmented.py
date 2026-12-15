@@ -17,18 +17,29 @@ tolerances as the bare-system test in test_adjoint_solve.py::test_gradcheck.
 All tests require the lightsim2grid C++ bridge and a GPU; gradcheck is FP64
 only (FP32 finite differences are too noisy to validate the adjoint).
 """
+
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
 from test_augmented_features import (
+    _solve_with_fallback,
     _solved_hvdc_droop_grid,
     _solved_multislack_grid,
-    _solve_with_fallback,
 )
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+    from torch import Tensor
+
+    from gpusim2grid._typing import LSGrid
 
 pytestmark = requires_gpu
 
@@ -47,8 +58,9 @@ def _is_fp32() -> bool:
         return False
 
 
-def _gradcheck_grid(grid, max_iter=40, tol=1e-10, eps=1e-5, atol=1e-3, rtol=1e-2,
-                    nondet_tol=1e-6):
+def _gradcheck_grid(grid: LSGrid, max_iter: int = 40, tol: float = 1e-10, eps: float = 1e-5,
+                    atol: float = 1e-3,
+                    rtol: float = 1e-2, nondet_tol: float = 1e-6) -> bool:
     """gradcheck driver: Sbus (seeded from the grid's own solved state) -> V.real.sum().
 
     nondet_tol is not 0: gradcheck back-propagates twice through the same
@@ -63,7 +75,7 @@ def _gradcheck_grid(grid, max_iter=40, tol=1e-10, eps=1e-5, atol=1e-3, rtol=1e-2
     Sr = torch.tensor(Sbus0.real, dtype=torch.float64, device="cuda", requires_grad=True)
     Si = torch.tensor(Sbus0.imag, dtype=torch.float64, device="cuda", requires_grad=True)
 
-    def pf_fn(Sr, Si):
+    def pf_fn(Sr: Tensor, Si: Tensor) -> Tensor:
         V = solve_power_flow(Sr, Si, max_iter=max_iter, tol=tol, grid=grid)
         return V.real.sum()
 
@@ -71,16 +83,16 @@ def _gradcheck_grid(grid, max_iter=40, tol=1e-10, eps=1e-5, atol=1e-3, rtol=1e-2
                                     nondet_tol=nondet_tol)
 
 
-def _solved_remote_gen_grid():
+def _solved_remote_gen_grid() -> LSGrid:
     """case14 with generator 3 (bus 7) remotely regulating bus 9 (bordered
     VoltageControl), ac-solved (mirrors test_augmented_features.py)."""
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
     from lightsim2grid.gridmodel import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
         if not hasattr(model, "set_gen_regulated_bus"):
             pytest.skip("this lightsim2grid build has no set_gen_regulated_bus")
@@ -90,16 +102,16 @@ def _solved_remote_gen_grid():
     return model
 
 
-def _solved_svc_grid(slope_pu=0.02, reg_bus=9):
+def _solved_svc_grid(slope_pu: float = 0.02, reg_bus: int = 9) -> LSGrid:
     """case14 with a voltage-mode SVC on bus 10 regulating bus `reg_bus`,
     ac-solved (mirrors test_augmented_features.py)."""
-    pp = pytest.importorskip("pandapower")
+    pytest.importorskip("pandapower")
     import pandapower.networks as pn
     from lightsim2grid.gridmodel import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
         if not hasattr(model, "init_svcs"):
             pytest.skip("this lightsim2grid build has no init_svcs")
@@ -164,7 +176,7 @@ def test_hvdc_droop_resistive_loss_slope_is_exact():
     w_re = torch.as_tensor(rng.standard_normal(pf.n_bus), dtype=rdt, device=dev)
     w_im = torch.as_tensor(rng.standard_normal(pf.n_bus), dtype=rdt, device=dev)
 
-    def loss(V):
+    def loss(V: Tensor) -> Tensor:
         return (V.real * w_re + V.imag * w_im).sum()
 
     base = pf._load_p_base.cpu().numpy()
@@ -177,7 +189,8 @@ def test_hvdc_droop_resistive_loss_slope_is_exact():
         Ls = []
         for s in (1.0, -1.0):
             with torch.no_grad():
-                Ls.append(float(loss(pf(load_p=torch.as_tensor((base + s * h * d)[None, :], dtype=rdt, device=dev)))))
+                Ls.append(float(loss(pf(load_p=torch.as_tensor((base + s * h * d)[None, :], dtype=rdt,
+                                                               device=dev)))))
         fd = (Ls[0] - Ls[1]) / (2 * h)
         assert abs(an - fd) <= 1e-6 * max(abs(an), abs(fd)), (an, fd)
 

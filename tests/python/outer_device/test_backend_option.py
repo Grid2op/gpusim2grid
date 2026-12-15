@@ -15,10 +15,10 @@ from typing import Any
 
 import numpy as np
 import pytest
-from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 
 import gpusim2grid._gpusim2grid as _cpp
 
+from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 from conftest import parity_tol, requires_gpu
 
 pytestmark = [needs_outer_loops]

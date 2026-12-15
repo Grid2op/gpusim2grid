@@ -21,12 +21,20 @@ own ``ContingencyAnalysisCPP`` on the same grid.
 ever stopped importing the branch as half-open, the parity tests below would pass
 for the wrong reason.
 """
+
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import BoolArray, ComplexArray, FloatArray, NDArray
 
 pytestmark = requires_gpu
 
@@ -41,7 +49,7 @@ GEN_SLACK_ID = 29
 
 
 @pytest.fixture(scope="module")
-def half_open_case():
+def half_open_case() -> dict[str, Any]:
     """IEEE 118 from pypowsybl with one half-open line and one half-open trafo,
     imported into lightsim2grid with keep_half_open_lines=True and AC-solved.
 
@@ -50,12 +58,12 @@ def half_open_case():
     branch/bus counts.
     """
     import pypowsybl.network as ppn
-    from lightsim2grid.network import init_from_pypowsybl
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pypowsybl
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = ppn.create_ieee118()
+        net = ppn.create_ieee118()  # pyright: ignore[reportPrivateImportUsage]  # not in pypowsybl's __all__
         net.update_lines(id=LINE_ID, connected1=False)
         net.update_2_windings_transformers(id=TRAFO_ID, connected2=False)
         grid = init_from_pypowsybl(net, gen_slack_id=GEN_SLACK_ID,
@@ -120,7 +128,7 @@ def test_import_is_half_open(half_open_case):
     assert not np.isclose(trafo.yac_eff_11, trafo.yac_11)
 
 
-def _cpu_reference(c):
+def _cpu_reference(c: dict[str, Any]) -> tuple[ComplexArray, FloatArray, BoolArray]:
     """ContingencyAnalysisCPP N-1 on every branch: (V, flows_kA, solved_mask)."""
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
 
@@ -134,7 +142,9 @@ def _cpu_reference(c):
     return V_ref, flows_ref_ka, solved
 
 
-def _gpu_n1(c):
+def _gpu_n1(c: dict[str,
+                    Any]) -> tuple[ContingencyAnalysisGPU, ComplexArray, FloatArray, FloatArray,
+                                   NDArray[Any]]:
     from gpusim2grid import ContingencyAnalysisGPU
 
     n_br = c["n_branches"]
@@ -149,7 +159,7 @@ def _gpu_n1(c):
 
 
 @pytest.fixture(scope="module")
-def n1_results(half_open_case):
+def n1_results(half_open_case: dict[str, Any]) -> dict[str, Any]:
     V_ref, flows_ref_ka, solved = _cpu_reference(half_open_case)
     g, V_gpu, or_amps, ex_amps, residuals = _gpu_n1(half_open_case)
     me_to_solver = np.asarray(half_open_case["grid"].id_me_to_ac_solver())
@@ -247,8 +257,8 @@ def test_base_case_flows_cpu_helper_on_half_open_branches(half_open_case):
     bus' amp base, and every other branch unchanged. Before the guard, numpy
     read ``V[-1]`` / ``bus_vn_kv[-1]`` (the last bus) and reported a wrong,
     limit-violating, current on the live side of every half-open branch."""
-    from gpusim2grid.acpf_nr._branch_flows import compute_branch_flows_cpu
     from gpusim2grid._ls2g_utils import extract_branch_data
+    from gpusim2grid.acpf_nr._branch_flows import compute_branch_flows_cpu
 
     c = half_open_case
     grid = c["grid"]

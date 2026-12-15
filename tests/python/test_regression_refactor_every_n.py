@@ -20,10 +20,21 @@ Expected refactorize counts for n_chunks chunks and nb_iter iterations per chunk
                = floor((n_chunks*nb_iter - 1) / N)
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal, overload
+
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import BatchTimings
+    from gpusim2grid._typing import LSGrid, NDArray
+    from gpusim2grid.enums import StrategyLike
+    Run3 = tuple[NDArray[Any], NDArray[Any], BatchTimings]
+    Run4 = tuple[NDArray[Any], NDArray[Any], BatchTimings, NDArray[Any]]
 
 pytestmark = requires_gpu
 
@@ -36,9 +47,24 @@ _NB_ITER    = 10
 # Helper: run contingency analysis with a given strategy + optional refactor_period
 # =============================================================================
 
-def _run(ieee14_base_case, ieee14_grid, branch_ids_per_ctg,
-         strategy, refactor_period=1, batch_size=_BATCH_SIZE, nb_iter=_NB_ITER,
-         compute_flows=False):
+@overload
+def _run(ieee14_base_case: dict[str, Any], ieee14_grid: LSGrid, branch_ids_per_ctg: list[list[int]],
+         strategy: StrategyLike, refactor_period: int = 1, batch_size: int = _BATCH_SIZE,
+         nb_iter: int = _NB_ITER, *,
+         compute_flows: Literal[False] = False) -> Run3: ...
+
+
+@overload
+def _run(ieee14_base_case: dict[str, Any], ieee14_grid: LSGrid, branch_ids_per_ctg: list[list[int]],
+         strategy: StrategyLike, refactor_period: int = 1, batch_size: int = _BATCH_SIZE,
+         nb_iter: int = _NB_ITER, *,
+         compute_flows: Literal[True]) -> Run4: ...
+
+
+def _run(ieee14_base_case: dict[str, Any], ieee14_grid: LSGrid, branch_ids_per_ctg: list[list[int]],
+         strategy: StrategyLike, refactor_period: int = 1, batch_size: int = _BATCH_SIZE,
+         nb_iter: int = _NB_ITER,
+         compute_flows: bool = False) -> Run3 | Run4:
     """Run GPU contingency analysis and return (V_2d, residuals, timings[, or_amps])."""
     from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
 
@@ -82,7 +108,7 @@ def _run(ieee14_base_case, ieee14_grid, branch_ids_per_ctg,
     return V_2d, residuals, timings
 
 
-def _expected_n_refactorize(n_chunks, nb_iter, period):
+def _expected_n_refactorize(n_chunks: int, nb_iter: int, period: int) -> int:
     """Number of REFACTORIZE calls for DirectRefactorEveryN.
 
     call 0 → FACTOR; calls k in [1, n_chunks*nb_iter) with k%period==0 → REFACTORIZE.
@@ -92,7 +118,7 @@ def _expected_n_refactorize(n_chunks, nb_iter, period):
 
 
 @pytest.fixture(scope="module")
-def n1_branch_ids(ieee14_grid):
+def n1_branch_ids(ieee14_grid: LSGrid) -> list[list[int]]:
     """12 single-branch N-1 contingencies (first 12 lines of IEEE 14-bus)."""
     n_lines = len(ieee14_grid.get_lines())
     return [[i] for i in range(min(12, n_lines))]

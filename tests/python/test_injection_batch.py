@@ -14,10 +14,21 @@ runs them through the new acpf_nr_gpu_injection entry point, and validates:
 
 The strategy is fixed to DirectRefactorEvery in C++ for this phase.
 """
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, compute_pq_mismatch
+from conftest import compute_pq_mismatch, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import BatchTimings
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+    from gpusim2grid.injection_sweep import _InjectionSweepSolver
 
 
 pytestmark = requires_gpu
@@ -28,7 +39,8 @@ _VOLTAGE_ATOL    = 5e-4   # |V_gpu| vs lightsim2grid reference
 _BASE_VOLTAGE_TOL = 5e-5  # tighter for the unit-scale scenario
 
 
-def _build_scenarios(ieee14_base_case, scales):
+def _build_scenarios(ieee14_base_case: dict[str, Any],
+                     scales: Sequence[float]) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
     """Return (p_mw, q_mvar) arrays of shape (n_scen, n_bus) in MW / MVAr."""
     d = ieee14_base_case
     sn_mva = d["grid"].get_sn_mva()
@@ -48,7 +60,8 @@ def _build_scenarios(ieee14_base_case, scales):
     return p_mw, q_mvar, sn_mva
 
 
-def _lightsim_reference(ieee14_grid, ieee14_base_case, scales):
+def _lightsim_reference(ieee14_grid: LSGrid, ieee14_base_case: dict[str, Any],
+                        scales: Sequence[float]) -> ComplexArray:
     """Per-scenario AC PF voltages — CPU reference solved hand-rolled in NumPy.
 
     lightsim2grid's ac_pf doesn't expose a per-unit-Sbus override on the
@@ -106,15 +119,15 @@ def _lightsim_reference(ieee14_grid, ieee14_base_case, scales):
     return V_ref
 
 
-def _run_injection_gpu(ieee14_base_case, p_mw, q_mvar, sn_mva,
-                       batch_size, nb_iter=10, strategy=None,
-                       refactor_period=1):
+def _run_injection_gpu(ieee14_base_case: dict[str, Any], p_mw: NDArray[np.float64],
+                       q_mvar: NDArray[np.float64], sn_mva: float,
+                       batch_size: int, nb_iter: int = 10, strategy: Any = None,
+                       refactor_period: int = 1) -> tuple[ComplexArray, NDArray[Any], BatchTimings]:
     from gpusim2grid._gpusim2grid import (
         acpf_nr_gpu_injection,
-        ContingencySolverType,
     )
     d = ieee14_base_case
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     if strategy is not None:
         kwargs["strategy_type"]   = strategy
         kwargs["refactor_period"] = refactor_period
@@ -215,7 +228,7 @@ class TestInjectionStrategies:
     (or, for DirectBaseCaseFactors, a relaxed tolerance reflecting the
     base-case-Jacobian approximation)."""
 
-    def _scenarios(self, d):
+    def _scenarios(self, d: dict[str, Any]) -> list[float]:
         # Smaller perturbation than the correctness test — DirectBaseCaseFactors
         # uses base-case factors, so very-different operating points stress it.
         return [0.9, 0.95, 1.0, 1.05, 1.1]
@@ -350,8 +363,8 @@ class TestInjectionSweepFacade:
 
     def test_facade_enum_strategy(self, ieee14_base_case):
         """Passing the raw ContingencySolverType enum value must also work."""
-        from gpusim2grid.injection_sweep import acpf_nr_gpu_injection
         from gpusim2grid._gpusim2grid import ContingencySolverType
+        from gpusim2grid.injection_sweep import acpf_nr_gpu_injection
 
         scales = [0.9, 1.0, 1.1]
         p_mw, q_mvar, sn_mva = _build_scenarios(ieee14_base_case, scales)
@@ -380,7 +393,7 @@ class TestInjectionSweepFacade:
                 d["slack"], d["slack_weights"], d["pv"], d["pq"],
                 p_mw, q_mvar, sn_mva,
                 batch_size=1, nb_iter=4,
-                strategy='not_a_real_strategy',
+                strategy='not_a_real_strategy',  # pyright: ignore[reportArgumentType]  # deliberately wrong
             )
 
     def test_facade_matches_raw_binding(self, ieee14_base_case):
@@ -388,8 +401,10 @@ class TestInjectionSweepFacade:
         bit-identically (same C++ entry point, same args, deterministic in FP32
         within reproducibility tolerance, identical in FP64)."""
         from gpusim2grid._gpusim2grid import (
-            acpf_nr_gpu_injection as raw_call,
             ContingencySolverType,
+        )
+        from gpusim2grid._gpusim2grid import (
+            acpf_nr_gpu_injection as raw_call,
         )
         from gpusim2grid.injection_sweep import acpf_nr_gpu_injection as facade
 
@@ -434,7 +449,8 @@ class TestInjectionSweepFacade:
 # ---------------------------------------------------------------------------
 
 class TestInjectionSweepSolver:
-    def _make_solver(self, ieee14_base_case, batch_size=5, nb_iter=10):
+    def _make_solver(self, ieee14_base_case: dict[str, Any], batch_size: int = 5,
+                     nb_iter: int = 10) -> _InjectionSweepSolver:
         from gpusim2grid.injection_sweep import _InjectionSweepSolver
         d = ieee14_base_case
         return _InjectionSweepSolver(
@@ -541,5 +557,5 @@ class TestInjectionSweepSolver:
 
     def test_run_before_set_injections_raises(self, ieee14_base_case):
         solver = self._make_solver(ieee14_base_case)
-        with pytest.raises(Exception):
+        with pytest.raises(Exception):  # noqa: B017  # the binding's C++ exception, whichever type pybind maps it to
             solver.run()

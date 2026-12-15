@@ -13,13 +13,24 @@ These exercise the bridge path (the masking metadata — angle reference, contro
 buses, per-bus identity rows — is read off the solved C++ grid). A radial spur bus
 is added so a single line trip cleanly islands it.
 """
+
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
+    from gpusim2grid._typing import ComplexArray, LSGrid
 
 pytestmark = requires_gpu
 
@@ -28,7 +39,7 @@ needs_bridge = pytest.mark.skipif(
     reason="handle_disconnected_grid parity needs the lightsim2grid C++ bridge")
 
 
-def _solved_spur_grid(distributed_slack=False):
+def _solved_spur_grid(distributed_slack: bool = False) -> tuple[LSGrid, int, int, int]:
     """case14 + a radial spur bus (one line, one load); ac-solved with NR_KLU.
 
     Returns (grid, n_bus_model, spur_line_id, spur_bus_id). Tripping the spur
@@ -39,12 +50,12 @@ def _solved_spur_grid(distributed_slack=False):
     """
     pp = pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         spur_bus = pp.create_bus(net, vn_kv=float(net.bus.vn_kv.iloc[0]))
         pp.create_line_from_parameters(
             net, from_bus=0, to_bus=spur_bus, length_km=1.0,
@@ -67,7 +78,7 @@ def _solved_spur_grid(distributed_slack=False):
     return grid, n_bus, spur_line_id, spur_bus
 
 
-def _ls2g_masked_reference(grid, n_bus, spur_line_id):
+def _ls2g_masked_reference(grid: LSGrid, n_bus: int, spur_line_id: int) -> ComplexArray:
     """lightsim2grid's own handle_disconnected_grid solve (masked buses → 0)."""
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
 
@@ -78,7 +89,7 @@ def _ls2g_masked_reference(grid, n_bus, spur_line_id):
     return np.asarray(ca.get_voltages())[0]
 
 
-def _gpu_masked(grid, n_bus, spur_line_id, **kwargs):
+def _gpu_masked(grid: LSGrid, n_bus: int, spur_line_id: int, **kwargs: Any) -> tuple[ComplexArray, float]:
     from gpusim2grid import ContingencyAnalysisGPU
 
     g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True,
@@ -114,19 +125,19 @@ def test_largest_component_matches_ls2g(distributed_slack, solver_atol):
     np.testing.assert_allclose(V_gpu[main], V_ref[main], atol=10 * solver_atol)
 
 
-def _solved_spur_primary_slack_grid():
+def _solved_spur_primary_slack_grid() -> tuple[LSGrid, int, int, int]:
     """case14 whose PRIMARY (reference) slack sits on a radial spur, plus a 2nd
     distributed slack on a central bus. The default reference (the spur) is
     stranded by the spur-line trip; a contingency-aware reference choice (the
     central slack) is not. Returns (grid, n_bus, n_ctg, spur_line_id)."""
     pp = pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         net.ext_grid = net.ext_grid.iloc[0:0]               # drop the original slack
         spur = pp.create_bus(net, vn_kv=float(net.bus.vn_kv.iloc[0]))
         pp.create_line_from_parameters(
@@ -157,7 +168,7 @@ def test_optimize_reference_slack_reduces_skips():
     grid, n_bus, n_ctg, _ = _solved_spur_primary_slack_grid()
     cont = [[c] for c in range(n_ctg)]
 
-    def n_skips():
+    def n_skips() -> int:
         # the grid's own reference (the facades pick one themselves by default,
         # see test_automatic_reference_slack below)
         g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True, reference_slack="grid",
@@ -174,7 +185,8 @@ def test_optimize_reference_slack_reduces_skips():
     assert skips_optimized < skips_default
 
 
-def _gpu_ca_spur(grid, cont, **kw):
+def _gpu_ca_spur(grid: LSGrid, cont: list[list[int]],
+                 **kw: Any) -> tuple[ContingencyAnalysisGPU, ComplexArray]:
     from gpusim2grid import ContingencyAnalysisGPU
     g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True, precision=None,
                                nb_iter=12, tol_base=1e-10, **kw)
@@ -196,7 +208,6 @@ def test_automatic_reference_slack(solver_atol, path):
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
     grid, n_bus, n_ctg, spur_line = _solved_spur_primary_slack_grid()
     cont = [[c] for c in range(n_ctg)]
-    V0 = grid.get_V_solver() if hasattr(grid, "get_V_solver") else None
 
     if path == "contingency_analysis":
         g_auto, V_auto = _gpu_ca_spur(grid, cont)
@@ -205,7 +216,7 @@ def test_automatic_reference_slack(solver_atol, path):
     else:
         from gpusim2grid import ScenarioSweepGPU
 
-        def ss(**kw):
+        def ss(**kw: Any) -> tuple[ScenarioSweepGPU, ComplexArray]:
             sw = ScenarioSweepGPU(grid, handle_disconnected_grid=True, nb_iter=12,
                                   tol_base=1e-10, precision=None, **kw)
             S = grid.get_Sbus_solver()
@@ -313,7 +324,7 @@ def test_flag_off_skips_the_contingency():
     assert np.all(np.isnan(V))
 
 
-def _solved_double_spur_grid():
+def _solved_double_spur_grid() -> tuple[LSGrid, int, tuple[int, int], int]:
     """case14 + a radial spur bus fed by TWO identical parallel lines (a double
     circuit) and one load; ac-solved with NR_KLU.
 
@@ -322,12 +333,12 @@ def _solved_double_spur_grid():
     """
     pp = pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         spur_bus = pp.create_bus(net, vn_kv=float(net.bus.vn_kv.iloc[0]))
         for _ in range(2):
             pp.create_line_from_parameters(
@@ -353,8 +364,9 @@ def test_double_circuit_n2_islands_the_spur(solver_atol):
     the SUMMED Ybus patch (each circuit's own delta leaves the shared entry
     non-zero), which the connectivity check must account for -- otherwise the
     spur bus is left live on a singular system instead of being masked."""
-    from gpusim2grid import ContingencyAnalysisGPU
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
+    from gpusim2grid import ContingencyAnalysisGPU
 
     grid, n_bus, (line_a, line_b), spur_bus = _solved_double_spur_grid()
     ctg = [[line_a], [line_b], [line_a, line_b]]

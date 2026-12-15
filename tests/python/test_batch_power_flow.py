@@ -13,14 +13,27 @@ torch.autograd.gradcheck plus explicit central differences on a scalar loss
 system built lazily on the first backward and only refactorized afterwards) is
 asserted on the session counters.
 """
+from __future__ import annotations
+
 import warnings
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
 
 from conftest import requires_gpu
-from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
 from test_handle_disconnected_grid import _solved_spur_grid
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+    from torch import Tensor
+
+    from gpusim2grid._typing import LSGrid
+    from gpusim2grid.differentiable import BatchPowerFlow
 
 pytestmark = requires_gpu
 
@@ -31,19 +44,20 @@ needs_bridge = pytest.mark.skipif(
 fp64_only = pytest.mark.skipif(
     bool(is_fp32), reason="finite-difference gradient checks need the FP64 build")
 
-NB_ITER = 12
-TOL = 1e-10
+NB_ITER: int = 12
+TOL: float = 1e-10
 RDT = torch.float32 if is_fp32 else torch.float64
 
 
-def _pf(grid, **kw):
+def _pf(grid: LSGrid, **kw: Any) -> BatchPowerFlow:
     from gpusim2grid.differentiable import BatchPowerFlow
     kw.setdefault("nb_iter", NB_ITER)
     kw.setdefault("tol_base", TOL)
     return BatchPowerFlow.from_lsgrid(grid, **kw)
 
 
-def _base_inputs(pf, n_scen, scales=None):
+def _base_inputs(pf: BatchPowerFlow, n_scen: int,
+                 scales: Iterable[float] | None = None) -> tuple[Tensor, Tensor, Tensor]:
     scales = np.ones(n_scen) if scales is None else np.asarray(scales, dtype=np.float64)
     s = torch.tensor(scales, dtype=RDT, device="cuda")[:, None]
     load_p = (pf._load_p_base[None, :] * s).clone()
@@ -52,24 +66,27 @@ def _base_inputs(pf, n_scen, scales=None):
     return load_p, load_q, gen_p
 
 
-def _all_connected(pf, n_scen):
+def _all_connected(pf: BatchPowerFlow, n_scen: int) -> tuple[Tensor, Tensor]:
     return (torch.ones(n_scen, pf.n_line, dtype=torch.bool, device="cuda"),
             torch.ones(n_scen, pf.n_trafo, dtype=torch.bool, device="cuda"))
 
 
-def _central_diff(f, x, idx, eps=1e-6):
-    xp = x.detach().clone(); xp[idx] += eps
-    xm = x.detach().clone(); xm[idx] -= eps
+def _central_diff(f: Callable[[Tensor], float], x: Tensor, idx: Any, eps: float = 1e-6) -> float:
+    xp = x.detach().clone()
+    xp[idx] += eps
+    xm = x.detach().clone()
+    xm[idx] -= eps
     return (f(xp) - f(xm)) / (2 * eps)
 
 
-def _fd_check(pf, load_p, load_q, gen_p, gen_v, line_status, coords, tol=1e-4,
-              gen_status=None):
+def _fd_check(pf: BatchPowerFlow, load_p: Tensor | None, load_q: Tensor | None, gen_p: Tensor | None,
+              gen_v: Tensor | None, line_status: Tensor | None, coords: Iterable[tuple[str, Any]],
+              tol: float = 1e-4, gen_status: Tensor | None = None) -> dict[str, Tensor]:
     """Central differences of a weighted |V|^2 loss vs the analytic gradient."""
     n_bus = pf.n_bus
     w = torch.linspace(0.5, 1.5, n_bus, dtype=RDT, device="cuda")
 
-    def loss_of(lp, lq, gp, gv):
+    def loss_of(lp: Tensor | None, lq: Tensor | None, gp: Tensor | None, gv: Tensor | None) -> Tensor:
         V = pf(load_p=lp, load_q=lq, gen_p=gp, gen_v=gv, line_status=line_status,
                gen_status=gen_status)
         valid = torch.isfinite(V.real)
@@ -81,13 +98,15 @@ def _fd_check(pf, load_p, load_q, gen_p, gen_v, line_status, coords, tol=1e-4,
     args = {k: grads.get(k) for k in ins}
     loss_of(args["load_p"], args["load_q"], args["gen_p"], args["gen_v"]).backward()
     for name, idx in coords:
-        def f(x, name=name):
+        def f(x: Tensor, name: str = name) -> float:
             a = {k: (v.detach() if v is not None else None) for k, v in args.items()}
             a[name] = x
             with torch.no_grad():
                 return loss_of(a["load_p"], a["load_q"], a["gen_p"], a["gen_v"]).item()
         fd = _central_diff(f, grads[name], idx)
-        an = grads[name].grad[idx].item()
+        grad = grads[name].grad
+        assert grad is not None
+        an = grad[idx].item()
         assert abs(an - fd) <= tol * max(1.0, abs(fd)), (name, idx, an, fd)
     return grads
 
@@ -186,7 +205,7 @@ class TestReuse:
         line_status[1, 3] = False
 
         # forward only: the driver is built, nothing adjoint-related exists
-        V = pf(load_p=load_p, gen_p=gen_p, line_status=line_status, trafo_status=trafo_status)
+        _ = pf(load_p=load_p, gen_p=gen_p, line_status=line_status, trafo_status=trafo_status)
         t = pf.timings
         assert pf.sweep.driver_build_counter == 1 and pf.sweep.source_build_counter == 1
         assert t.t_analysis_ms > 0 and t.n_refactorize == NB_ITER - 1
@@ -294,6 +313,7 @@ class TestAdjointPrimitives:
         """Row 0 (base injections, no trip) of the kept batched J must equal the
         single-system converged J of AcPfNrSession on the same augmented ledger."""
         from scipy.sparse import csr_matrix
+
         from gpusim2grid._gpusim2grid import _make_acpf_session_from_lsgrid
         grid = ieee14_base_case["grid"]
         pf = _pf(grid)
@@ -344,7 +364,7 @@ class TestAdjointPrimitives:
         rhs_clean = np.nan_to_num(rhs)
         for slot, r in enumerate(a2o):
             J = csr_matrix((J_all[slot], inner, outer), shape=(dim_J, dim_J))
-            expected = spsolve(J.T.tocsr(), rhs_clean[r])
+            expected = cast("np.ndarray[Any, Any]", spsolve(J.T.tocsr(), rhs_clean[r]))   # a dense rhs: dense
             np.testing.assert_allclose(lam[r], expected, atol=1e-8, rtol=1e-8)
         assert np.all(lam[2] == 0.0)                     # dropped row
 
@@ -443,11 +463,11 @@ class TestGradients:
         gen_v[2, 2] = 1.0
         inputs = tuple(x.clone().requires_grad_(True) for x in (load_p, load_q, gen_p, gen_v))
 
-        def f_real(lp, lq, gp, gv):
+        def f_real(lp: Tensor, lq: Tensor, gp: Tensor, gv: Tensor) -> Tensor:
             return pf(load_p=lp, load_q=lq, gen_p=gp, gen_v=gv,
                       line_status=line_status, trafo_status=trafo_status).real.sum()
 
-        def f_abs(lp, lq, gp, gv):
+        def f_abs(lp: Tensor, lq: Tensor, gp: Tensor, gv: Tensor) -> Tensor:
             return pf(load_p=lp, load_q=lq, gen_p=gp, gen_v=gv,
                       line_status=line_status, trafo_status=trafo_status).abs().sum()
 
@@ -467,7 +487,7 @@ class TestGradients:
         lp = load_p.clone().requires_grad_(True)
         gp = gen_p.clone().requires_grad_(True)
 
-        def f(lp, gp):
+        def f(lp: Tensor, gp: Tensor) -> Tensor:
             V = pf(load_p=lp, gen_p=gp, line_status=line_status)
             valid = torch.isfinite(V.real)
             return torch.where(valid, V, torch.zeros_like(V)).real.sum()
@@ -476,10 +496,11 @@ class TestGradients:
                                         nondet_tol=1e-7)
         # the islanded row gets exactly zero gradient
         f(lp, gp).backward()
+        assert lp.grad is not None and gp.grad is not None
         assert torch.all(lp.grad[1] == 0) and torch.all(gp.grad[1] == 0)
         assert torch.any(lp.grad[0] != 0) and torch.any(lp.grad[2] != 0)
 
-    def _fd_check(self, *args, **kwargs):
+    def _fd_check(self, *args: Any, **kwargs: Any) -> dict[str, Tensor]:
         return _fd_check(*args, **kwargs)
 
 
@@ -498,8 +519,8 @@ class TestGradients:
                   ("gen_v", (1, 1)), ("gen_v", (2, 2)), ("gen_v", (2, 4)),
                   ("gen_v", (1, 3))]      # NaN entry -> gradient must be 0
         grads = self._fd_check(pf, load_p, load_q, gen_p, gen_v, line_status, coords)
-        assert grads["gen_v"].grad[1, 3] == 0.0
-        assert torch.all(grads["gen_v"].grad[0] != 0)
+        assert nn(grads["gen_v"].grad)[1, 3] == 0.0
+        assert torch.all(nn(grads["gen_v"].grad)[0] != 0)
 
     @needs_bridge
     def test_central_differences_hvdc_droop_and_remote_vc(self):
@@ -522,11 +543,11 @@ class TestGradients:
         generators on the same bus report the same (bus) gradient."""
         pp = pytest.importorskip("pandapower")
         import pandapower.networks as pn
-        from lightsim2grid.network import init_from_pandapower
         from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+        from lightsim2grid.network import init_from_pandapower
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            net = pn.case14()
+            net = cast("pandapowerNet", pn.case14())
             pp.create_gen(net, bus=int(net.gen.bus.iloc[1]), p_mw=5.0,
                           vm_pu=float(net.gen.vm_pu.iloc[1]))      # gen 4: co-located with gen 1
             pp.runpp(net)
@@ -562,7 +583,7 @@ class TestGradients:
         """Row 0 (no trip): the batched Sbus gradient equals the single-system
         PowerFlowFunction one on the same augmented system."""
         from gpusim2grid.differentiable import solve_power_flow
-        grid = ieee14_base_case["grid"]
+        grid: LSGrid = ieee14_base_case["grid"]
         pf = _pf(grid, nb_iter=15)
         n = 2
         load_p, load_q, gen_p = _base_inputs(pf, n, [1.0, 1.1])
@@ -580,6 +601,9 @@ class TestGradients:
         V1 = solve_power_flow(Sr, Si, max_iter=30, tol=1e-10, grid=grid)
         V1.real.sum().backward()
         el = pf.sweep._elements
+        assert el is not None and el.load_bus is not None
+        assert Sr.grad is not None and Si.grad is not None
+        assert lp.grad is not None and lq.grad is not None
         load_bus = el.load_bus[el.load_sel]
         expected_lp = -Sr.grad[load_bus] / el.sn_mva
         expected_lq = -Si.grad[load_bus] / el.sn_mva
@@ -593,17 +617,17 @@ class TestGradients:
 # must reset the session (same inputs -> same answer, whatever ran before).
 # ---------------------------------------------------------------------------
 
-def _two_gen_case14():
+def _two_gen_case14() -> tuple[LSGrid, list[int]]:
     """case14 with a 2nd generator on the bus of pp gen 2 (bus 5): the bus stays
     PV while one of the two is off and turns PQ when both are. Returns
     (solved grid, [gen ids on bus 5])."""
     pp = pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         pp.create_gen(net, bus=5, p_mw=10.0, vm_pu=float(net.gen.vm_pu.iloc[2]),
                       controllable=True, min_q_mvar=-50., max_q_mvar=50.)
         grid = init_from_pandapower(net)
@@ -619,7 +643,8 @@ def _two_gen_case14():
 
 class TestCallToCallState:
 
-    def _loss_grad(self, pf, load_p, load_q, gen_p, **kw):
+    def _loss_grad(self, pf: BatchPowerFlow, load_p: Tensor, load_q: Tensor, gen_p: Tensor,
+                   **kw: Any) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor | None]:
         lp = load_p.clone().requires_grad_(True)
         lq = load_q.clone().requires_grad_(True)
         gp = gen_p.clone().requires_grad_(True)
@@ -667,7 +692,7 @@ class TestCallToCallState:
         # 6. gradients after the reset match a session that never saw a trip
         out = self._loss_grad(pf, load_p, load_q, gen_p)
         exp = self._loss_grad(ref, load_p, load_q, gen_p)
-        for a, b in zip(out, exp):
+        for a, b in zip(out, exp, strict=False):
             torch.testing.assert_close(a, b, atol=10 * solver_atol, rtol=1e-6)
 
         # 7. a new row count without status after trips (the session would
@@ -715,7 +740,7 @@ class TestCallToCallState:
 
         out = self._loss_grad(pf, load_p, load_q, gen_p)
         exp = self._loss_grad(ref, load_p, load_q, gen_p)
-        for a, b in zip(out, exp):
+        for a, b in zip(out, exp, strict=False):
             torch.testing.assert_close(a, b, atol=10 * solver_atol, rtol=1e-6)
 
         # new row count, no gen_status, after a masked call
@@ -774,7 +799,7 @@ class TestCallToCallState:
         ls5, ts5 = _all_connected(pf, 5)
         ls5[4, 6] = False
 
-        def boom(*args, **kwargs):
+        def boom(*args: Any, **kwargs: Any) -> NoReturn:
             raise RuntimeError("injected failure")
         with monkeypatch.context() as m:
             m.setattr(pf.sweep, "set_topology", boom)
@@ -884,11 +909,11 @@ class TestGenStatus:
                   ("gen_v", (2, 1)), ("gen_v", (2, 4))]
         grads = _fd_check(pf, load_p, load_q, gen_p, gen_v, line_status, coords,
                           gen_status=gs)
-        assert grads["gen_p"].grad[0, 1] == 0.0 and grads["gen_v"].grad[0, 1] == 0.0
-        assert torch.all(grads["gen_p"].grad[2, [2, 3]] == 0)
-        assert torch.all(grads["gen_v"].grad[2, [2, 3]] == 0)
-        assert grads["load_q"].grad[0, l1] != 0.0          # released: Q equation live
-        assert grads["gen_v"].grad[1, 1] != 0.0
+        assert nn(grads["gen_p"].grad)[0, 1] == 0.0 and nn(grads["gen_v"].grad)[0, 1] == 0.0
+        assert torch.all(nn(grads["gen_p"].grad)[2, [2, 3]] == 0)
+        assert torch.all(nn(grads["gen_v"].grad)[2, [2, 3]] == 0)
+        assert nn(grads["load_q"].grad)[0, l1] != 0.0          # released: Q equation live
+        assert nn(grads["gen_v"].grad)[1, 1] != 0.0
 
     @fp64_only
     def test_central_differences_pinned_reserved_bus(self):
@@ -921,13 +946,13 @@ class TestGenStatus:
         #  both report the bus gradient, checked below.)
         grads = _fd_check(pf, load_p, load_q, gen_p, gen_v, line_status, coords,
                           gen_status=gs)
-        assert grads["load_q"].grad[0, l5] == 0.0            # pinned: frozen Q equation
-        assert grads["load_q"].grad[2, l5] == 0.0            # plain PV bus
-        assert grads["load_q"].grad[1, l5] != 0.0            # released
-        assert torch.all(grads["gen_v"].grad[1, [g_a, g_b]] == 0)
-        assert grads["gen_v"].grad[0, g_a] == 0.0
-        assert grads["gen_v"].grad[0, g_b] != 0.0
-        torch.testing.assert_close(grads["gen_v"].grad[2, g_a], grads["gen_v"].grad[2, g_b])
+        assert nn(grads["load_q"].grad)[0, l5] == 0.0            # pinned: frozen Q equation
+        assert nn(grads["load_q"].grad)[2, l5] == 0.0            # plain PV bus
+        assert nn(grads["load_q"].grad)[1, l5] != 0.0            # released
+        assert torch.all(nn(grads["gen_v"].grad)[1, [g_a, g_b]] == 0)
+        assert nn(grads["gen_v"].grad)[0, g_a] == 0.0
+        assert nn(grads["gen_v"].grad)[0, g_b] != 0.0
+        torch.testing.assert_close(nn(grads["gen_v"].grad)[2, g_a], nn(grads["gen_v"].grad)[2, g_b])
 
     @fp64_only
     def test_gradcheck_with_gen_status(self, ieee14_base_case):
@@ -943,7 +968,7 @@ class TestGenStatus:
         gen_v[1, 1] = 1.04
         inputs = tuple(x.clone().requires_grad_(True) for x in (load_p, load_q, gen_p, gen_v))
 
-        def f(lp, lq, gp, gv):
+        def f(lp: Tensor, lq: Tensor, gp: Tensor, gv: Tensor) -> Tensor:
             V = pf(load_p=lp, load_q=lq, gen_p=gp, gen_v=gv, gen_status=gs)
             return torch.view_as_real(V)
 
@@ -1036,8 +1061,8 @@ class TestConflictingSetpoints:
         grads = _fd_check(pf, load_p, load_q, gen_p, gen_v, line_status,
                           [("gen_v", (0, g_reg)), ("gen_v", (1, g_reg)),
                            ("gen_v", (1, g_pq)), ("load_q", (1, 1))])
-        assert torch.all(grads["gen_v"].grad[:, g_pq] == 0)
-        assert torch.all(grads["gen_v"].grad[:, g_reg] != 0)
+        assert torch.all(nn(grads["gen_v"].grad)[:, g_pq] == 0)
+        assert torch.all(nn(grads["gen_v"].grad)[:, g_reg] != 0)
         V = pf(load_p=load_p, load_q=load_q, gen_p=gen_p, gen_v=gen_v,
                line_status=line_status)
         assert pf.get_disconnected().tolist() == [0, 0]
@@ -1052,10 +1077,12 @@ class TestConflictingSetpoints:
 # ---------------------------------------------------------------------------
 
 # rows stop at tol: tight in FP64 so that they match the chunked reference
-CONT = dict(scheduling="continuous", nb_iter=15, tol=None if is_fp32 else 1e-12)
+CONT: dict[str, Any] = dict(scheduling="continuous", nb_iter=15, tol=None if is_fp32 else 1e-12)
 
 
-def _loss_and_grads(pf, *, load_p, load_q, gen_p, gen_v=None, **kw):
+def _loss_and_grads(pf: BatchPowerFlow, *, load_p: Tensor, load_q: Tensor, gen_p: Tensor,
+                    gen_v: Tensor | None = None,
+                    **kw: Any) -> tuple[Tensor, dict[str, Tensor | None]]:
     """V and the gradients of a loss touching magnitudes and angles."""
     ins = {"load_p": load_p, "load_q": load_q, "gen_p": gen_p, "gen_v": gen_v}
     req = {k: v.clone().requires_grad_(True) for k, v in ins.items() if v is not None}
@@ -1067,7 +1094,8 @@ def _loss_and_grads(pf, *, load_p, load_q, gen_p, gen_v=None, **kw):
     return V.detach(), {k: t.grad for k, t in req.items()}
 
 
-def _assert_same_gradients(pf_ref, pf, inputs, atol):
+def _assert_same_gradients(pf_ref: BatchPowerFlow, pf: BatchPowerFlow, inputs: dict[str, Any],
+                           atol: float) -> dict[str, Tensor | None]:
     V_ref, g_ref = _loss_and_grads(pf_ref, **inputs)
     V, g = _loss_and_grads(pf, **inputs)
     torch.testing.assert_close(torch.isnan(V.real), torch.isnan(V_ref.real))
@@ -1112,8 +1140,8 @@ class TestContinuousScheduling:
         # row 2 released gen 1's bus (its load_q there is live, its gen_v is not)
         bus1 = int(ref._gen_bus_all[1])
         l1 = int(ref._load_sel[torch.nonzero(ref._load_bus_sel == bus1).flatten()[0]])
-        assert g["load_q"][2, l1] != 0 and g["load_q"][0, l1] == 0
-        assert g["gen_v"][2, 1] == 0 and g["gen_v"][0, 1] != 0
+        assert nn(g["load_q"])[2, l1] != 0 and nn(g["load_q"])[0, l1] == 0
+        assert nn(g["gen_v"])[2, 1] == 0 and nn(g["gen_v"])[0, 1] != 0
 
     @needs_bridge
     @fp64_only
@@ -1138,10 +1166,10 @@ class TestContinuousScheduling:
         if handle_disconnected_grid:
             assert pf.get_disconnected().tolist() == [0] * n
             spur_load = pf.n_load - 1          # the spur's own load, created last
-            assert g["load_p"][1, spur_load] == 0 and g["load_p"][0, spur_load] != 0
+            assert nn(g["load_p"])[1, spur_load] == 0 and nn(g["load_p"])[0, spur_load] != 0
         else:
             assert pf.get_disconnected().tolist() == [0, 1, 0, 1, 0]
-            assert torch.all(g["load_p"][[1, 3]] == 0)
+            assert torch.all(nn(g["load_p"])[[1, 3]] == 0)
 
     @fp64_only
     def test_central_differences(self, ieee14_base_case):
@@ -1158,7 +1186,7 @@ class TestContinuousScheduling:
                   ("gen_v", (0, 0)), ("gen_v", (1, 1)), ("gen_v", (2, 2)), ("gen_v", (2, 4)),
                   ("gen_v", (1, 3))]
         grads = _fd_check(pf, load_p, load_q, gen_p, gen_v, line_status, coords)
-        assert grads["gen_v"].grad[1, 3] == 0.0
+        assert nn(grads["gen_v"].grad)[1, 3] == 0.0
 
     def test_reuse_and_guards(self, ieee14_base_case, solver_atol):
         grid = ieee14_base_case["grid"]
@@ -1174,7 +1202,7 @@ class TestContinuousScheduling:
             t = pf.timings
             assert (t.adjoint_n_analysis, t.adjoint_n_factorize,
                     t.adjoint_n_refactorize, t.adjoint_n_solve) == first
-            g1 = lp.grad.clone()
+            g1 = nn(lp.grad).clone()
             lp.grad = None
             loss.backward()
             t = pf.timings

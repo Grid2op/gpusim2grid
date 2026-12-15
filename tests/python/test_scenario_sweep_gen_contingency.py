@@ -17,13 +17,25 @@ Oracles: a one-off ``ac_pf`` on a fresh grid with the generators actually
 deactivated (lightsim2grid's own test oracle), and lightsim2grid's
 ``ScenarioSweepCPP.set_contingency_gens`` where the installed build has it.
 """
+
+from __future__ import annotations
+
 import warnings
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid import ScenarioSweepGPU
+    from gpusim2grid._typing import BoolArray, ComplexArray, LSGrid, NDArray
 
 pytestmark = requires_gpu
 
@@ -34,11 +46,11 @@ needs_bridge = pytest.mark.skipif(
 MAX_IT, TOL = 20, 1e-10
 
 
-def _make_grid():
+def _make_grid() -> tuple[LSGrid, NDArray[np.complex128]]:
     """A fresh, solved case14 (NR_KLU). Returns (grid, v_ref)."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -51,22 +63,24 @@ def _make_grid():
     return grid, v_ref
 
 
-def _reference_V(gens_off, lines_off=(), gen_p=None, load_p=None, load_q=None):
+def _reference_V(gens_off: Iterable[int], lines_off: Iterable[int] = (), gen_p: Sequence[float] | None = None,
+                 load_p: Sequence[float] | None = None,
+                 load_q: Sequence[float] | None = None) -> ComplexArray:
     """One-off powerflow on a fresh grid with those elements really removed."""
     grid, v1 = _make_grid()
     if gen_p is not None:
         for g, p in enumerate(gen_p):
             grid.change_p_gen(int(g), float(p))
     if load_p is not None:
-        for l, p in enumerate(load_p):
-            grid.change_p_load(int(l), float(p))
+        for ld, p in enumerate(load_p):
+            grid.change_p_load(int(ld), float(p))
     if load_q is not None:
-        for l, q in enumerate(load_q):
-            grid.change_q_load(int(l), float(q))
+        for ld, q in enumerate(load_q):
+            grid.change_q_load(int(ld), float(q))
     for g in gens_off:
         grid.deactivate_gen(int(g))
-    for l in lines_off:
-        grid.deactivate_powerline(int(l))
+    for line in lines_off:
+        grid.deactivate_powerline(int(line))
     grid.tell_solver_need_reset()
     V = grid.ac_pf(v1.copy(), MAX_IT, TOL)
     assert V.shape[0] > 0, "the reference powerflow itself diverged"
@@ -74,7 +88,7 @@ def _reference_V(gens_off, lines_off=(), gen_p=None, load_p=None, load_q=None):
 
 
 @pytest.fixture(scope="module")
-def case():
+def case() -> dict[str, Any]:
     grid, v_ref = _make_grid()
     gens = grid.get_generators()
     n_gen = len(gens)
@@ -94,7 +108,8 @@ def case():
     }
 
 
-def _sweep(case, n_rows, gen_mask=None, topology=None, **kwargs):
+def _sweep(case: dict[str, Any], n_rows: int, gen_mask: BoolArray | None = None,
+           topology: list[list[int]] | None = None, **kwargs: Any) -> ScenarioSweepGPU:
     from gpusim2grid import ScenarioSweepGPU
 
     sw = ScenarioSweepGPU(case["grid"], nb_iter=10, tol_base=TOL, **kwargs)
@@ -107,11 +122,13 @@ def _sweep(case, n_rows, gen_mask=None, topology=None, **kwargs):
     return sw
 
 
-def _V(sw, n_rows, n_bus):
+def _V(sw: ScenarioSweepGPU, n_rows: int, n_bus: int) -> ComplexArray:
     return sw.solver.V_results.to_numpy().reshape(n_rows, n_bus)
 
 
-def _assert_row(case, V_row, gens_off, lines_off=(), atol=1e-6, **inj):
+def _assert_row(case: dict[str, Any], V_row: ComplexArray, gens_off: Iterable[int],
+                lines_off: Iterable[int] = (),
+                atol: float = 1e-6, **inj: Any) -> None:
     ref = _reference_V(gens_off, lines_off, **inj)
     np.testing.assert_allclose(V_row, ref[case["buses"]], atol=atol,
                                err_msg=f"generators {list(gens_off)} off")
@@ -167,14 +184,15 @@ def test_bus_stays_pv_while_one_gen_remains(solver_atol):
     """Two generators on one bus: one off keeps it PV, both off turns it PQ."""
     pp = pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ScenarioSweepGPU
 
-    def make():
+    def make() -> tuple[LSGrid, NDArray[np.complex128]]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            net = pn.case14()
+            net = cast("pandapowerNet", pn.case14())
             # a 2nd generator on bus 5 (same bus as gen 2), same setpoint
             pp.create_gen(net, bus=5, p_mw=10.0, vm_pu=float(net.gen.vm_pu.iloc[2]),
                           controllable=True, min_q_mvar=-50., max_q_mvar=50.)
@@ -234,7 +252,7 @@ def test_empty_mask_is_bit_identical(case):
     scale = np.array([0.9, 1.0, 1.1])
     from gpusim2grid import ScenarioSweepGPU
 
-    def run(with_mask):
+    def run(with_mask: bool) -> tuple[ComplexArray, int, NDArray[np.int64]]:
         sw = ScenarioSweepGPU(case["grid"], nb_iter=8, tol_base=TOL)
         sw.set_injections_from_elements(
             scale[:, None] * case["load_p"][None, :],
@@ -392,8 +410,9 @@ def test_only_slack_gen_off_matches_lightsim2grid(case, solver_atol):
 def test_distributed_slack_participant_off(solver_atol):
     """Two slack participants: disconnecting one re-weights the distributed
     slack onto the survivor, exactly like a one-off solve without it."""
-    from test_augmented_features import _solved_multislack_grid
     from gpusim2grid import ScenarioSweepGPU
+
+    from test_augmented_features import _solved_multislack_grid
 
     grid = _solved_multislack_grid()
     gens = grid.get_generators()
@@ -427,12 +446,12 @@ def test_distributed_slack_participant_off(solver_atol):
                                    err_msg=f"slack generator {g} off")
 
 
-def _solved_storage_slack_grid():
+def _solved_storage_slack_grid() -> tuple[LSGrid, NDArray[np.complex128]]:
     """IEEE 14 (pypowsybl) with a battery on bus B3 sharing the distributed slack
     with generators B1-G and B2-G. Returns (grid, V)."""
     pypo = pytest.importorskip("pypowsybl")
-    from lightsim2grid.network import init_from_pypowsybl
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pypowsybl
 
     net = pypo.network.create_ieee14()
     net.create_batteries(id="BAT", voltage_level_id="VL3", bus_id="B3", target_p=10.,
@@ -495,8 +514,9 @@ def test_storage_slack_participant_survives_a_generator_off(solver_atol):
 @needs_bridge
 def test_with_handle_disconnected_grid(solver_atol):
     """A row that both islands a bus (masked) and drops a generator."""
-    from test_handle_disconnected_grid import _solved_spur_grid
     from gpusim2grid import ScenarioSweepGPU
+
+    from test_handle_disconnected_grid import _solved_spur_grid
 
     grid, n_bus, spur_line, spur_bus = _solved_spur_grid(distributed_slack=False)
     gens = grid.get_generators()
@@ -523,7 +543,7 @@ def test_with_handle_disconnected_grid(solver_atol):
     # the main component; the masked GPU row simply freezes that bus).
     grid2, _, _, _ = _solved_spur_grid(distributed_slack=False)
     v_n = grid2.get_V()
-    spur_load = [i for i, l in enumerate(grid2.get_loads()) if l.bus_id == spur_bus]
+    spur_load = [i for i, ld in enumerate(grid2.get_loads()) if ld.bus_id == spur_bus]
     grid2.deactivate_load(int(spur_load[0]))
     grid2.deactivate_powerline(int(spur_line))
     grid2.deactivate_gen(int(g))
@@ -545,12 +565,13 @@ def test_remote_controller_off_matches_one_off_powerflow(solver_atol):
     import pandapower.networks as pn
     from lightsim2grid.gridmodel import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+
     from gpusim2grid import ScenarioSweepGPU
 
-    def make():
+    def make() -> tuple[LSGrid, NDArray[np.complex128]]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            net = pn.case14()
+            net = cast("pandapowerNet", pn.case14())
             model = init_from_pandapower(net)
             model.set_gen_regulated_bus(3, 9)   # gen 3 (bus 7) regulates bus 9
             model.tell_solver_need_reset()
@@ -689,7 +710,7 @@ def test_set_gen_v_with_released_bus(case, solver_atol):
 
 
 # ----- a generator tripped next to another regulator of its bus ------------------------
-def _grid_gen_next_to_regulator(kind):
+def _grid_gen_next_to_regulator(kind: str) -> tuple[LSGrid, int, int, float]:
     """case14 with something else regulating the bus of a non-slack generator, at that
     generator's set-point: a storage unit, or two HVDC converter stations. Returns (grid, the
     generator, its bus, the set-point)."""
@@ -700,9 +721,11 @@ def _grid_gen_next_to_regulator(kind):
                                 np.array([-500.]), np.array([500.]), np.array([gen.bus_id], dtype=np.int32))
     else:
         big = np.full(2, 1e3)
-        grid.init_hvdc_lines(np.array([gen.bus_id, gen.bus_id], dtype=np.int32), np.array([13, 12], dtype=np.int32),
+        grid.init_hvdc_lines(np.array([gen.bus_id, gen.bus_id], dtype=np.int32), np.array([13, 12],
+                                                                                          dtype=np.int32),
                              [0, 0], [0, 0], np.ones(2), np.ones(2), [True, True], [False, False],
-                             np.full(2, gen.target_vm_pu), np.ones(2), np.zeros(2), np.zeros(2), -big, big, -big, big,
+                             np.full(2, gen.target_vm_pu), np.ones(2), np.zeros(2), np.zeros(2), -big, big,
+                             -big, big,
                              np.ones(2), np.ones(2), [0, 0], np.array([1., 2.]), np.ones(2), np.full(2, 12.),
                              [False, False], np.zeros(2), np.zeros(2), np.full(2, 100.), np.full(2, 100.))
     grid.tell_solver_need_reset()

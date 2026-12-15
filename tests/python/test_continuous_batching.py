@@ -19,20 +19,31 @@ data movement differs from the chunked schedule, so:
 - the violation and physical-check records are the chunked ones, as sets.
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+from gpusim2grid._gpusim2grid import is_fp32
 
 from conftest import requires_gpu
-from gpusim2grid._gpusim2grid import is_fp32
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU
+    from gpusim2grid._typing import ComplexArray, FloatArray, LSGrid, NDArray
+    from gpusim2grid.enums import PrecisionName, SchedulingName
 
 pytestmark = requires_gpu
 fp64_only = pytest.mark.skipif(
     bool(is_fp32), reason="iteration-count parity with lightsim2grid's double-precision NR")
 
 CONVERGED, MAX_ITER, DIVERGED, NOT_SIMULATED = 0, 1, 2, 3
-PREC = "fp32" if is_fp32 else "fp64"
+PREC: PrecisionName = "fp32" if is_fp32 else "fp64"
 # FP32: a row leaves at its tol (1e-3 by default, the residual floor being
 # ~1e-4), i.e. ~1e-4 from a 10-iteration chunked solve, and a status decided
 # that close to the floor is not reproducible across schedules -- so there the
@@ -40,10 +51,10 @@ PREC = "fp32" if is_fp32 else "fp64"
 V_FACTOR = 10 if is_fp32 else 1
 
 
-def _grid(case):
+def _grid(case: str) -> tuple[LSGrid, NDArray[np.complex128]]:
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -56,16 +67,17 @@ def _grid(case):
 
 
 @pytest.fixture(scope="module")
-def case118():
+def case118() -> tuple[LSGrid, NDArray[np.complex128]]:
     return _grid("case118")
 
 
 @pytest.fixture(scope="module")
-def case14():
+def case14() -> tuple[LSGrid, NDArray[np.complex128]]:
     return _grid("case14")
 
 
-def _scaled_injections(grid, n_rows, seed=0, spread=(0.6, 1.4)):
+def _scaled_injections(grid: LSGrid, n_rows: int, seed: int = 0,
+                       spread: tuple[float, float] = (0.6, 1.4)) -> tuple[FloatArray, FloatArray, float]:
     n_bus = grid.get_Ybus_solver().shape[0]
     sn = grid.get_sn_mva()
     Sbus = grid.get_Sbus_solver()
@@ -74,7 +86,8 @@ def _scaled_injections(grid, n_rows, seed=0, spread=(0.6, 1.4)):
     return Sbus.real * sn * scale, Sbus.imag * sn * scale, sn
 
 
-def _injection_sweep(grid, p, q, sn, batch_size, **kwargs):
+def _injection_sweep(grid: LSGrid, p: FloatArray, q: FloatArray, sn: float, batch_size: int,
+                     **kwargs: Any) -> tuple[InjectionSweepGPU, ComplexArray]:
     from gpusim2grid import InjectionSweepGPU
     sw = InjectionSweepGPU(grid, precision=PREC, **kwargs)
     sw.set_injections(p, q, sn)
@@ -83,18 +96,18 @@ def _injection_sweep(grid, p, q, sn, batch_size, **kwargs):
     return sw, sw.V_results.to_numpy().reshape(p.shape[0], n_bus)
 
 
-def _records(viols):
+def _records(viols: Sequence[Any]) -> list[tuple[int, int, int, int, float]]:
     """A row's records as a sorted list of (type, element_type, id, side,
     value) -- record order is a ranking, compared as sets."""
     return sorted((int(v.violation_type), int(v.element_type), int(v.element_id),
                    int(v.side), float(v.value)) for v in viols)
 
 
-def _assert_same_records(a, b, rtol):
+def _assert_same_records(a: Sequence[Sequence[Any]], b: Sequence[Sequence[Any]], rtol: float) -> None:
     assert len(a) == len(b)
-    for ra, rb in zip(a, b):
+    for ra, rb in zip(a, b, strict=False):
         assert len(ra) == len(rb), (ra, rb)
-        for x, y in zip(_records(ra), _records(rb)):
+        for x, y in zip(_records(ra), _records(rb), strict=False):
             assert x[:4] == y[:4], (x, y)
             np.testing.assert_allclose(x[4], y[4], rtol=rtol)
 
@@ -183,7 +196,8 @@ def test_gen_v_reload_hygiene(case14, solver_atol):
     gen_v = np.full((8, n_gen), np.nan)
     gen_v[1::2, 1] = 1.035          # every other row moves generator 1
     out = {}
-    for sched, S in (("chunked", 8), ("continuous", 1), ("continuous", 3)):
+    configs: tuple[tuple[SchedulingName, int], ...] = (("chunked", 8), ("continuous", 1), ("continuous", 3))
+    for sched, S in configs:
         from gpusim2grid import InjectionSweepGPU
         sw = InjectionSweepGPU(grid, precision=PREC, nb_iter=10, scheduling=sched, nb_iter_per_round=1)
         sw.set_injections(p, q, sn)
@@ -202,15 +216,16 @@ def test_remote_gen_v_reload_hygiene(solver_atol):
     that keep the base set-point, cycled through one slot: each row is the
     one-off lightsim2grid solve at its set-point."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import InjectionSweepGPU, ScenarioSweepGPU
     from gpusim2grid._gpusim2grid import have_ls2g_bridge
     if not have_ls2g_bridge:
         pytest.skip("VoltageControl needs the lightsim2grid C++ bridge")
     gen_remote, reg_bus = 3, 9
 
-    def remote_case14(v_target=None):
+    def remote_case14(v_target: float | None = None) -> tuple[LSGrid, NDArray[np.complex128]]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model = init_from_pandapower(pn.case14())
@@ -235,7 +250,8 @@ def test_remote_gen_v_reload_hygiene(solver_atol):
     S = np.asarray(model.get_Sbus_solver())
     p, q = np.tile(S.real * sn, (n, 1)), np.tile(S.imag * sn, (n, 1))
     for cls in (ScenarioSweepGPU, InjectionSweepGPU):
-        sw = cls(model, precision=PREC, nb_iter=20, tol_base=1e-11, scheduling="continuous", nb_iter_per_round=1)
+        sw = cls(model, precision=PREC, nb_iter=20, tol_base=1e-11, scheduling="continuous",
+                 nb_iter_per_round=1)
         sw.set_injections(p, q, sn)
         sw.set_gen_v(gen_v)
         sw.compute(batch_size=1)
@@ -261,7 +277,7 @@ def test_edge_cases(case118, solver_atol):
 # =============================================================================
 # Contingency analysis
 # =============================================================================
-def _ca(grid, ctgs, batch_size, **kwargs):
+def _ca(grid: LSGrid, ctgs: list[list[int]], batch_size: int, **kwargs: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, precision=PREC, **kwargs)
     ca.add_contingencies_by_branch_id(ctgs)
@@ -340,7 +356,7 @@ def test_iterations_and_voltages_match_lightsim2grid(case_name, solver_atol):
     grid, V0 = _grid(case_name)
     sn = grid.get_sn_mva()
     n_line = len(grid.get_lines())
-    ca = _ca(grid, [[l] for l in range(n_line)], 7, nb_iter=10, scheduling="continuous",
+    ca = _ca(grid, [[br] for br in range(n_line)], 7, nb_iter=10, scheduling="continuous",
              nb_iter_per_round=1)
     tol = ca.tol
     st, it = ca.get_row_status(), ca.get_row_iterations()
@@ -406,7 +422,7 @@ def test_scenario_sweep_reload_hygiene(case14, solver_atol):
         if "gen_v" in kind:
             gen_v[r, non_slack[0]] = 1.03 + 0.002 * r
 
-    def run(sched, S):
+    def run(sched: SchedulingName, S: int) -> tuple[NDArray[Any], ComplexArray]:
         sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=10, handle_disconnected_grid=True,
                               scheduling=sched, nb_iter_per_round=1)
         sw.set_injections_from_elements(lp, lq, gp)
@@ -441,11 +457,12 @@ def test_reactive_limits_outer_loop_continuous(solver_atol):
     if not getattr(_cpp, "have_ls2g_gen_pv_release", False):
         pytest.skip("needs the bridge built against a lightsim2grid with can_be_pv")
     from gpusim2grid import ContingencyAnalysisGPU, ReactiveLimitsStatus
-    from test_reactive_limits_outer_loop import _build, LINES, TOL_MVA, TOL_VM
+
+    from test_reactive_limits_outer_loop import LINES, TOL_MVA, TOL_VM, _build
 
     grid, _ = _build()
 
-    def run(sched, batch_size):
+    def run(sched: SchedulingName, batch_size: int) -> ContingencyAnalysisGPU:
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, compute_physical_violations=True,
                                     reactive_limits_outer_loop=True, scheduling=sched,
                                     nb_iter_per_round=1)
@@ -473,8 +490,9 @@ def test_reactive_limits_outer_loop_continuous(solver_atol):
     # a re-solved row reports its second pass' outcome: the second pass' rows are the
     # re-solved and diverged ones, in order (none left out in continuous mode)
     np.testing.assert_array_equal(ca_k.get_row_status(), CONVERGED)
-    run_rows = np.flatnonzero((st_k == ReactiveLimitsStatus.RECOMPUTED) | (st_k == ReactiveLimitsStatus.DIVERGED))
-    it2 = np.asarray(ca_k._rl_sweep.get_row_iterations())
+    run_rows = np.flatnonzero((st_k == ReactiveLimitsStatus.RECOMPUTED)
+                              | (st_k == ReactiveLimitsStatus.DIVERGED))
+    it2 = np.asarray(nn(ca_k._rl_sweep).get_row_iterations())
     assert it2.shape == run_rows.shape
     ok = st_k[run_rows] == ReactiveLimitsStatus.RECOMPUTED
     np.testing.assert_array_equal(ca_k.get_row_iterations()[run_rows[ok]], it2[ok])
@@ -487,7 +505,7 @@ def test_refusals(case14, monkeypatch):
     from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
     grid, _ = case14
     with pytest.raises(ValueError, match="scheduling"):
-        ContingencyAnalysisGPU(grid, precision=PREC, scheduling="eager")
+        ContingencyAnalysisGPU(grid, precision=PREC, scheduling="eager")  # pyright: ignore[reportArgumentType]  # deliberately wrong
     with pytest.raises(ValueError, match="nb_iter_per_round"):
         ContingencyAnalysisGPU(grid, precision=PREC, scheduling="continuous", nb_iter_per_round=0)
     with pytest.raises(ValueError, match="tol"):

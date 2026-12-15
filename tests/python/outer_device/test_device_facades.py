@@ -11,13 +11,16 @@ reproducible to ~1e-15, see CLAUDE.md)."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
-from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 
+from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid.enums import OuterLoopsBackendLike
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
@@ -54,7 +57,7 @@ def _same_rows(host: Any, dev: Any, n_rows: int) -> None:
 def test_contingency_analysis(grid: Any, init_from_n: bool):
     from gpusim2grid import ContingencyAnalysisGPU
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -91,7 +94,8 @@ def test_contingency_analysis_redistribute_slack(
         grid = case14_outer()
         # the first two generators: max Q rising with P
         grid.set_gen_capability_curves(np.array([0, 0, 1, 1]), np.array([0.0, 100.0, 0.0, 100.0]),
-                                       np.array([-10.0, -30.0, -10.0, -30.0]), np.array([5.0, 25.0, 5.0, 25.0]))
+                                       np.array([-10.0, -30.0, -10.0, -30.0]),
+                                       np.array([5.0, 25.0, 5.0, 25.0]))
         assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     if check:
         monkeypatch.setenv("GPUSIM2GRID_OUTER_DEVICE_CHECK_TEMPLATE", "1")
@@ -100,7 +104,7 @@ def test_contingency_analysis_redistribute_slack(
     # the branch trips first: a connected one is the plain row the template is captured from
     rows = [([b], [], [], []) for b in range(n_branch)] + [([], [], [ld], []) for ld in range(n_load)]
 
-    def run(backend: str, redistribute_slack: bool = True) -> Any:
+    def run(backend: OuterLoopsBackendLike, redistribute_slack: bool = True) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -137,7 +141,7 @@ def test_contingency_analysis_redistribute_slack_generator_trips(grid: Any):
 
     n_gen = len(grid.get_generators())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -158,7 +162,7 @@ def test_contingency_analysis_redistribute_slack_generator_trips(grid: Any):
 def test_scenario_sweep_topologies(grid: Any):
     from gpusim2grid import ScenarioSweepGPU
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ss = ScenarioSweepGPU(
             grid,
             outer_loops=True,
@@ -184,7 +188,7 @@ def test_scenario_sweep_generator_contingencies(grid: Any):
 
     n_gen = len(grid.get_generators())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ss = ScenarioSweepGPU(
             grid,
             outer_loops=True,
@@ -213,7 +217,7 @@ def test_contingency_analysis_with_the_tail(grid: Any):
 
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -240,7 +244,7 @@ def test_rows_never_simulated(grid: Any):
 
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -273,7 +277,7 @@ def test_template_load_equals_the_host_load(grid: Any, init_from_n: bool, monkey
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
     monkeypatch.setenv("GPUSIM2GRID_OUTER_DEVICE_CHECK_TEMPLATE", "1")
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -320,7 +324,7 @@ def test_rows_opening_branches_on_a_transformer_voltage_control_grid(
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
     monkeypatch.setenv("GPUSIM2GRID_OUTER_DEVICE_CHECK_TEMPLATE", "1")
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -400,7 +404,7 @@ def test_masks_leaving_reactive_limits_without_a_bus(monkeypatch: pytest.MonkeyP
     leaf_line, leaf_bus = n_br - 1, 4
     monkeypatch.setenv("GPUSIM2GRID_OUTER_DEVICE_CHECK_TEMPLATE", "1")
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -430,9 +434,9 @@ def test_generator_contingencies_on_a_voltage_control_group(qmax: tuple[float, .
     ``ir_n_steps=1`` (CLAUDE.md, with outer loops): without it the Newton steps row 2 takes to
     1e-10 pu differed by one between host and device, either way and on either case from run to
     run of the same build -- most likely cuDSS's perturbed pivots, which the refinement corrects"""
-    import test_outer_model_cpu as cpu
-
     from gpusim2grid import ContingencyAnalysisGPU
+
+    import test_outer_model_cpu as cpu
 
     regulators = ("B3-G", "B6-G", "B8-G")
     grid = cpu._ieee14_remote_group(qmax, regulators, scale=1.05)
@@ -441,7 +445,7 @@ def test_generator_contingencies_on_a_voltage_control_group(qmax: tuple[float, .
     controllers = [int(g.id) for g in grid.get_generators() if g.name in regulators]
     assert len(controllers) == len(regulators)
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -486,7 +490,7 @@ def test_scenario_sweep_rows_with_their_own_targets(grid: Any, with_gen_v: bool)
     rows = _element_rows(grid, N_ROWS)
     n_gen = rows["gen_p"].shape[1]
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ss = ScenarioSweepGPU(
             grid,
             outer_loops=True,
@@ -513,7 +517,7 @@ def test_injection_sweep_rows_with_their_own_targets(grid: Any):
 
     rows = _element_rows(grid, N_ROWS)
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         sw = InjectionSweepGPU(
             grid,
             outer_loops=True,
@@ -534,16 +538,16 @@ def test_contingency_analysis_dist_newton(init_from_n: bool):
     """NROuterDist_*: the Newton shares the slack by the weights the device writes per slot, a
     unit pushed past its limit parked (resumed rows: parked from the start, by the grid's own N
     solve)"""
-    import test_outer_model_cpu as cpu
-
     from gpusim2grid import ContingencyAnalysisGPU
+
+    import test_outer_model_cpu as cpu
 
     grid = cpu._case14_dist()
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     n_parked = any(d.action == "PARK" for d in grid.get_algo().get_outer_loop_stats().decisions)
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -580,7 +584,7 @@ def test_decision_trace(grid: Any, dist: bool):
         assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -629,15 +633,15 @@ def _same_decisions(host: list[str], dev: list[str], where: str) -> None:
 def test_shunt_voltage_control(init_from_n: bool):
     """ShuntVoltageControl: the shunt controllers' susceptances patched per slot by the driver from
     the controls the device writes, the sections each row ends with"""
-    import test_outer_model_cpu as cpu
-
     from gpusim2grid import ContingencyAnalysisGPU
+
+    import test_outer_model_cpu as cpu
 
     grid = cpu._shunt_grid("B9", 12.8, (3, 1))
     assert grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, 1e-10).size > 0
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -665,16 +669,16 @@ def test_shunt_voltage_control(init_from_n: bool):
 def test_phase_control(mode: str, init_from_n: bool):
     """PhaseControl: the shifter's block patched per slot by the driver from the taps and controls the
     device writes (the row opening it included), the taps each row ends with and its flows there"""
-    import test_outer_model_cpu as cpu
-
     from gpusim2grid import ContingencyAnalysisGPU
+
+    import test_outer_model_cpu as cpu
 
     p1, i1 = cpu._pst_flow()
     grid = cpu._pst_grid(mode, p1 + 7.0 if mode == "ACTIVE_POWER_CONTROL" else 0.8 * i1)
     assert grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, 1e-10).size > 0
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -717,15 +721,15 @@ def test_transformer_voltage_control(grid_kw: dict[str, Any], init_from_n: bool)
     (with ``max_controlled_nominal_voltage``, the low voltage generators frozen meanwhile: seen in the
     controls, so checked in lockstep by test_device_model.py), rounded; the taps, decisions and flows
     each row ends with"""
-    import test_outer_model_cpu as cpu
-
     from gpusim2grid import ContingencyAnalysisGPU
+
+    import test_outer_model_cpu as cpu
 
     grid = cpu._tvc_grid("T4-9-1", 12.6, 0.1, **grid_kw)
     assert grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, 1e-10).size > 0
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,

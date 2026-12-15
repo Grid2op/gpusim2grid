@@ -17,13 +17,29 @@ grid's own, its generator buses at their set-points, what lightsim2grid's batch
 seeds from the ``v_init`` it is given.
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP, InjectionSweepCPP, ScenarioSweepCPP
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
+    from gpusim2grid._gpusim2grid import OuterRowResult
+    from gpusim2grid._typing import BoolArray, ComplexArray, FloatArray, LSGrid, NDArray
+
+    OuterFacade = ContingencyAnalysisGPU | ScenarioSweepGPU | InjectionSweepGPU
+    LsBatch = ScenarioSweepCPP | ContingencyAnalysisCPP | InjectionSweepCPP
 
 pytestmark = [
     requires_gpu,
@@ -32,22 +48,22 @@ pytestmark = [
     pytest.mark.skipif(bool(_cpp.is_fp32), reason="parity with lightsim2grid's double-precision NR"),
 ]
 
-OUTER = "NROuter_KLU"
-MAX_IT = 30
-TOL_MVA = 1e-8          # lightsim2grid's tol is in MVA: ||F||inf < tol / sn_mva
-N_ROWS = 8
+OUTER: str = "NROuter_KLU"
+MAX_IT: int = 30
+TOL_MVA: float = 1e-8   # lightsim2grid's tol is in MVA: ||F||inf < tol / sn_mva
+N_ROWS: int = 8
 CONVERGED, MAX_ITER, DIVERGED, NOT_SIMULATED = 0, 1, 2, 3
 OUTER_FAILED, OUTER_UNSTABLE, UNREALISTIC = 4, 5, 6
 
 
-def _case14(q_limit=15., distributed=True):
+def _case14(q_limit: float = 15., distributed: bool = True) -> LSGrid:
     """case14, its generators short of reactive power (ReactiveLimits switches
     buses PQ) and sharing the slack in proportion to their maximum output
     (DistributedSlack re-shares whatever a row changes in the balance) --
     lightsim2grid's own test grid (tests/test_outer_batch.py)."""
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -q_limit
     net.gen["max_q_mvar"] = q_limit
     with warnings.catch_warnings():
@@ -63,13 +79,30 @@ def _case14(q_limit=15., distributed=True):
     return grid
 
 
-def _rows(grid, n_rows=N_ROWS, trips=True):
+class _Rows(TypedDict):
+    """one batch's per-row inputs, (n_rows, n_elements) each, and the lines each row trips"""
+
+    gen_p: NDArray[np.float64]
+    load_p: NDArray[np.float64]
+    load_q: NDArray[np.float64]
+    lines: list[list[int]]
+
+
+def _outer_results(facade: OuterFacade) -> list[OuterRowResult]:
+    """get_outer_results() of a facade whose every row ran (a contingency analysis has None
+    for a row it did not run)"""
+    res = facade.get_outer_results()
+    assert all(r is not None for r in res)
+    return cast("list[OuterRowResult]", res)
+
+
+def _rows(grid: LSGrid, n_rows: int = N_ROWS, trips: bool = True) -> _Rows:
     """load increase per row (+5 % each), line i + 1 tripped on row i"""
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     scale = 1. + 0.05 * np.arange(n_rows)
-    rows = {
+    rows: _Rows = {
         "gen_p": np.outer(np.ones(n_rows), gen_p),
         "load_p": np.outer(scale, load_p),
         "load_q": np.outer(np.ones(n_rows), load_q),
@@ -78,7 +111,8 @@ def _rows(grid, n_rows=N_ROWS, trips=True):
     return rows
 
 
-def _lightsim2grid(grid, rows, algo=OUTER, init_from_n=False):
+def _lightsim2grid(grid: LSGrid, rows: _Rows, algo: str = OUTER,
+                   init_from_n: bool = False) -> ScenarioSweepCPP:
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
     n_rows = rows["load_p"].shape[0]
     batch = ScenarioSweepCPP(grid)
@@ -95,7 +129,9 @@ def _lightsim2grid(grid, rows, algo=OUTER, init_from_n=False):
     return batch
 
 
-def _gpu(grid, rows, batch_size, tol_mva=TOL_MVA, init_from_n_powerflow=False, **kwargs):
+def _gpu(grid: LSGrid, rows: _Rows, batch_size: int, tol_mva: float = TOL_MVA,
+         init_from_n_powerflow: bool = False,
+         **kwargs: Any) -> ScenarioSweepGPU:
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n_powerflow,
                           tol=tol_mva / grid.get_sn_mva(), **kwargs)
@@ -105,13 +141,13 @@ def _gpu(grid, rows, batch_size, tol_mva=TOL_MVA, init_from_n_powerflow=False, *
     return sw
 
 
-def _V(sw, grid, n_rows):
+def _V(sw: OuterFacade, grid: LSGrid, n_rows: int) -> ComplexArray:
     n_bus = grid.get_Ybus_solver().shape[0]
     return sw.V_results.to_numpy().reshape(n_rows, n_bus)
 
 
 @pytest.fixture(scope="module")
-def case14():
+def case14() -> LSGrid:
     return _case14()
 
 
@@ -168,7 +204,8 @@ def test_ample_reactive_limits_only_the_slack_is_shared():
     sw = _gpu(grid, rows, 4, keep_outer_trace=True)
     res = sw.get_outer_results()
     assert not any("ReactiveLimits" in d and "not taken" not in d for r in res for d in r.decisions)
-    assert not any(d.startswith("DistributedSlack") and "not taken" not in d for r in res for d in r.decisions)
+    assert not any(d.startswith("DistributedSlack") and "not taken" not in d
+                   for r in res for d in r.decisions)
     ls = _lightsim2grid(grid, rows)
     _compare_with_batch(_V(sw, grid, N_ROWS), np.asarray(sw.get_row_status()), res, ls, grid, N_ROWS)
 
@@ -198,7 +235,7 @@ def test_refusals(case14):
         ScenarioSweepGPU(case14, init_from_n_powerflow=False).get_outer_results()
 
 
-def _outer_facade(kind, grid, **kwargs):
+def _outer_facade(kind: str, grid: LSGrid, **kwargs: Any) -> OuterFacade:
     from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
     cls = {"ca": ContingencyAnalysisGPU, "ss": ScenarioSweepGPU, "is": InjectionSweepGPU}[kind]
     return cls(grid, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, **kwargs)
@@ -211,7 +248,8 @@ def test_step_scaling_arguments_reach_the_outer_session(case14, kind):
     s = _outer_facade(kind, case14)._inner._s
     assert s.scaling_max_voltage_change == (list(cfg.int_params)[0] == 1)
     for forced in (True, False):
-        s = _outer_facade(kind, case14, scaling_max_voltage_change=forced, max_dVa=0.25, max_dVm=0.05)._inner._s
+        s = _outer_facade(kind, case14, scaling_max_voltage_change=forced, max_dVa=0.25,
+                          max_dVm=0.05)._inner._s
         assert s.scaling_max_voltage_change is forced
         assert s.max_dVa == pytest.approx(0.25)
         assert s.max_dVm == pytest.approx(0.05)
@@ -233,18 +271,20 @@ def test_step_scaling_arguments_reach_the_outer_session(case14, kind):
 
 def test_step_scaling_arguments_change_the_outer_newton(case14):
     """tight limits damp every inner Newton: more iterations than with the scaling off"""
-    def newton(**kwargs):
-        ca = _outer_facade("ca", case14, tol=TOL_MVA / case14.get_sn_mva(), ir_n_steps=1, **kwargs)
+    def newton(**kwargs: Any) -> int:
+        ca = cast("ContingencyAnalysisGPU",
+                  _outer_facade("ca", case14, tol=TOL_MVA / case14.get_sn_mva(), ir_n_steps=1, **kwargs))
         ca.add_contingencies_by_branch_id([[1], [2], [3]])
         ca.compute(batch_size=3)
-        return sum(r.nb_nr_iterations for r in ca.get_outer_results())
-    assert newton(scaling_max_voltage_change=True, max_dVa=0.01, max_dVm=0.002) > newton(scaling_max_voltage_change=False)
+        return sum(r.nb_nr_iterations for r in _outer_results(ca))
+    assert newton(scaling_max_voltage_change=True, max_dVa=0.01,
+                  max_dVm=0.002) > newton(scaling_max_voltage_change=False)
 
 
 def test_scheduling_enum_is_accepted(case14):
     """scheduling=BatchScheduling.Continuous is scheduling='continuous': every
     facade takes the enum, the outer-loop check too, and the rows are the same."""
-    from gpusim2grid import ScenarioSweepGPU, ContingencyAnalysisGPU, InjectionSweepGPU
+    from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
     from gpusim2grid._gpusim2grid import BatchScheduling
     for cls in (ContingencyAnalysisGPU, InjectionSweepGPU):
         cls(case14, outer_loops=True, init_from_n_powerflow=False,
@@ -260,6 +300,7 @@ def test_scheduling_enum_is_accepted(case14):
 def test_grid_without_nrouter_is_refused():
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ScenarioSweepGPU
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
@@ -274,16 +315,19 @@ def test_grid_without_nrouter_is_refused():
 # host port alone against lightsim2grid), now with the inner solves on the GPU: each row
 # against lightsim2grid's single NROuter solve of the row's grid, from the same start.
 # --------------------------------------------------------------------------------------
-def _rows_vs_single_solves(make_grid, scales, tol_mva, batch_size, start=None):
+def _rows_vs_single_solves(make_grid: Callable[[], LSGrid], scales: Sequence[float], tol_mva: float,
+                           batch_size: int,
+                           start: Callable[[LSGrid],
+                                           NDArray[np.complex128]] | None = None) -> ScenarioSweepGPU:
     base = make_grid()
     v0 = np.full(base.total_bus(), 1.0 + 0j) if start is None else start(base)
     assert base.ac_pf(v0, MAX_IT, tol_mva).size > 0
     load_p0 = np.asarray(base.get_load_target_p(), dtype=float)
-    load_q0 = np.array([l.target_q_mvar for l in base.get_loads()], dtype=float)
+    load_q0 = np.array([ld.target_q_mvar for ld in base.get_loads()], dtype=float)
     gen_p0 = np.array([g.target_p_mw for g in base.get_generators()], dtype=float)
     n = len(scales)
-    rows = {"gen_p": np.outer(np.ones(n), gen_p0), "load_p": np.outer(scales, load_p0),
-            "load_q": np.outer(np.ones(n), load_q0), "lines": [[] for _ in range(n)]}
+    rows: _Rows = {"gen_p": np.outer(np.ones(n), gen_p0), "load_p": np.outer(scales, load_p0),
+                   "load_q": np.outer(np.ones(n), load_q0), "lines": [[] for _ in range(n)]}
     sw = _gpu(base, rows, batch_size, tol_mva=tol_mva, keep_outer_trace=True)
     V = _V(sw, base, n)
     status = np.asarray(sw.get_row_status())
@@ -332,7 +376,7 @@ def test_gpu_reactive_limits_on_a_voltage_control_group(regulators, qmin, qmax):
 def test_gpu_ieee300_reactive_limits():
     from test_outer_model_cpu import _ieee300
 
-    def dc_start(grid):
+    def dc_start(grid: LSGrid) -> NDArray[np.complex128]:
         flat = np.full(grid.total_bus(), 1.0 + 0j)
         return np.exp(1j * np.angle(grid.dc_pf(flat, 30, 1e-12)))
 
@@ -342,7 +386,7 @@ def test_gpu_ieee300_reactive_limits():
 # --------------------------------------------------------------------------------------
 # The two other facades, and init_from_n_powerflow (the rows resume from the "n" solve)
 # --------------------------------------------------------------------------------------
-def _v_batch(grid, init_from_n):
+def _v_batch(grid: LSGrid, init_from_n: bool) -> NDArray[np.complex128]:
     """what lightsim2grid's batch is given: rows that do not resume start from it
     (gpusim2grid's start: the grid's V); rows that do resume from the batch's own "n"
     solve, which must land where the grid's did -- so from the same start (flat 1.04)"""
@@ -351,7 +395,8 @@ def _v_batch(grid, init_from_n):
     return np.asarray(grid.get_V(), dtype=complex)
 
 
-def _compare_with_batch(V, status, res, batch, grid, n_rows, atol=1e-8):
+def _compare_with_batch(V: ComplexArray, status: NDArray[Any], res: Sequence[OuterRowResult], batch: LsBatch,
+                        grid: LSGrid, n_rows: int, atol: float = 1e-8) -> None:
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V_ls = np.asarray(batch.get_voltages())[:, buses]
     conv = np.asarray(batch.converged_mask(), dtype=bool)
@@ -368,6 +413,7 @@ def _compare_with_batch(V, status, res, batch, grid, n_rows, atol=1e-8):
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_contingency_analysis_matches_lightsim2grid(init_from_n):
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -384,12 +430,13 @@ def test_contingency_analysis_matches_lightsim2grid(init_from_n):
     ca.compute(batch_size=3)
     n_bus = grid.get_Ybus_solver().shape[0]
     _compare_with_batch(ca.V_results.to_numpy().reshape(N_ROWS, n_bus), np.asarray(ca.get_row_status()),
-                        ca.get_outer_results(), batch, grid, N_ROWS)
+                        _outer_results(ca), batch, grid, N_ROWS)
 
 
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_injection_sweep_matches_lightsim2grid(init_from_n):
     from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
+
     from gpusim2grid import InjectionSweepGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -442,6 +489,7 @@ def test_contingency_analysis_islanding_rows(init_from_n):
     transformer to bus 8 (a generator's) islands it -- solved on the main component,
     its loops not seeing the masked bus -- as lightsim2grid's batch does"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -465,7 +513,7 @@ def test_contingency_analysis_islanding_rows(init_from_n):
     V_ls = np.asarray(batch.get_voltages())[:, buses]
     status = np.asarray(ca.get_row_status())
     conv = np.asarray(batch.converged_mask(), dtype=bool)
-    res, res_ls = ca.get_outer_results(), batch.get_outer_results()
+    res, res_ls = _outer_results(ca), batch.get_outer_results()
     for i in range(n_br):
         msg = f"branch {i}: " + "\n".join(res[i].decisions)
         assert (status[i] == CONVERGED) == bool(conv[i]), msg
@@ -475,13 +523,13 @@ def test_contingency_analysis_islanding_rows(init_from_n):
             np.testing.assert_allclose(V[i][fin], V_ls[i][fin], rtol=0., atol=1e-8, err_msg=msg)
 
 
-def _case14_remote_controller(max_realistic_voltage):
+def _case14_remote_controller(max_realistic_voltage: float) -> LSGrid:
     """case14 whose bus 8 generator (a wide reactive range) regulates bus 7 remotely, as a
     unit behind its step-up transformer: its own bus sits at about 1.156 pu, above the robust
     mode's band (max_realistic_voltage / 1.02) yet below max_realistic_voltage"""
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.
     net.gen["max_q_mvar"] = 15.
     net.gen.loc[net.gen.bus == 7, ["min_q_mvar", "max_q_mvar"]] = (-300., 300.)
@@ -511,6 +559,7 @@ def test_contingency_analysis_robust_mode_releases_remote_controller(init_from_n
     release it; resumed from the "n" solve, that solve released it and no row does it again.
     Every row matches lightsim2grid's batch (status, outer iterations, V)."""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -533,7 +582,7 @@ def test_contingency_analysis_robust_mode_releases_remote_controller(init_from_n
     V_ls = np.asarray(batch.get_voltages())[:, buses]
     status = np.asarray(ca.get_row_status())
     conv = np.asarray(batch.converged_mask(), dtype=bool)
-    res, res_ls = ca.get_outer_results(), batch.get_outer_results()
+    res, res_ls = _outer_results(ca), batch.get_outer_results()
     nb_released = 0
     for i in range(n_br):
         msg = f"branch {i}: " + "\n".join(res[i].decisions)
@@ -560,6 +609,7 @@ def test_contingency_analysis_outer_failure_is_divergence():
     limit = nan, as lightsim2grid's batch does -- and no violation counted, no truncation,
     not converged(), though its last state is above every bus limit"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
     grid = _case14()
@@ -642,7 +692,7 @@ def test_scenario_sweep_generator_contingencies(init_from_n):
                         sw.get_outer_results(), batch, grid, n_rows)
 
 
-def _gen_v_rows(grid, n_rows, gens, delta=0.01):
+def _gen_v_rows(grid: LSGrid, n_rows: int, gens: Sequence[int], delta: float = 0.01) -> FloatArray:
     gen_v = np.full((n_rows, len(grid.get_generators())), np.nan)
     for r in range(n_rows):
         for g in gens:
@@ -674,13 +724,15 @@ def test_scenario_sweep_gen_v(init_from_n):
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_gen_v(gen_v)
     sw.compute(batch_size=2)
-    _compare_with_batch(_V(sw, grid, 5), np.asarray(sw.get_row_status()), sw.get_outer_results(), batch, grid, 5)
+    _compare_with_batch(_V(sw, grid, 5), np.asarray(sw.get_row_status()), sw.get_outer_results(), batch, grid,
+                        5)
 
 
 def test_scenario_sweep_gen_v_on_a_remote_group():
     """the set-point of a voltage-control group (two remote regulators of bus 9) varied per
     row, one of its controllers short of reactive power"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from test_outer_model_cpu import _ieee14_remote_group
     grid = _ieee14_remote_group((3., 100.), ("B6-G", "B8-G"), qmin=(-100., -3.))
     assert grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, 1e-10).size > 0
@@ -689,7 +741,7 @@ def test_scenario_sweep_gen_v_on_a_remote_group():
     n_rows = 5
     gen_p0 = np.array([g.target_p_mw for g in grid.get_generators()])
     load_p0 = np.asarray(grid.get_load_target_p())
-    load_q0 = np.array([l.target_q_mvar for l in grid.get_loads()])
+    load_q0 = np.array([ld.target_q_mvar for ld in grid.get_loads()])
     gen_p = np.outer(np.ones(n_rows), gen_p0)
     load_p = np.outer(1. + 0.02 * np.arange(n_rows), load_p0)
     load_q = np.outer(np.ones(n_rows), load_q0)
@@ -714,6 +766,7 @@ def test_scenario_sweep_gen_v_on_a_remote_group():
 
 def test_injection_sweep_gen_v():
     from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
+
     from gpusim2grid import InjectionSweepGPU
     grid = _case14()
     rows = _rows(grid, n_rows=5, trips=False)
@@ -739,7 +792,7 @@ def test_injection_sweep_gen_v():
 # each slot's Ybus at every Newton step (outer/branch_control_kernels.cuh); the three
 # facades against lightsim2grid's own batches
 # --------------------------------------------------------------------------------------
-def _pst(mode):
+def _pst(mode: str) -> tuple[LSGrid, int]:
     """lightsim2grid's PhaseControl test grid, solved, and the shifter's id: regulating 7 MW
     above its uncontrolled flow, or limiting its current to 80 % of it"""
     import test_outer_model_cpu as cpu
@@ -750,13 +803,14 @@ def _pst(mode):
     return grid, cpu._pst_id(grid)
 
 
-def _check_rows(sw, ls, grid, n_rows, flows=True):
+def _check_rows(sw: OuterFacade, ls: LsBatch, grid: LSGrid, n_rows: int,
+                flows: bool = True) -> list[OuterRowResult]:
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = _V(sw, grid, n_rows)
     V_ls = np.asarray(ls.get_voltages())[:, buses]
     conv_ls = np.asarray(ls.converged_mask(), dtype=bool)
     status = np.asarray(sw.get_row_status())
-    res, res_ls = sw.get_outer_results(), ls.get_outer_results()
+    res, res_ls = _outer_results(sw), ls.get_outer_results()
     for i in range(n_rows):
         msg = f"row {i}: {res[i].decisions}"
         assert (status[i] == CONVERGED) == bool(conv_ls[i]), msg
@@ -771,14 +825,15 @@ def _check_rows(sw, ls, grid, n_rows, flows=True):
         # the shifter's current at the taps each row settled on
         sw.compute_flows()
         ls.compute_flows()
-        amps = np.asarray(sw.or_amps.to_numpy() if hasattr(sw.or_amps, "to_numpy") else sw.or_amps).reshape(n_rows, -1)
+        amps = np.asarray(sw.or_amps.to_numpy() if hasattr(sw.or_amps,
+                                                           "to_numpy") else sw.or_amps).reshape(n_rows, -1)
         amps_ls = np.asarray(ls.get_flows())
         ok = conv_ls
         np.testing.assert_allclose(amps[ok], amps_ls[ok] * _flow_unit(amps_ls, amps), rtol=1e-7, atol=1e-6)
     return res
 
 
-def _flow_unit(amps_ls, amps):
+def _flow_unit(amps_ls: NDArray[Any], amps: NDArray[Any]) -> float:
     """lightsim2grid's flows in kA, gpusim2grid's in A"""
     return 1000.
 
@@ -787,13 +842,14 @@ def _flow_unit(amps_ls, amps):
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_phase_control_scenario_sweep(mode, init_from_n):
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
     grid, pst = _pst(mode)
     n_rows, n_line = 5, len(grid.get_lines())
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     scale = 1. + 0.03 * np.arange(n_rows)
     rows = [[], [2], [3], [n_line + pst], []]       # the 4th row opens the shifter
@@ -829,6 +885,7 @@ def test_phase_control_scenario_sweep(mode, init_from_n):
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_phase_control_contingency_analysis(mode, init_from_n):
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -851,11 +908,12 @@ def test_phase_control_contingency_analysis(mode, init_from_n):
 @pytest.mark.parametrize("mode", ["ACTIVE_POWER_CONTROL", "CURRENT_LIMITER"])
 def test_phase_control_injection_sweep(mode):
     from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
+
     from gpusim2grid import InjectionSweepGPU
     grid, _ = _pst(mode)
     n_rows = 6
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     scale = 1. + 0.04 * np.arange(n_rows)
     ls = InjectionSweepCPP(grid)
@@ -878,6 +936,7 @@ def test_phase_control_current_violations_at_the_moved_tap():
     """The current check (compute_limit_violations) reads a moved shifter's block at the
     taps its row settled on, as lightsim2grid's (its row trafo blocks)"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     grid, pst = _pst("ACTIVE_POWER_CONTROL")
     lim = np.full(len(grid.get_trafos()), np.nan)
@@ -885,7 +944,7 @@ def test_phase_control_current_violations_at_the_moved_tap():
     grid.set_trafo_current_limit_side1(lim)
     n_rows = 4
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     scale = 1. + 0.03 * np.arange(n_rows)
     ls = ScenarioSweepCPP(grid)
@@ -902,9 +961,11 @@ def test_phase_control_current_violations_at_the_moved_tap():
     sw.compute(batch_size=2)
     res = sw.get_outer_results()
     assert all(r.phase_tap for r in res)      # every row moved it
-    for i, (v, v_ls) in enumerate(zip(sw.get_violations(), ls.get_violations())):
-        pick = lambda vs: [x.value for x in vs if int(x.element_id) == pst and x.element_type.name == "TRAFO"
-                           and x.violation_type.name == "CURRENT"]
+    for i, (v, v_ls) in enumerate(zip(sw.get_violations(), ls.get_violations(), strict=False)):
+        def pick(vs: Sequence[Any]) -> list[float]:
+            return [x.value for x in vs if int(x.element_id) == pst and x.element_type.name == "TRAFO"
+                    and x.violation_type.name == "CURRENT"]
+
         got, ref = pick(v), pick(v_ls)
         assert len(got) == len(ref) == 1, (i, v, v_ls)
         assert got[0] == pytest.approx(ref[0], rel=1e-8)
@@ -916,7 +977,7 @@ def test_phase_control_current_violations_at_the_moved_tap():
 # ratio column and its group's rows), the low voltage generators frozen meanwhile;
 # lightsim2grid's _tap_grid (ReactiveLimits too)
 # --------------------------------------------------------------------------------------
-def _tvc():
+def _tvc() -> tuple[LSGrid, int]:
     import test_outer_model_cpu as cpu
     grid = cpu._tvc_grid("T4-9-1", 12.6, 0.1, reactive_limits=True, use_initial_tap_position=True,
                          max_controlled_nominal_voltage=120.)
@@ -928,6 +989,7 @@ def _tvc():
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_transformer_voltage_control_contingency_analysis(init_from_n):
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -952,13 +1014,14 @@ def test_transformer_voltage_control_contingency_analysis(init_from_n):
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_transformer_voltage_control_scenario_sweep(init_from_n):
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
     grid, _ = _tvc()
     n_rows, n_line = 5, len(grid.get_lines())
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     scale = 1. + 0.02 * np.arange(n_rows)
     rows = [[], [1], [2], [], [3]]
@@ -988,14 +1051,15 @@ def test_transformer_voltage_control_scenario_sweep_row_load_q():
     bus' load Q: the row's own load_q (set_injections_from_elements), as lightsim2grid's
     batch fills the outer view's loads.target_q -- not the grid's"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     grid, _ = _tvc()
     n_rows = 4
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     q_scale = 1. + 0.5 * np.arange(n_rows)
-    rows_q = np.outer(q_scale, load_q)
+    rows_q = cast("NDArray[np.float64]", np.outer(q_scale, load_q))
     ls = ScenarioSweepCPP(grid)
     ls.change_algorithm(OUTER)
     ls.init_from_n_powerflow = False
@@ -1005,7 +1069,8 @@ def test_transformer_voltage_control_scenario_sweep_row_load_q():
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
                           tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
-    sw.set_injections_from_elements(np.outer(np.ones(n_rows), load_p), rows_q, np.outer(np.ones(n_rows), gen_p))
+    sw.set_injections_from_elements(np.outer(np.ones(n_rows), load_p), rows_q,
+                                    np.outer(np.ones(n_rows), gen_p))
     sw.compute(batch_size=2)
     _check_rows(sw, ls, grid, n_rows)
     V = _V(sw, grid, n_rows)
@@ -1017,11 +1082,12 @@ def test_transformer_voltage_control_releases_a_group_past_a_masked_bus(solver_a
     the ReactiveLimits plan, before B8's), the row's plan is the grid's without that entry
     (rl_plan_masked): the release must still find B8's entry, and bus 6 end at its set-point,
     as in lightsim2grid's single solve of the grid without the island."""
-    import test_outer_model_cpu as cpu
     from gpusim2grid import ContingencyAnalysisGPU
+
+    import test_outer_model_cpu as cpu
     GEN_B8, REGULATED, V_SET, TRAFO_5_6, LINES_OF_5, BUS_B6 = 4, 6, 1.06, 2, (7, 8, 9), 5
 
-    def make():
+    def make() -> LSGrid:
         grid = cpu._tvc_grid("T4-9-1", 12.6, 0.1, max_controlled_nominal_voltage=120.)
         grid.set_gen_regulated_bus(GEN_B8, REGULATED)
         grid.change_v_gen(GEN_B8, V_SET)
@@ -1043,27 +1109,30 @@ def test_transformer_voltage_control_releases_a_group_past_a_masked_bus(solver_a
     assert abs(V_ref[REGULATED]) == pytest.approx(V_SET, abs=solver_atol)
 
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, ir_n_steps=1,
-                                handle_disconnected_grid=True, keep_outer_trace=True, init_from_n_powerflow=False,
+                                handle_disconnected_grid=True, keep_outer_trace=True,
+                                init_from_n_powerflow=False,
                                 tol=1e-10 / grid.get_sn_mva())
     ca.add_contingencies_by_branch_id([[len(grid.get_lines()) + TRAFO_5_6, *LINES_OF_5]])
     ca.compute(batch_size=1)
-    msg = "\n".join(ca.get_outer_results()[0].decisions) + "\n---- lightsim2grid\n" + "\n".join(ref_trace)
+    msg = "\n".join(_outer_results(ca)[0].decisions) + "\n---- lightsim2grid\n" + "\n".join(ref_trace)
     assert ca.get_row_status()[0] == CONVERGED, msg
     buses = list(np.asarray(grid.id_ac_solver_to_me(), dtype=int))
     V = ca.V_results.to_numpy().reshape(1, len(buses))[0]
     live = np.isfinite(V)
     assert not live[buses.index(BUS_B6)], msg
     assert abs(V[buses.index(REGULATED)]) == pytest.approx(V_SET, abs=solver_atol), msg
-    np.testing.assert_allclose(V[live], V_ref[np.asarray(buses)][live], rtol=0., atol=solver_atol, err_msg=msg)
+    np.testing.assert_allclose(V[live], V_ref[np.asarray(buses)][live], rtol=0., atol=solver_atol,
+                               err_msg=msg)
 
 
 def test_transformer_voltage_control_injection_sweep():
     from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
+
     from gpusim2grid import InjectionSweepGPU
     grid, _ = _tvc()
     n_rows = 6
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     scale = 1. + 0.03 * np.arange(n_rows)
     ls = InjectionSweepCPP(grid)
@@ -1086,7 +1155,7 @@ def test_transformer_voltage_control_injection_sweep():
 # ShuntVoltageControl: a shunt controller's susceptance a Newton unknown (ShuntControl), its
 # bus' Ybus diagonal patched by value, then dispatched to sections
 # --------------------------------------------------------------------------------------
-def _shunts(bus="B9", target_kv=13.2, sections=(3, 1)):
+def _shunts(bus: str = "B9", target_kv: float = 13.2, sections: tuple[int, int] = (3, 1)) -> LSGrid:
     import test_outer_model_cpu as cpu
     grid = cpu._shunt_grid(bus, target_kv, sections)
     assert grid.ac_pf(np.full(grid.total_bus(), 1. + 0j), MAX_IT, 1e-10).size > 0
@@ -1096,6 +1165,7 @@ def _shunts(bus="B9", target_kv=13.2, sections=(3, 1)):
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_shunt_voltage_control_contingency_analysis(init_from_n):
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -1119,13 +1189,14 @@ def test_shunt_voltage_control_contingency_analysis(init_from_n):
 @pytest.mark.parametrize("init_from_n", [False, True])
 def test_shunt_voltage_control_scenario_sweep(init_from_n):
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
     grid = _shunts()
     n_rows, n_line = 4, len(grid.get_lines())
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     scale = 1. + 0.03 * np.arange(n_rows)
     rows = [[], [1], [], [2]]
@@ -1151,11 +1222,12 @@ def test_shunt_voltage_control_scenario_sweep(init_from_n):
 
 def test_shunt_voltage_control_injection_sweep():
     from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
+
     from gpusim2grid import InjectionSweepGPU
     grid = _shunts()
     n_rows = 6
     load_p = np.asarray(grid.get_load_target_p())
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     scale = 1. + 0.03 * np.arange(n_rows)
     ls = InjectionSweepCPP(grid)
@@ -1178,25 +1250,32 @@ def test_all_seven_loops_together():
     """the four default loops, PhaseControl, TransformerVoltageControl and ShuntVoltageControl
     on one grid (a phase shifter, a ratio tap changer and two regulating shunts), OpenLoadFlow's
     order, against lightsim2grid's contingency analysis"""
-    import sys, os
+    import os
+    import sys
+
     import lightsim2grid
-    sys.path.insert(0, os.path.join(os.path.dirname(lightsim2grid.__file__), "tests"))
+    sys.path.insert(0, os.path.join(os.path.dirname(cast(str, lightsim2grid.__file__)), "tests"))
     import pandas as pd
-    import test_shunt_voltage_control as S
-    import test_phase_control as P
-    from lightsim2grid.algorithm import PhaseControl, TransformerVoltageControl, ShuntVoltageControl
+    from lightsim2grid.algorithm import PhaseControl, ShuntVoltageControl, TransformerVoltageControl
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
+
+    import test_phase_control as P  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
+    import test_shunt_voltage_control as S  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
     net = S._net("B9", 13.2, (3, 1), with_trafo_control=False)
     ptc = pd.DataFrame.from_records(
-        index="id", columns=["id", "target_deadband", "regulation_mode", "low_tap", "tap", "regulating", "regulated_side"],
+        index="id", columns=["id", "target_deadband", "regulation_mode", "low_tap", "tap", "regulating",
+                             "regulated_side"],
         data=[(P.PST, 0., "ACTIVE_POWER_CONTROL", -10, 0, False, "ONE")])
     steps = pd.DataFrame.from_records(index="id", columns=["id", "b", "g", "r", "x", "rho", "alpha"],
-                                      data=[(P.PST, 0., 0., 0., 0.5 * a, 1., float(a)) for a in range(-10, 11)])
+                                      data=[(P.PST, 0., 0., 0., 0.5 * a, 1.,
+                                             float(a)) for a in range(-10, 11)])
     net.create_phase_tap_changers(ptc, steps)
     net.update_phase_tap_changers(id=P.PST, regulation_value=45., regulating=True)
     rtc = pd.DataFrame.from_records(
-        index="id", columns=["id", "target_deadband", "target_v", "oltc", "low_tap", "tap", "regulating", "regulated_side"],
+        index="id", columns=["id", "target_deadband", "target_v", "oltc", "low_tap", "tap", "regulating",
+                             "regulated_side"],
         data=[("T4-7-1", 0.1, 12.0, True, 0, 10, False, "TWO")])
     rsteps = pd.DataFrame.from_records(index="id", columns=["id", "b", "g", "r", "x", "rho"],
                                        data=[("T4-7-1", 0., 0., 0., 0., 0.9 + 0.01 * k) for k in range(21)])
@@ -1207,7 +1286,7 @@ def test_all_seven_loops_together():
         grid.add_outer_loop(loop)
     grid.change_algorithm(OUTER)
     assert grid.ac_pf(np.full(grid.total_bus(), 1. + 0j), MAX_IT, 1e-10).size > 0
-    names = [l.name() for l in grid.get_outer_loops()]
+    names = [loop.name() for loop in grid.get_outer_loops()]
     assert len(names) == 7, names
     assert names[-3:] == ["PhaseControl", "TransformerVoltageControl", "ShuntVoltageControl"], names
     branches = [0, 1, 2, 3]
@@ -1225,18 +1304,21 @@ def test_all_seven_loops_together():
     assert {"PhaseControl", "TransformerVoltageControl", "ShuntVoltageControl"} <= loops_acting, loops_acting
 
 
-def _parallel_ratio_group(target_kv, side2_tap=10):
+def _parallel_ratio_group(target_kv: float, side2_tap: int = 10) -> LSGrid:
     """IEEE 14 with a second transformer in parallel with T4-9-1, both with a ratio tap changer
     regulating bus 9: one ratio group of two members, whose blocks patch the same Ybus
     coefficients"""
-    import sys, os, warnings
+    import os
+    import sys
+
+    import lightsim2grid
     import pandas as pd
     import pypowsybl as pp
-    import lightsim2grid
-    sys.path.insert(0, os.path.join(os.path.dirname(lightsim2grid.__file__), "tests"))
-    import test_transformer_voltage_control as T
+    sys.path.insert(0, os.path.join(os.path.dirname(cast(str, lightsim2grid.__file__)), "tests"))
     from lightsim2grid.algorithm import TransformerVoltageControl
-    net = pp.network.create_ieee14()
+
+    import test_transformer_voltage_control as T  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir, on sys.path at run time
+    net = pp.network.create_ieee14()  # pyright: ignore[reportPrivateImportUsage]  # not in pypowsybl's __all__
     t = net.get_2_windings_transformers(all_attributes=True).loc["T4-9-1"]
     net.create_2_windings_transformers(pd.DataFrame.from_records(
         index="id", columns=["id", "voltage_level1_id", "bus1_id", "voltage_level2_id", "bus2_id",
@@ -1245,8 +1327,9 @@ def _parallel_ratio_group(target_kv, side2_tap=10):
                t.r * 1.3, t.x * 1.3, t.g, t.b)]))
     for name, tap in (("T4-9-1", 10), ("T4-9-2", side2_tap)):
         net.create_ratio_tap_changers(
-            pd.DataFrame.from_records(index="id", columns=["id", "target_deadband", "target_v", "oltc", "low_tap",
-                                                           "tap", "regulating", "regulated_side"],
+            pd.DataFrame.from_records(index="id",
+                                      columns=["id", "target_deadband", "target_v", "oltc", "low_tap",
+                                               "tap", "regulating", "regulated_side"],
                                       data=[(name, 0.1, target_kv, True, 0, tap, False, "TWO")]),
             pd.DataFrame.from_records(index="id", columns=["id", "b", "g", "r", "x", "rho"],
                                       data=[(name, 0., 0., 0., 0., 0.9 + 0.01 * k) for k in range(21)]))
@@ -1264,6 +1347,7 @@ def test_transformer_voltage_control_parallel_group(target_kv, side2_tap):
     """two parallel transformers of one group: the slot's Ybus patched once per transformer,
     in order (one thread per slot), not by racing threads"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     grid = _parallel_ratio_group(target_kv, side2_tap)
     branches = [0, 1, 2, 3]
@@ -1289,6 +1373,7 @@ def test_contingency_analysis_redistribute_slack(init_from_n):
     produces nothing at the grid's target (it loses what the "n" solve moved it by, with
     init_from_n) and a line outage loses no injection: nothing to share there"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -1323,12 +1408,14 @@ def test_contingency_analysis_redistribute_slack(init_from_n):
     # 10 in 1.3.1): pad each contingency to the length this version returns
     conts = batch.my_contingencies()
     n_lists = len(conts[0])
-    key = lambda c: tuple(tuple(sorted(int(e) for e in el)) for el in (tuple(c) + ((),) * n_lists)[:n_lists])
+    def key(c: Sequence[Any]) -> tuple[tuple[int, ...], ...]:
+        return tuple(tuple(sorted(int(e) for e in el)) for el in (tuple(c) + ((),) * n_lists)[:n_lists])
+
     row_ls = {key(c): k for k, c in enumerate(conts)}
     V_ls = np.asarray(batch.get_voltages())[:, buses]
     conv = np.asarray(batch.converged_mask(), dtype=bool)
     status = np.asarray(ca.get_row_status())
-    res, res_ls = ca.get_outer_results(), batch.get_outer_results()
+    res, res_ls = _outer_results(ca), batch.get_outer_results()
     for i, ctg in enumerate(ctgs):
         k = row_ls[key(ctg)]
         msg = f"contingency {ctg}: " + "\n".join(res[i].decisions)
@@ -1351,6 +1438,7 @@ def test_scenario_sweep_redistribute_slack(init_from_n):
     ScenarioSweep: what a row loses -- its own load change, the load it islands on bus 14, the
     generator it disconnects -- shared by its DistributedSlack loop before its first solve"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -1414,14 +1502,15 @@ def test_scenario_sweep_redistribute_slack(init_from_n):
 DIST = "NROuterDist_KLU"
 
 
-def _case14_dist(**kwargs):
+def _case14_dist(**kwargs: Any) -> LSGrid:
     from test_outer_model_cpu import _case14_dist as make
     grid = make(**kwargs)
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     return grid
 
 
-def _compare_moved_targets(res, res_ls, conv, n_rows, atol_mw):
+def _compare_moved_targets(res: Sequence[OuterRowResult], res_ls: Sequence[Any], conv: BoolArray, n_rows: int,
+                           atol_mw: float) -> None:
     for i in range(n_rows):
         if not conv[i]:
             continue
@@ -1448,9 +1537,10 @@ def test_dist_scenario_sweep_matches_lightsim2grid(init_from_n, batch_size, solv
     res, res_ls = sw.get_outer_results(), ls.get_outer_results()
     assert np.asarray(ls.converged_mask(), dtype=bool).all()
     for i, r in enumerate(res):
-        parked_by_a_check = any(" PARK, element %d," % CAPPED_GEN in d for d in r.decisions)
+        parked_by_a_check = any(f" PARK, element {CAPPED_GEN:d}," in d for d in r.decisions)
         assert parked_by_a_check != init_from_n, f"row {i}: " + "\n".join(r.decisions)
-        assert dict(r.gen_target_p)[CAPPED_GEN] == pytest.approx(CAPPED_MAX_P, abs=solver_atol * grid.get_sn_mva())
+        assert dict(r.gen_target_p)[CAPPED_GEN] == pytest.approx(CAPPED_MAX_P,
+                                                                 abs=solver_atol * grid.get_sn_mva())
     _compare_with_batch(_V(sw, grid, N_ROWS), np.asarray(sw.get_row_status()), res, ls, grid, N_ROWS,
                         atol=solver_atol)
     _compare_moved_targets(res, res_ls, np.asarray(ls.converged_mask(), dtype=bool), N_ROWS,
@@ -1463,6 +1553,7 @@ def test_dist_contingency_analysis_matches_lightsim2grid(init_from_n, solver_ato
     ContingencyAnalysis of the same algorithm; a unit a row masks takes no share: it keeps the
     target the row started from (the grid's, or the "n" solve's when resuming from it)"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -1485,7 +1576,7 @@ def test_dist_contingency_analysis_matches_lightsim2grid(init_from_n, solver_ato
     V_ls = np.asarray(batch.get_voltages())[:, buses]
     status = np.asarray(ca.get_row_status())
     conv = np.asarray(batch.converged_mask(), dtype=bool)
-    res, res_ls = ca.get_outer_results(), batch.get_outer_results()
+    res, res_ls = _outer_results(ca), batch.get_outer_results()
     for i in range(n_br):
         msg = f"branch {i}: " + "\n".join(res[i].decisions)
         assert (status[i] == CONVERGED) == bool(conv[i]), msg
@@ -1509,7 +1600,8 @@ def test_dist_contingency_analysis_matches_lightsim2grid(init_from_n, solver_ato
             if np.isfinite(V[i][to_solver[gen.bus_id]]):
                 continue
             n_masked += 1
-            assert moved.get(g, gen.target_p_mw) == pytest.approx(start[g], abs=solver_atol * grid.get_sn_mva()), \
+            assert moved.get(g, gen.target_p_mw) == pytest.approx(start[g],
+                                                                  abs=solver_atol * grid.get_sn_mva()), \
                 f"branch {i}, generator {g}: {moved}"
     assert n_masked > 0
 
@@ -1522,6 +1614,7 @@ def test_dist_resolve_may_converge_without_a_step(init_from_n, solver_atol):
     step changes V by about the tolerance, and the loops then decide on another state (other
     outer iteration counts, a row cycling until max_outer_iterations)"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -1549,7 +1642,7 @@ def test_dist_resolve_may_converge_without_a_step(init_from_n, solver_atol):
     V_ls = np.asarray(batch.get_voltages())[:, np.asarray(grid.id_ac_solver_to_me(), dtype=int)]
     status = np.asarray(ca.get_row_status())
     conv = np.asarray(batch.converged_mask(), dtype=bool)
-    res, res_ls = ca.get_outer_results(), batch.get_outer_results()
+    res, res_ls = _outer_results(ca), batch.get_outer_results()
     for i in range(n_br):
         msg = f"branch {i}: " + "\n".join(res[i].decisions)
         assert (status[i] == CONVERGED) == bool(conv[i]), msg
@@ -1565,6 +1658,7 @@ def test_dist_injection_sweep_matches_lightsim2grid(init_from_n, solver_atol):
     """rows with more load, DistributedSlack the only loop, against lightsim2grid's
     InjectionSweep of the same algorithm: statuses, outer iterations, V and moved targets"""
     from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
+
     from gpusim2grid import InjectionSweepGPU
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
@@ -1589,14 +1683,14 @@ def test_dist_injection_sweep_matches_lightsim2grid(init_from_n, solver_atol):
                            solver_atol * grid.get_sn_mva())
 
 
-def _feeder():
+def _feeder() -> LSGrid:
     """lightsim2grid's TestDistLostPowerParksTheUnitsItSaturates: buses 0-1-2-3 in a line, the
     load at 3; units A (70 MW) and C (20 MW, at most 25) at bus 1, B (80 MW) at bus 2, the
     external grid at bus 0; DistributedSlack and ReactiveLimits (which reserves the buses a
     generator contingency may leave without a regulator; the units' reactive range is ample)"""
     import pandapower as pp
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.algorithm import DistributedSlack, ReactiveLimits
+    from lightsim2grid.network import init_from_pandapower
     net = pp.create_empty_network()
     buses = [pp.create_bus(net, vn_kv=138.) for _ in range(4)]
     for i in range(3):
@@ -1629,6 +1723,7 @@ def test_dist_lost_power_parks_the_units_it_saturates(solver_atol):
     at its bound starts the row parked, so the row needs no outer iteration (lightsim2grid's
     batch, the same)"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ScenarioSweepGPU
     grid = _feeder()
     UNIT_B, UNIT_C = 2, 1
@@ -1645,7 +1740,7 @@ def test_dist_lost_power_parks_the_units_it_saturates(solver_atol):
 
     gen_p = np.array([g.target_p_mw for g in grid.get_generators()])
     load_p = np.asarray(grid.get_load_target_p(), dtype=float)
-    load_q = np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)
+    load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=True,
                           redistribute_slack=True, handle_disconnected_grid=True, keep_outer_trace=True,
                           tol=TOL_MVA / grid.get_sn_mva())
@@ -1661,7 +1756,7 @@ def test_dist_lost_power_parks_the_units_it_saturates(solver_atol):
     assert dict(res.gen_target_p)[UNIT_C] == pytest.approx(25., abs=solver_atol * grid.get_sn_mva()), msg
     # parked by the share before the first solve, never by a check
     assert any("SHARE_LOST_P" in d for d in res.decisions), msg
-    assert not any(" PARK, element %d," % UNIT_C in d for d in res.decisions), msg
+    assert not any(f" PARK, element {UNIT_C:d}," in d for d in res.decisions), msg
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V_ls = np.asarray(ca.get_voltages())[0, buses]
     np.testing.assert_allclose(_V(sw, grid, 1)[0], V_ls, rtol=0., atol=solver_atol, err_msg=msg)
@@ -1673,8 +1768,9 @@ def test_islanded_group_controller_others_held_frees_the_bus(solver_atol):
     gone (never the group's reference, pinned at 0), the regulated bus is free, as in a single
     solve of the grid without the island"""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.algorithm import ReactiveLimits
+    from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ContingencyAnalysisGPU
     REGULATED, CONTROLLERS, LEAF, TARGET = 8, (5, 7), 7, 1.05
     with warnings.catch_warnings():
@@ -1702,11 +1798,12 @@ def test_islanded_group_controller_others_held_frees_the_bus(solver_atol):
 
     n_line = len(grid.get_lines())
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, ir_n_steps=1,
-                                handle_disconnected_grid=True, keep_outer_trace=True, init_from_n_powerflow=False,
+                                handle_disconnected_grid=True, keep_outer_trace=True,
+                                init_from_n_powerflow=False,
                                 tol=TOL_MVA / grid.get_sn_mva())
     ca.add_contingencies_by_branch_id([[n_line + trafo]])
     ca.compute(batch_size=1)
-    msg = "\n".join(ca.get_outer_results()[0].decisions)
+    msg = "\n".join(_outer_results(ca)[0].decisions)
     assert ca.get_row_status()[0] == CONVERGED, msg
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(1, buses.shape[0])[0]
@@ -1720,16 +1817,17 @@ def test_redistribute_slack_a_unit_at_its_bound_stays_there():
     then dropping: sharing the cumulative mismatch from the row's own targets, the unit stays
     at its bound and the row is lightsim2grid's batch"""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
-    from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
     from lightsim2grid.algorithm import DistributedSlack, ReactiveLimits
+    from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+    from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ContingencyAnalysisGPU
     if not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
     TRIPPED, CAPPED, HEADROOM = 0, 2, 2.
 
-    def make(cap):
-        net = pn.case14()
+    def make(cap: float) -> LSGrid:
+        net = cast("pandapowerNet", pn.case14())
         net.gen["min_q_mvar"] = -1e4     # ReactiveLimits only reserves the buses the trip may release
         net.gen["max_q_mvar"] = 1e4
         net.ext_grid["min_q_mvar"] = -1e4
@@ -1769,7 +1867,7 @@ def test_redistribute_slack_a_unit_at_its_bound_stays_there():
                                 tol=TOL_MVA / grid.get_sn_mva())
     ca.add_contingency_gen(TRIPPED)
     ca.compute(batch_size=1)
-    res = ca.get_outer_results()[0]
+    res = _outer_results(ca)[0]
     msg = "\n".join(res.decisions)
     assert ca.get_row_status()[0] == CONVERGED, msg
     assert dict(res.gen_target_p)[CAPPED] == pytest.approx(cap, abs=1e-6), msg

@@ -8,7 +8,11 @@ src/_cpp/contingency/tail_config.hpp): the slot counts the driver runs on (the s
 report built from a fake read-back. No GPU: these run on the GPU-less CI legs too (the GPU
 side is test_continuous_tail.py and test_own_lu.py)."""
 
+from __future__ import annotations
+
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -17,10 +21,14 @@ from gpusim2grid import CudssTailOptions, OwnLuTailOptions
 from gpusim2grid import _options as opt
 from gpusim2grid._options import Resolved, RunContext, build_report
 
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import LinearSolverApplied, TailApplied, TailConfig
 
-def _sizes(plan, n_slots):
+
+def _sizes(plan: Any, n_slots: int) -> list[int]:
     """The slot counts the rounds run on while the live rows leave one by one."""
-    cur, out = n_slots, []
+    cur: int = n_slots
+    out: list[int] = []
     for live in range(n_slots, 0, -1):
         s = _cpp.tail_slots(plan, cur, live)
         if s:
@@ -30,7 +38,7 @@ def _sizes(plan, n_slots):
     return out
 
 
-def _own(f=1, k=1, enabled=1):
+def _own(f: int = 1, k: int = 1, enabled: int = 1) -> TailConfig:
     cfg = _cpp.TailConfig()
     cfg.own_lu.enabled, cfg.own_lu.decrease_start_free_slots, cfg.own_lu.decrease_step_size = enabled, f, k
     return cfg
@@ -149,7 +157,7 @@ def test_coercion_keeps_the_object_and_checks():
     with pytest.raises(ValueError, match="unknown cudss_tail options"):
         opt.coerce_cudss_tail({"max_groups": 3})
     with pytest.raises(TypeError, match="cudss_tail must be a CudssTailOptions"):
-        opt.coerce_cudss_tail(OwnLuTailOptions())
+        opt.coerce_cudss_tail(OwnLuTailOptions())  # pyright: ignore[reportArgumentType]  # deliberately wrong
     with pytest.raises(ValueError, match="own_lu_tail.decrease_step_size must be >= 1"):
         opt.coerce_own_lu_tail({"decrease_step_size": 0})
     with pytest.raises(TypeError, match="cudss_tail.group_size must be an int"):
@@ -157,7 +165,7 @@ def test_coercion_keeps_the_object_and_checks():
 
 
 @pytest.fixture
-def no_defaults():
+def no_defaults() -> Iterator[None]:
     opt.reset_default_options()
     yield
     opt.reset_default_options()
@@ -185,21 +193,22 @@ def test_process_defaults_merge_field_by_field(no_defaults):
 
 
 # ------------------------------------------------------------------------ the report
-def _ls_applied(solver):
-    return SimpleNamespace(valid=True, solver=solver, top=False, pivot_eps=1e-12, refine_all=False, fuse=True,
+def _ls_applied(solver: str) -> LinearSolverApplied:
+    # duck-typed stand-invalid=True, solver=solver, top=False, pivot_eps=1e-12, refine_all=False, fuse=True,
+    return cast("LinearSolverApplied", SimpleNamespace(
                            plan_cache=True, top_block=-1, top_block_large=-1, top_large_until=-1,
                            top_fuse_until=-1, pdl=False, low_rank_requested=False, low_rank_armed=False,
                            low_rank_reason="", low_rank_max_rows=-1, low_rank_max_rhs_rows=-1,
                            low_rank_min_matrices=-1, low_rank_max_mb=0., low_rank_factorizations=0,
-                           low_rank_matrices_seen=0, low_rank_matrices_taken=0)
+                           low_rank_matrices_seen=0, low_rank_matrices_taken=0))
 
 
-def _tail_applied(**kw):
+def _tail_applied(**kw: Any) -> TailApplied:
     a = dict(valid=True, solver="cudss", on=True, reason="", n_slots=512, group_size=15, nb_groups=17,
              decrease_start_free_slots=0, decrease_step_size=0, entered_slots=255, entered_live=250,
              last_slots=15, rounds=30)
     a.update(kw)
-    return SimpleNamespace(**a)
+    return cast("TailApplied", SimpleNamespace(**a))   # duck-typed stand-in
 
 
 def test_report_cudss_default_tail():
@@ -216,8 +225,10 @@ def test_report_cudss_default_tail():
 
 def test_report_tail_off_says_why():
     ta = _tail_applied(on=False, reason="scheduling='chunked'", entered_slots=0)
-    rep = build_report(RunContext(Resolved("cudss", "default"), _ls_applied("cudss"), tail_applied=ta), environ={})
-    assert (rep["cudss_tail.enabled"].applied, rep["cudss_tail.enabled"].note) == ("False", "scheduling='chunked'")
+    rep = build_report(RunContext(Resolved("cudss", "default"), _ls_applied("cudss"), tail_applied=ta),
+                       environ={})
+    assert (rep["cudss_tail.enabled"].applied, rep["cudss_tail.enabled"].note) == ("False",
+                                                                                   "scheduling='chunked'")
     assert rep["cudss_tail.group_size"].applied == "-"
 
 
@@ -235,7 +246,7 @@ def test_report_own_lu_tail_and_a_cudss_argument_without_effect():
 
 def test_report_before_the_first_run():
     rep = build_report(RunContext(Resolved("cudss", "default"), _ls_applied("cudss"),
-                                  tail_applied=SimpleNamespace(valid=False)), environ={})
+                                  tail_applied=cast("TailApplied", SimpleNamespace(valid=False))), environ={})
     assert rep["cudss_tail.enabled"].note == "not run yet"
 
 
@@ -243,10 +254,11 @@ def test_report_before_the_first_run():
 _ENGINES = ("gpusim2grid.contingency_analysis._ContingencyAnalysisSolver",
             "gpusim2grid.injection_sweep._InjectionSweepSolver",
             "gpusim2grid.scenario_sweep._ScenarioSweepSolver")
-_FACADES = ("gpusim2grid.ContingencyAnalysisGPU", "gpusim2grid.InjectionSweepGPU", "gpusim2grid.ScenarioSweepGPU")
+_FACADES = ("gpusim2grid.ContingencyAnalysisGPU", "gpusim2grid.InjectionSweepGPU",
+            "gpusim2grid.ScenarioSweepGPU")
 
 
-def _bare(path):
+def _bare(path: str) -> Any:
     """An instance of the class, its __init__ skipped (no grid, no GPU): only the class's
     attributes are looked at."""
     import importlib

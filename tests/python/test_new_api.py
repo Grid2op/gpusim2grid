@@ -9,10 +9,18 @@ These exercise the grid-object constructors that reuse lightsim2grid's CPU
 base-case solve. Reference values come from lightsim2grid (ContingencyAnalysisCPP
 and the AC reference voltage) via the shared conftest fixtures.
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
 
 pytestmark = requires_gpu
 
@@ -238,7 +246,7 @@ def test_acpf_gpu_presolved_v_false_matches_reference(
         np.abs(V), np.abs(ieee14_base_case["v_ref"]), atol=10 * solver_atol)
 
 
-def _case14_grid_and_poor_seed():
+def _case14_grid_and_poor_seed() -> tuple[LSGrid, ComplexArray, NDArray[np.complex128]]:
     """Fresh (not the shared session-scoped fixture -- this test mutates the
     grid's algo config and solver-side V) case14 grid, its AC reference
     voltage from a flat start, and a deliberately rough seed (magnitude 0.85,
@@ -247,8 +255,8 @@ def _case14_grid_and_poor_seed():
     still hasn't converged after 200 iterations, error growing rather than
     shrinking -- not just "needs more iterations")."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     grid = init_from_pandapower(pn.case14())
     grid.change_algorithm(AlgorithmType.NR_KLU)
@@ -263,7 +271,7 @@ def _case14_grid_and_poor_seed():
     return grid, v_ref, v_poor
 
 
-def _seed_v_solver(grid, v_seed, tol):
+def _seed_v_solver(grid: LSGrid, v_seed: NDArray[np.complex128], tol: float) -> None:
     """Set get_V_solver() to v_seed untouched (0 CPU Newton iterations), so
     the GPU bridge (which always reads V0 from get_V_solver()) sees the exact
     rough seed instead of a CPU-converged answer. See AcPfGPU.ac_pf's own doc
@@ -309,6 +317,7 @@ def test_acpf_gpu_step_scaling_inherits_grid_config(solver_atol):
     it False overrides that inherited config back off, even on the exact same
     grid/seed."""
     from lightsim2grid.lightsim2grid_cpp import ScalingPolicyType
+
     from gpusim2grid import AcPfGPU
 
     grid, v_ref, v_poor = _case14_grid_and_poor_seed()
@@ -377,7 +386,6 @@ def test_injection_sweep_gpu_step_scaling_recovers_convergence():
     from gpusim2grid import InjectionSweepGPU
 
     grid, _, v_poor = _case14_grid_and_poor_seed()
-    n_bus = grid.get_bus_vn_kv().shape[0]
     sn = grid.get_sn_mva()
     Sbus = grid.get_Sbus_solver()
     p_mw = np.tile(Sbus.real * sn, (3, 1))
@@ -406,8 +414,9 @@ def test_acpf_gpu_presolved_v_raises_when_not_converged():
     """init_from_n_powerflow=True must fail loudly if V0 is not actually
     converged for the given Ybus/Sbus/ledger (stale grid, wrong tol_base, ...)."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import AcPfGPU
 
     grid = init_from_pandapower(pn.case14())
@@ -465,9 +474,9 @@ def test_acpf_nr_session_presolved_v_low_level(ieee14_base_case):
 @requires_gpu
 def test_backward_compat_solver_imports():
     """The original low-level wrappers remain importable and constructible."""
+    from gpusim2grid.acpf_nr import AcPfNrSession  # noqa: F401
     from gpusim2grid.contingency_analysis import _ContingencyAnalysisSolver
     from gpusim2grid.injection_sweep import _InjectionSweepSolver
-    from gpusim2grid.acpf_nr import AcPfNrSession  # noqa: F401
 
     assert _ContingencyAnalysisSolver is not None
     assert _InjectionSweepSolver is not None

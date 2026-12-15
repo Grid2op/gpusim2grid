@@ -23,13 +23,27 @@ snapshots:
 Every check is a finite difference, or a one-off lightsim2grid solve with the
 set-point actually changed.
 """
+
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
 
 from conftest import requires_gpu
-from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+    from torch import Tensor
+
+    from gpusim2grid._typing import ComplexArray, LSGrid
+    from gpusim2grid.differentiable import BatchPowerFlow
 
 pytestmark = requires_gpu
 
@@ -47,7 +61,7 @@ NB_ITER, TOL = 20, 1e-11
 EPS = 1e-6
 
 
-def _remote_case14(v_target=None):
+def _remote_case14(v_target: float | None = None) -> tuple[LSGrid, ComplexArray]:
     """Solved case14 with gen 3 (bus 7) remotely regulating bus 9, optionally
     at another set-point (the one-off reference of a batch row)."""
     pytest.importorskip("pandapower")
@@ -56,7 +70,7 @@ def _remote_case14(v_target=None):
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         model = init_from_pandapower(net)
     if not hasattr(model, "set_gen_regulated_bus"):
         pytest.skip("this lightsim2grid build has no set_gen_regulated_bus")
@@ -70,14 +84,14 @@ def _remote_case14(v_target=None):
     return model, V
 
 
-def _pf(grid, **kw):
+def _pf(grid: LSGrid, **kw: Any) -> BatchPowerFlow:
     from gpusim2grid.differentiable import BatchPowerFlow
     kw.setdefault("nb_iter", NB_ITER)
     kw.setdefault("tol_base", TOL)
     return BatchPowerFlow.from_lsgrid(grid, **kw)
 
 
-def _loss(pf, V):
+def _loss(pf: BatchPowerFlow, V: Tensor) -> Tensor:
     """A loss touching every bus magnitude and angle, and every branch flow."""
     n = pf.n_bus
     wr = torch.linspace(0.5, 1.5, n, dtype=RDT, device="cuda")
@@ -90,22 +104,23 @@ def _loss(pf, V):
     return (Vs.real * wr).sum() + (Vs.imag * wi).sum() + 1e-3 * (p1 * wf).sum()
 
 
-def _analytic_and_fd(pf, gen_v, moves, **inputs):
+def _analytic_and_fd(pf: BatchPowerFlow, gen_v: Tensor, moves: Sequence[tuple[int, list[int]]],
+                     **inputs: Any) -> tuple[Tensor, list[tuple[float, float]]]:
     """Gradient of _loss w.r.t. gen_v, and for each (row, [cols]) in `moves` the
     central difference moving those columns TOGETHER; returns
     [(sum of the analytic gradient over cols, fd)]."""
     gv = gen_v.clone().requires_grad_(True)
     _loss(pf, pf(gen_v=gv, **inputs)).backward()
-    out = []
+    out: list[tuple[float, float]] = []
     for row, cols in moves:
-        vals = []
+        vals: list[float] = []
         for sign in (1.0, -1.0):
             x = gen_v.clone()
             x[row, cols] += sign * EPS
             with torch.no_grad():
                 vals.append(_loss(pf, pf(gen_v=x, **inputs)).item())
-        out.append((gv.grad[row, cols].sum().item(), (vals[0] - vals[1]) / (2 * EPS)))
-    return gv.grad, out
+        out.append((nn(gv.grad)[row, cols].sum().item(), (vals[0] - vals[1]) / (2 * EPS)))
+    return nn(gv.grad), out
 
 
 # ---------------------------------------------------------------------------
@@ -120,10 +135,10 @@ def test_gen_v_bus_is_the_regulated_bus():
     me2s = np.asarray(model.id_me_to_ac_solver())
     el = extract_injection_elements(model, n_bus)
     assert el.gen_bus[GEN_REMOTE] == me2s[OWN_BUS]
-    assert el.gen_v_bus[GEN_REMOTE] == me2s[REG_BUS]
+    assert nn(el.gen_v_bus)[GEN_REMOTE] == me2s[REG_BUS]
     local = [g for g, e in enumerate(model.get_generators())
              if e.voltage_regulator_on and g != GEN_REMOTE]
-    assert all(el.gen_v_bus[g] == el.gen_bus[g] for g in local)
+    assert all(nn(el.gen_v_bus)[g] == el.gen_bus[g] for g in local)
 
 
 # ---------------------------------------------------------------------------
@@ -137,7 +152,7 @@ def test_remote_setpoint_matches_one_off_solves(solver_atol):
     v_rows = [1.03, 1.055]
     refs = [_remote_case14(v)[1] for v in v_rows]
     assert abs(abs(refs[0][REG_BUS]) - abs(V_base[REG_BUS])) > 1e-3   # really moves
-    for v, ref in zip(v_rows, refs):
+    for v, ref in zip(v_rows, refs, strict=False):
         assert abs(ref[REG_BUS]) == pytest.approx(v, abs=1e-8)
 
     n = len(v_rows)
@@ -259,15 +274,15 @@ def test_stranded_remote_setpoint_has_no_gradient_after_a_hot_forward(solver_ato
     assert abs(fd1) < 1e-6 and an1 == 0.0
 
 
-def _two_gen_case14():
+def _two_gen_case14() -> tuple[LSGrid, list[int]]:
     """case14 with a 2nd generator on bus 5, regulating it with the first."""
     pp = pytest.importorskip("pandapower")
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net = cast("pandapowerNet", pn.case14())
         pp.create_gen(net, bus=5, p_mw=10.0, vm_pu=float(net.gen.vm_pu.iloc[2]),
                       controllable=True, min_q_mvar=-50., max_q_mvar=50.)
         grid = init_from_pandapower(net)

@@ -160,8 +160,10 @@ class TestHotPath:
         n_gen = len(grid.get_generators())
         sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.05]))
-        gv1 = np.full((2, n_gen), np.nan); gv1[0, 1] = 1.03
-        gv2 = np.full((2, n_gen), np.nan); gv2[1, 2] = 1.02
+        gv1 = np.full((2, n_gen), np.nan)
+        gv1[0, 1] = 1.03
+        gv2 = np.full((2, n_gen), np.nan)
+        gv2[1, 2] = 1.02
         sw.set_gen_v(gv1)
         V1 = _np(sw.compute(batch_size=2))
         sw.set_gen_v(gv2)
@@ -202,9 +204,9 @@ class TestHotPath:
                                               ref.get_violation_counts()[key])
             # Same records; the values differ by rounding noise only (a
             # refactorized solve vs a first factorization).
-            for got, exp in zip(sw.get_violations(), ref.get_violations()):
+            for got, exp in zip(sw.get_violations(), ref.get_violations(), strict=False):
                 assert len(got) == len(exp) > 0
-                for g, e in zip(got, exp):
+                for g, e in zip(got, exp, strict=False):
                     assert (g.element_type, g.element_id, g.side, g.violation_type,
                             g.limit) == (e.element_type, e.element_id, e.side,
                                          e.violation_type, e.limit)

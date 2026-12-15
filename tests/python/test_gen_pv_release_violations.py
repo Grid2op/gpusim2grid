@@ -21,11 +21,21 @@ reactive limit, and a variant where that machine sits on a leaf and regulates
 bus 1 remotely (tripping the leaf's line strands the machine).
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid import _gpusim2grid as _cpp
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -33,13 +43,17 @@ pytestmark = [
                        reason="needs the bridge built against a lightsim2grid with can_be_pv"),
 ]
 
+#: one release record: (element id, LOW/HIGH_VOLTAGE_AT_M*_Q, value, limit), kV
+Release = tuple[int, int, float, float]
+
 GEN, LOW_VM, HIGH_VM = 5, 9, 10   # ViolationElementType.GENERATOR, LOW/HIGH_VOLTAGE_AT_M*_Q
 VN_KV = 138.
 PINNED = 1
 MAX_IT, TOL = 30, 1e-11
 
 
-def _pinned_grid(target_vm=1.10, at_min=True, flagged=True):
+def _pinned_grid(target_vm: float = 1.10, at_min: bool = True,
+                 flagged: bool = True) -> tuple[LSGrid, NDArray[np.complex128]]:
     """The 4-bus radial feeder 0-1-2-3 (80 MW / 60 MVAr load on bus 3), gen 0
     the PV slack on bus 0, gen 1 a PQ machine on bus 1 pinned at its min_q (or
     max_q) -- lightsim2grid's own TestGenPvReleaseFromPython grid, solved."""
@@ -56,7 +70,7 @@ def _pinned_grid(target_vm=1.10, at_min=True, flagged=True):
                               np.array([0., min_q if at_min else max_q]), [True, False],
                               np.array([-1e3, min_q]), np.array([1e3, max_q]), np.array([0, 1]))
     if flagged:
-        grid.set_gen_can_be_pv(np.array([False, True]))
+        grid.set_gen_can_be_pv(np.array([False, True]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.add_gen_slackbus(0, 1.)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
@@ -64,7 +78,7 @@ def _pinned_grid(target_vm=1.10, at_min=True, flagged=True):
     return grid, V
 
 
-def _remote_pinned_grid():
+def _remote_pinned_grid() -> tuple[LSGrid, NDArray[np.complex128]]:
     """The same feeder plus a leaf bus 4 hanging off bus 1 (line 3): the pinned
     machine sits on bus 4 and regulates bus 1 remotely. Tripping line 3
     strands the machine while the bus it regulates stays live."""
@@ -81,7 +95,7 @@ def _remote_pinned_grid():
                               np.array([0., min_q]), [True, False],
                               np.array([-1e3, min_q]), np.array([1e3, max_q]), np.array([0, 4]))
     grid.set_gen_regulated_bus(1, 1)
-    grid.set_gen_can_be_pv(np.array([False, True]))
+    grid.set_gen_can_be_pv(np.array([False, True]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.add_gen_slackbus(0, 1.)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
@@ -89,14 +103,15 @@ def _remote_pinned_grid():
     return grid, V
 
 
-def _release(viols):
+def _release(viols: Iterable[Any]) -> list[Release]:
     """[(gen_id, type, value, limit)] of the release records only."""
     return [(int(v.element_id), int(v.violation_type), float(v.value), float(v.limit))
             for v in viols
             if int(v.element_type) == GEN and int(v.violation_type) in (LOW_VM, HIGH_VM)]
 
 
-def _ls_ca(grid, branches, handle_disconnected_grid=False, tol_vm_pu=0.):
+def _ls_ca(grid: LSGrid, branches: Iterable[int], handle_disconnected_grid: bool = False,
+           tol_vm_pu: float = 0.) -> Any:
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
     ca = ContingencyAnalysisCPP(grid)
     ca.compute_physical_violations = True
@@ -109,7 +124,8 @@ def _ls_ca(grid, branches, handle_disconnected_grid=False, tol_vm_pu=0.):
     return ca
 
 
-def _gpu_ca(grid, branches, handle_disconnected_grid=False, tol_vm_pu=0.):
+def _gpu_ca(grid: LSGrid, branches: Iterable[int], handle_disconnected_grid: bool = False,
+            tol_vm_pu: float = 0.) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
                                 handle_disconnected_grid=handle_disconnected_grid)
@@ -120,14 +136,14 @@ def _gpu_ca(grid, branches, handle_disconnected_grid=False, tol_vm_pu=0.):
     return ca
 
 
-def _assert_same(ref, got, atol_kv):
+def _assert_same(ref: Sequence[Release], got: Sequence[Release], atol_kv: float) -> None:
     assert [x[:2] for x in ref] == [x[:2] for x in got], f"{ref} vs {got}"
-    for a, b in zip(ref, got):
+    for a, b in zip(ref, got, strict=False):
         np.testing.assert_allclose(b[2], a[2], atol=atol_kv)
         np.testing.assert_allclose(b[3], a[3], atol=atol_kv)
 
 
-def _kv_atol(solver_atol):
+def _kv_atol(solver_atol: float) -> float:
     return 10. * VN_KV * solver_atol
 
 
@@ -211,7 +227,7 @@ def test_stranded_machine_releases_nothing(solver_atol):
 
 
 # ---------------------------------------------------------- scenario sweep
-def _rows(grid, n):
+def _rows(grid: LSGrid, n: int) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     load_p, load_q = (np.asarray(a, dtype=np.float64) for a in grid.get_loads_res_full()[:2])
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=np.float64)
     rep = lambda a: np.repeat(a[None, :], n, axis=0)   # noqa: E731
@@ -226,6 +242,7 @@ def test_scenario_sweep_row_targets_match_lightsim2grid(solver_atol):
     that disconnects the machine reports nothing. A hot re-run with other
     targets reports afresh."""
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     grid, V0 = _pinned_grid(1.10, at_min=True)
     n_gen = len(grid.get_generators())
@@ -236,7 +253,7 @@ def test_scenario_sweep_row_targets_match_lightsim2grid(solver_atol):
     gens_off[3, PINNED] = True
     load_p, load_q, gen_p = _rows(grid, 4)
 
-    def ref(gv):
+    def ref(gv: NDArray[np.float64]) -> list[list[Release]]:
         ls = ScenarioSweepCPP(grid)
         ls.compute_physical_violations = True
         ls.physical_violation_tol_mva = 0.
@@ -260,7 +277,7 @@ def test_scenario_sweep_row_targets_match_lightsim2grid(solver_atol):
     expected = ref(gen_v)
     got = [_release(r) for r in sw.get_physical_violations()]
     assert [len(r) for r in expected] == [1, 0, 1, 0]
-    for a, b in zip(expected, got):
+    for a, b in zip(expected, got, strict=False):
         _assert_same(a, b, _kv_atol(solver_atol))
 
     n_built = sw.source_build_counter
@@ -271,7 +288,7 @@ def test_scenario_sweep_row_targets_match_lightsim2grid(solver_atol):
     assert sw.source_build_counter == n_built                    # hot
     expected = ref(gen_v2)
     assert [len(r) for r in expected] == [0, 1, 1, 0]
-    for a, b in zip(expected, [_release(r) for r in sw.get_physical_violations()]):
+    for a, b in zip(expected, [_release(r) for r in sw.get_physical_violations()], strict=False):
         _assert_same(a, b, _kv_atol(solver_atol))
 
 
@@ -297,7 +314,7 @@ def test_injection_sweep_row_targets(solver_atol):
 SVC_EL = 7   # ViolationElementType.SVC
 
 
-def _frozen_svc_grid(target_vm=1.0, flagged=True):
+def _frozen_svc_grid(target_vm: float = 1.0, flagged: bool = True) -> tuple[LSGrid, NDArray[np.complex128]]:
     """The feeder with gen 0 alone, and a fixed-Q SVC on bus 2 frozen at the absorbing end
     of its range at `target_vm` -- lightsim2grid's own test_svc_can_be_pv grid, solved."""
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -316,14 +333,14 @@ def _frozen_svc_grid(target_vm=1.0, flagged=True):
                    np.array([0.]), np.array([b_min]), np.array([b_max]),
                    np.array([2], dtype=np.int32), np.array([2], dtype=np.int32))
     if flagged:
-        grid.set_svc_can_be_pv(np.array([True]))
+        grid.set_svc_can_be_pv(np.array([True]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
     assert V.shape[0] > 0
     return grid, V
 
 
-def _svc_release(viols):
+def _svc_release(viols: Iterable[Any]) -> list[Release]:
     return [(int(v.element_id), int(v.violation_type), float(v.value), float(v.limit))
             for v in viols
             if int(v.element_type) == SVC_EL and int(v.violation_type) in (LOW_VM, HIGH_VM)]
@@ -353,16 +370,17 @@ def test_frozen_svc_release_matches_single_solve(solver_atol):
 HVDC_EL = 4   # ViolationElementType.HVDC
 
 
-def _has_hvdc_flag():
+def _has_hvdc_flag() -> bool:
     try:
-        from lightsim2grid.lightsim2grid_cpp import LSGrid
         import pypowsybl  # noqa: F401
+        from lightsim2grid.lightsim2grid_cpp import LSGrid
     except ImportError:
         return False
     return hasattr(LSGrid, "set_hvdc_can_be_pv")
 
 
-@pytest.mark.skipif(not _has_hvdc_flag(), reason="needs pypowsybl and a lightsim2grid with LSGrid.set_hvdc_can_be_pv")
+@pytest.mark.skipif(not _has_hvdc_flag(),
+                    reason="needs pypowsybl and a lightsim2grid with LSGrid.set_hvdc_can_be_pv")
 def test_frozen_vsc_station_release_matches_single_solve(solver_atol):
     """lightsim2grid's own test_hvdc_can_be_pv case: VSC2 (side 2 of HVDC1 of the four
     substations network) frozen by the bake at its max_q, its target then lowered below the
@@ -370,10 +388,10 @@ def test_frozen_vsc_station_release_matches_single_solve(solver_atol):
     import pypowsybl as pp
     import pypowsybl.loadflow as lf
     from lightsim2grid.network import bake_outer_loops, init_from_pypowsybl
-    n = pp.network.create_four_substations_node_breaker_network()
+    n = pp.network.create_four_substations_node_breaker_network()  # pyright: ignore[reportPrivateImportUsage]  # not in pypowsybl's __all__
     n.update_vsc_converter_stations(id="VSC2", target_v=412., max_q=130.)
     n.update_vsc_converter_stations(id="VSC2", voltage_regulator_on=True)
-    lf.run_ac(n)
+    lf.run_ac(n)  # pyright: ignore[reportPrivateImportUsage]  # not in pypowsybl's __all__
     pinned = bake_outer_loops(n)
     n.update_vsc_converter_stations(id="VSC2", target_v=409.)
     grid = init_from_pypowsybl(n, sort_index=False, buses_for_sub=False, can_be_pv=pinned)
@@ -385,9 +403,10 @@ def test_frozen_vsc_station_release_matches_single_solve(solver_atol):
     hv = [k for k in range(plan.n_entries) if int(plan.el_type[k]) == HVDC_EL]
     assert len(hv) == 1 and int(plan.side[hv[0]]) == 2 and int(plan.gen_id[hv[0]]) == 0
 
-    def rel(viols):
+    def rel(viols: Iterable[Any]) -> list[tuple[int, int, int, float, float]]:
         return [(int(v.element_id), int(v.side), int(v.violation_type), float(v.value), float(v.limit))
-                for v in viols if int(v.element_type) == HVDC_EL and int(v.violation_type) in (LOW_VM, HIGH_VM)]
+                for v in viols
+                if int(v.element_type) == HVDC_EL and int(v.violation_type) in (LOW_VM, HIGH_VM)]
     ref = rel(grid.get_physical_violations(True, 0., 0.))
     assert [x[:3] for x in ref] == [(0, 2, HIGH_VM)]
     from gpusim2grid import ContingencyAnalysisGPU

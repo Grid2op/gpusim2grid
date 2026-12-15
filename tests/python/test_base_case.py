@@ -9,10 +9,18 @@ Each test solves the IEEE 14-bus base case on the GPU and compares against
 the lightsim2grid KLU reference.  No contingency patching here — just the
 plain solver pipeline.
 """
-import numpy as np
-import pytest
 
-from conftest import compute_pq_mismatch, requires_gpu, _is_fp32
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from conftest import _is_fp32, compute_pq_mismatch, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import AcPfTimings
+    from gpusim2grid._typing import ComplexArray
 
 
 pytestmark = requires_gpu
@@ -28,7 +36,8 @@ _REPRODUCIBILITY_TOL = 1e-6 if _is_fp32() else 1e-10
 # ---------------------------------------------------------------------------
 
 class TestAcNrPowerFlow:
-    def _run_gpu(self, d, max_iter=10, tol=1e-6):
+    def _run_gpu(self, d: dict[str, Any], max_iter: int = 10,
+                 tol: float = 1e-6) -> tuple[ComplexArray, AcPfTimings]:
         from gpusim2grid.acpf_nr import acpf_nr_gpu
         v_out = np.zeros(d["n_bus"], dtype=complex)
         timings = acpf_nr_gpu(

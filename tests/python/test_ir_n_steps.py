@@ -14,15 +14,22 @@ refinement (one residual, one more solve) recovers the lost accuracy.
 The facades are built in explicit-array mode, so the tests do not depend on
 whether the lightsim2grid bridge was compiled in.
 """
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, cast
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
+
+if TYPE_CHECKING:
+    import scipy.sparse as sp
 
 pytestmark = requires_gpu
 
 
-def _tuple(d):
+def _tuple(d: dict[str, Any]) -> tuple[Any, ...]:
     return (d["Ybus"], d["v_init"].copy(), d["Sbus"],
             d["slack"], d["slack_weights"], d["pv"], d["pq"])
 
@@ -117,15 +124,16 @@ class TestBatchFacades:
         assert sweep.ir_n_steps == 0
 
 
-def _saddle_point_matrix(n=200):
+def _saddle_point_matrix(n: int = 200) -> sp.csr_matrix:
     """[[H, Bᵀ], [B, 0]]: the zero block leaves cuDSS's static pivoting pivots
     to perturb, so the factors alone solve it only approximately."""
     import scipy.sparse as sp
     m = n // 4
-    B = sp.random(m, n, density=0.05, random_state=2)
-    H = sp.random(n, n, density=0.02, random_state=3)
+    # scipy's stubs list `rng` only; `random_state` is still accepted
+    B = sp.random(m, n, density=0.05, random_state=2)  # pyright: ignore[reportCallIssue]
+    H = sp.random(n, n, density=0.02, random_state=3)  # pyright: ignore[reportCallIssue]
     H = H + H.T + 4 * sp.eye(n)
-    K = sp.bmat([[H, B.T], [B, None]], format="csr")
+    K = cast("sp.csr_matrix", sp.bmat([[H, B.T], [B, None]], format="csr"))
     K.sort_indices()
     return K
 
@@ -137,10 +145,12 @@ def test_refinement_keeps_a_saddle_point_solve_accurate():
     checked."""
     from gpusim2grid import _gpusim2grid as c
     K = _saddle_point_matrix()
+    dim = K.shape[0] if K.shape is not None else 0   # scipy types shape Optional
     res = {}
     for n in (0, 2):
-        r = c.benchmark_cudss_batch_raw(K.shape[0], K.indptr.astype(np.int32),
-                                        K.indices.astype(np.int32), K.data, 4, 1,
+        # pybind takes an ndarray for its std::vector arguments (typed Sequence)
+        r = c.benchmark_cudss_batch_raw(dim, K.indptr.astype(np.int32),  # pyright: ignore[reportArgumentType]
+                                        K.indices.astype(np.int32), K.data, 4, 1,  # pyright: ignore[reportArgumentType]
                                         ir_n_steps=n)
         assert r.n_nonfinite_slots == 0
         res[n] = r.max_rel_residual

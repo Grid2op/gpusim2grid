@@ -11,15 +11,38 @@ the DistributedSlack share of a unit on a bus a row strands, and redistribute_sl
 storage unit taking part in the slack.
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
-from test_outer_loops_batch import (OUTER, MAX_IT, TOL_MVA, CONVERGED, OUTER_FAILED, OUTER_UNSTABLE,
-                                    UNREALISTIC, _case14, _rows, _v_batch, _V)
+
+from conftest import requires_gpu
+from test_outer_loops_batch import (
+    _V,
+    CONVERGED,
+    MAX_IT,
+    OUTER,
+    OUTER_FAILED,
+    OUTER_UNSTABLE,
+    TOL_MVA,
+    UNREALISTIC,
+    _case14,
+    _outer_results,
+    _rows,
+    _v_batch,
+)
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid._gpusim2grid import OuterRowResult
+    from gpusim2grid._typing import BoolArray, ComplexArray, LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -28,21 +51,23 @@ pytestmark = [
     pytest.mark.skipif(bool(_cpp.is_fp32), reason="parity with lightsim2grid's double-precision NR"),
 ]
 
-ATOL_V = 1e-8   # test_outer_loops_batch.py's parity tolerance (FP64 only, see pytestmark)
+ATOL_V: float = 1e-8   # test_outer_loops_batch.py's parity tolerance (FP64 only, see pytestmark)
 
 
-def _skip_without_resume(init_from_n):
+def _skip_without_resume(init_from_n: bool) -> None:
     if init_from_n and not getattr(_cpp, "have_ls2g_outer_resume", False):
         pytest.skip("lightsim2grid without its loops' state accessors")
 
 
-def _compare_rows(V, status, res, V_ls, conv_ls, res_ls, rows=None, rows_ls=None, decisions=False):
+def _compare_rows(V: ComplexArray, status: NDArray[Any], res: Sequence[OuterRowResult], V_ls: ComplexArray,
+                  conv_ls: BoolArray, res_ls: Sequence[Any], rows: Iterable[int] | None = None,
+                  rows_ls: Iterable[int] | None = None, decisions: bool = False) -> None:
     """per row: converged on both sides or on neither, same outer status and outer iteration
     count, the finite entries of V equal to lightsim2grid's (a masked bus is NaN on the GPU);
     with ``decisions`` the outer decisions too (needs keep_outer_trace on both sides)"""
     rows = range(len(status)) if rows is None else rows
     rows_ls = rows if rows_ls is None else rows_ls
-    for i, k in zip(rows, rows_ls):
+    for i, k in zip(rows, rows_ls, strict=False):
         msg = f"row {i}: " + "\n".join(res[i].decisions)
         assert (status[i] == CONVERGED) == bool(conv_ls[k]), msg
         assert int(res[i].status) == int(res_ls[k].status), msg
@@ -58,15 +83,21 @@ def _compare_rows(V, status, res, V_ls, conv_ls, res_ls, rows=None, rows_ls=None
 # --------------------------------------------------------------------------------------
 # 1. ReactiveLimits robust mode: switched off, or the band the loop's own parameters give
 # --------------------------------------------------------------------------------------
-def _remote_controller_grid(driver_robust=True, driver_vmax=None, loop_kwargs=None):
+def _remote_controller_grid(driver_robust: bool = True, driver_vmax: float | None = None,
+                            loop_kwargs: dict[str, Any] | None = None) -> LSGrid:
     """case14 whose bus 8 generator (a wide reactive range) regulates bus 7 remotely (its own
     bus at about 1.156 pu, test_outer_loops_batch._case14_remote_controller), the outer-loop
     driver's robust flag / maximum realistic voltage set as given, and -- with loop_kwargs --
     the grid's four default loops rebuilt with ReactiveLimits(**loop_kwargs)"""
     import pandapower.networks as pn
+    from lightsim2grid.algorithm import (
+        DistributedSlack,
+        HvdcAcEmulationLimits,
+        ReactiveLimits,
+        VoltageMonitoring,
+    )
     from lightsim2grid.network import init_from_pandapower
-    from lightsim2grid.algorithm import DistributedSlack, HvdcAcEmulationLimits, VoltageMonitoring, ReactiveLimits
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.
     net.gen["max_q_mvar"] = 15.
     net.gen.loc[net.gen.bus == 7, ["min_q_mvar", "max_q_mvar"]] = (-300., 300.)
@@ -95,10 +126,13 @@ def _remote_controller_grid(driver_robust=True, driver_vmax=None, loop_kwargs=No
     return grid
 
 
-def _n1_both(grid, init_from_n):
+def _n1_both(grid: LSGrid, init_from_n: bool) -> tuple[ComplexArray, NDArray[Any], list[OuterRowResult],
+                                                       ComplexArray,
+                                                       BoolArray, list[Any]]:
     """every branch tripped in turn, handle_disconnected_grid, on lightsim2grid's
     ContingencyAnalysisCPP and on ContingencyAnalysisGPU (keep_outer_trace)"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
     batch = ContingencyAnalysisCPP(grid)
@@ -116,11 +150,11 @@ def _n1_both(grid, init_from_n):
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(n_br, n_bus)
     V_ls = np.asarray(batch.get_voltages())[:, buses]
-    return (V, np.asarray(ca.get_row_status()), ca.get_outer_results(),
+    return (V, np.asarray(ca.get_row_status()), _outer_results(ca),
             V_ls, np.asarray(batch.converged_mask(), dtype=bool), batch.get_outer_results())
 
 
-def _nb_unrealistic_switches(res):
+def _nb_unrealistic_switches(res: Iterable[OuterRowResult]) -> int:
     return sum(any("PV_TO_PQ_UNREALISTIC" in d for d in r.decisions) for r in res)
 
 
@@ -137,7 +171,8 @@ def test_robust_mode_off_never_releases_the_remote_controller(where, init_from_n
     if where == "driver":
         grid = _remote_controller_grid(driver_robust=False, driver_vmax=1.16)
     else:
-        grid = _remote_controller_grid(driver_robust=True, driver_vmax=1.16, loop_kwargs={"robust_mode": False})
+        grid = _remote_controller_grid(driver_robust=True, driver_vmax=1.16,
+                                       loop_kwargs={"robust_mode": False})
     V, status, res, V_ls, conv_ls, res_ls = _n1_both(grid, init_from_n)
     assert _nb_unrealistic_switches(res) == 0
     assert conv_ls.any()
@@ -165,7 +200,8 @@ def test_robust_mode_driver_band_ignored_when_the_loop_sets_its_own():
     """The converse: the driver's band at 1.16 (which would release the remote controller) but
     the loop's own max_realistic_voltage at 2 pu: no row records PV_TO_PQ_UNREALISTIC, and
     every row matches lightsim2grid's ContingencyAnalysisCPP"""
-    grid = _remote_controller_grid(driver_robust=True, driver_vmax=1.16, loop_kwargs={"max_realistic_voltage": 2.})
+    grid = _remote_controller_grid(driver_robust=True, driver_vmax=1.16,
+                                   loop_kwargs={"max_realistic_voltage": 2.})
     V, status, res, V_ls, conv_ls, res_ls = _n1_both(grid, False)
     assert _nb_unrealistic_switches(res) == 0
     assert conv_ls.any()
@@ -184,6 +220,7 @@ def test_scenario_sweep_outer_failure_is_divergence():
     converged() is False; every converged row (convergence matches lightsim2grid's) reports
     high-voltage violations and converged() True"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
     grid = _case14()
@@ -237,10 +274,11 @@ def test_scenario_sweep_outer_failure_is_divergence():
 # 3. The host model's cached load state (units0_, resume0_*, rl_plan_masked): rows that
 #    change what it is built from next to rows that do not, in one batch
 # --------------------------------------------------------------------------------------
-def _gen_targets_match(res, res_ls, rows, rows_ls=None, atol=1e-6):
+def _gen_targets_match(res: Sequence[OuterRowResult], res_ls: Sequence[Any], rows: Iterable[int],
+                       rows_ls: Iterable[int] | None = None, atol: float = 1e-6) -> None:
     """same generators with a moved target (gen_target_p) on both sides, at the same values"""
     rows_ls = rows if rows_ls is None else rows_ls
-    for i, k in zip(rows, rows_ls):
+    for i, k in zip(rows, rows_ls, strict=False):
         mine, ref = dict(res[i].gen_target_p), dict(res_ls[k].gen_target_p)
         assert sorted(mine) == sorted(ref), (i, mine, ref)
         for g in ref:
@@ -262,8 +300,9 @@ def test_cached_load_state_rows_in_one_batch(init_from_n, injections):
     _lines / _trafos, handle_disconnected_grid=True): convergence, outer status and
     iteration count, finite V entries, and the generators' moved targets (gen_target_p)"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
-    from gpusim2grid._ls2g_utils import extract_injection_elements, build_bus_injections
+    from gpusim2grid._ls2g_utils import build_bus_injections, extract_injection_elements
     _skip_without_resume(init_from_n)
     grid = _case14()
     gens = grid.get_generators()
@@ -306,7 +345,8 @@ def test_cached_load_state_rows_in_one_batch(init_from_n, injections):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                          keep_outer_trace=True, handle_disconnected_grid=True, tol=TOL_MVA / grid.get_sn_mva())
+                          keep_outer_trace=True, handle_disconnected_grid=True,
+                          tol=TOL_MVA / grid.get_sn_mva())
     if injections == "elements":
         sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     else:
@@ -345,6 +385,7 @@ def test_distributed_slack_no_share_on_a_stranded_bus(init_from_n):
     nothing it has one. Every row matches lightsim2grid's ScenarioSweepCPP
     (convergence, outer status and iteration count, finite V entries, gen_target_p)"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     _skip_without_resume(init_from_n)
     grid = _case14()
@@ -374,7 +415,8 @@ def test_distributed_slack_no_share_on_a_stranded_bus(init_from_n):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                          keep_outer_trace=True, handle_disconnected_grid=True, tol=TOL_MVA / grid.get_sn_mva())
+                          keep_outer_trace=True, handle_disconnected_grid=True,
+                          tol=TOL_MVA / grid.get_sn_mva())
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_topology([[n_line + t for t in trafos[r]] for r in range(n_rows)])
     sw.compute(batch_size=2)
@@ -400,7 +442,8 @@ def test_distributed_slack_no_share_on_a_stranded_bus(init_from_n):
 # --------------------------------------------------------------------------------------
 # 5. redistribute_slack with a storage unit taking part in the slack
 # --------------------------------------------------------------------------------------
-def _case14_with_storage(sto_bus=3, weight=300., p_range=(-50., 50.)):
+def _case14_with_storage(sto_bus: int = 3, weight: float = 300.,
+                         p_range: tuple[float, float] = (-50., 50.)) -> LSGrid:
     """_case14 plus one storage unit on a load bus (not regulating, at 0 MW), flagged as a
     DistributedSlack participant (set_storage_can_participate_slack, weight 300, the
     generators' weight) with active limits [-50, 50] MW (generator convention), solved again
@@ -428,6 +471,7 @@ def test_redistribute_slack_with_a_storage_participant(init_from_n, p_range):
     redistribute_slack=True: convergence, outer status and iteration count, finite V entries,
     gen_target_p and storage_target_p"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     _skip_without_resume(init_from_n)
     grid = _case14_with_storage(p_range=p_range)
@@ -451,17 +495,19 @@ def test_redistribute_slack_with_a_storage_participant(init_from_n, p_range):
     # lightsim2grid orders its contingencies (test_outer_loops_batch's redistribute_slack test)
     conts = batch.my_contingencies()
     n_lists = len(conts[0])
-    key = lambda c: tuple(tuple(sorted(int(e) for e in el)) for el in (tuple(c) + ((),) * n_lists)[:n_lists])
+    def key(c: Sequence[Any]) -> tuple[tuple[int, ...], ...]:
+        return tuple(tuple(sorted(int(e) for e in el)) for el in (tuple(c) + ((),) * n_lists)[:n_lists])
+
     row_ls = {key(c): k for k, c in enumerate(conts)}
     rows_ls = [row_ls[key(c)] for c in ctgs]
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V_ls = np.asarray(batch.get_voltages())[:, buses]
     conv_ls = np.asarray(batch.converged_mask(), dtype=bool)
     assert conv_ls.all(), conv_ls
-    res, res_ls = ca.get_outer_results(), batch.get_outer_results()
+    res, res_ls = _outer_results(ca), batch.get_outer_results()
     _compare_rows(V, np.asarray(ca.get_row_status()), res, V_ls, conv_ls, res_ls, range(n_ctg), rows_ls)
     _gen_targets_match(res, res_ls, range(n_ctg), rows_ls)
-    for i, k in zip(range(n_ctg), rows_ls):
+    for i, k in zip(range(n_ctg), rows_ls, strict=False):
         mine, ref = dict(res[i].storage_target_p), dict(res_ls[k].storage_target_p)
         msg = f"contingency {ctgs[i]}: {mine} vs {ref}\n" + "\n".join(res[i].decisions)
         assert sorted(mine) == sorted(ref), msg

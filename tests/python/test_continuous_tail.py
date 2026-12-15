@@ -18,24 +18,34 @@ with the outer loops the model's slot state. HVDC, voltage-control groups and th
 BranchControl / ShuntControl slots are not exercised by these grids.
 """
 
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+    from gpusim2grid.enums import PrecisionName
+    Outcome = tuple[NDArray[Any], NDArray[Any], ComplexArray]
 
 pytestmark = requires_gpu
 
-PREC = "fp32" if _cpp.is_fp32 else "fp64"
+PREC: PrecisionName = "fp32" if _cpp.is_fp32 else "fp64"
 CONVERGED, NOT_SIMULATED = 0, 3
 
 
-def _grid(case, distributed=False):
+def _grid(case: str, distributed: bool = False) -> LSGrid:
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -51,11 +61,11 @@ def _grid(case, distributed=False):
 
 
 @pytest.fixture(scope="module")
-def case118():
+def case118() -> LSGrid:
     return _grid("case118")
 
 
-def _same_rows(runs, ref, solver_atol):
+def _same_rows(runs: dict[Any, Outcome], ref: Outcome, solver_atol: float) -> None:
     """every run: the reference's statuses and iterations; on its converged
     rows its NaN pattern and V (a row that never converges amplifies the other
     handle's rounding over its iterations: its last iterate is not compared)"""
@@ -69,7 +79,7 @@ def _same_rows(runs, ref, solver_atol):
         np.testing.assert_allclose(V[m], V0[m], rtol=0, atol=solver_atol, err_msg=str(key))
 
 
-def _outcome(obj, n_rows):
+def _outcome(obj: ContingencyAnalysisGPU | ScenarioSweepGPU | InjectionSweepGPU, n_rows: int) -> Outcome:
     return (np.asarray(obj.get_row_status()), np.asarray(obj.get_row_iterations()),
             obj.V_results.to_numpy().reshape(n_rows, -1))
 
@@ -223,8 +233,8 @@ def test_outer_loops(solver_atol):
     re-solving them in their slot, and with the tail on each row keeps its outer and Newton
     iteration counts and its decisions (the actions and elements; their values agree up
     to the other handle's rounding)."""
-    from test_outer_loops_batch import _case14, _rows, _gpu, N_ROWS
     import test_outer_loops_batch as T
+    from test_outer_loops_batch import N_ROWS, _case14, _rows
     grid = _case14()
     rows = _rows(grid, n_rows=3 * N_ROWS)
     rows["lines"] = [[1 + i % 8] for i in range(3 * N_ROWS)]
@@ -265,7 +275,8 @@ def test_settings_and_when_the_tail_stays_off(case118):
     assert ca.cudss_tail == CudssTailOptions() and ca.own_lu_tail == OwnLuTailOptions()
     cfg = ca.solver._resolved_tail_config()
     assert (cfg.cudss.enabled, cfg.cudss.group_size, cfg.cudss.nb_groups) == (1, 15, -1)
-    assert (cfg.own_lu.enabled, cfg.own_lu.decrease_start_free_slots, cfg.own_lu.decrease_step_size) == (1, 1, 1)
+    assert (cfg.own_lu.enabled, cfg.own_lu.decrease_start_free_slots,
+            cfg.own_lu.decrease_step_size) == (1, 1, 1)
     for bad in ({"nb_groups": -1}, {"group_size": 0}):
         with pytest.raises(ValueError):
             ca.cudss_tail = bad
@@ -335,7 +346,7 @@ def test_calibrate_tail_cudss(case118):
 # =============================================================================
 # GPUSIM2GRID_COUNT_PIVOTS: the counters are the run's, every handle included
 # =============================================================================
-def _pivot_ca(grid, monkeypatch, **kwargs):
+def _pivot_ca(grid: LSGrid, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     monkeypatch.setenv("GPUSIM2GRID_COUNT_PIVOTS", "1")   # read when the driver's solvers are built
     nbr = len(grid.get_lines()) + len(grid.get_trafos())
@@ -354,7 +365,7 @@ def test_pivot_counters_are_the_runs(case118, monkeypatch):
     assert ca.solver._s.driver_build_counter == 1   # the same driver
     assert t1.cudss_npivots_reads > 0
     assert t2.cudss_npivots_reads == t1.cudss_npivots_reads
-    assert 0 <= t2.cudss_npivots_total and t2.cudss_npivots_max <= t2.cudss_npivots_total
+    assert t2.cudss_npivots_total >= 0 and t2.cudss_npivots_max <= t2.cudss_npivots_total
 
 
 def test_pivot_counters_count_the_tail(case118, monkeypatch):

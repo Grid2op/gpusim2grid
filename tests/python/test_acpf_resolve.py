@@ -12,11 +12,22 @@
   on the augmented systems (distributed slack, HVDC droop, VoltageControl),
   whose running state resolve() has to restart.
 """
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import AcPfNrSession as _Session
+    from gpusim2grid._typing import ComplexArray, FloatArray, LSGrid, NDArray
 
 pytestmark = requires_gpu
 
@@ -25,7 +36,9 @@ needs_bridge = pytest.mark.skipif(
     reason="augmented systems need the lightsim2grid C++ bridge")
 
 
-def _bare_session(d, Sbus, presolved_v=False, max_iter=20, tol=1e-10):
+def _bare_session(d: dict[str, Any], Sbus: NDArray[np.complex128], presolved_v: bool = False,
+                  max_iter: int = 20,
+                  tol: float = 1e-10) -> _Session:
     from gpusim2grid._gpusim2grid import AcPfNrSession
     return AcPfNrSession(
         d["Ybus"], d["v_init"].copy(), Sbus,
@@ -33,12 +46,12 @@ def _bare_session(d, Sbus, presolved_v=False, max_iter=20, tol=1e-10):
         max_iter, tol, presolved_v=presolved_v)
 
 
-def _scaled_sbus(Sbus, factor):
+def _scaled_sbus(Sbus: ComplexArray, factor: float) -> NDArray[np.complex128]:
     """Every injection scaled: a different operating point, same structure."""
     return np.ascontiguousarray(Sbus * factor, dtype=complex)
 
 
-def _solve_JT(session, rhs):
+def _solve_JT(session: _Session, rhs: FloatArray) -> NDArray[np.float64]:
     torch = pytest.importorskip("torch")
     from gpusim2grid._gpusim2grid import is_fp32
     dtype = torch.float32 if is_fp32 else torch.float64
@@ -47,7 +60,7 @@ def _solve_JT(session, rhs):
     return lam.cpu().numpy().astype(np.float64)
 
 
-def _rhs(session):
+def _rhs(session: _Session) -> NDArray[np.float64]:
     return np.random.default_rng(0).standard_normal(session.dim_J)
 
 
@@ -166,9 +179,12 @@ def test_resolve_honours_max_iter(ieee14_base_case):
 # resolve(), augmented systems (bridge)
 # ---------------------------------------------------------------------------
 
-def _augmented_grids():
+def _augmented_grids() -> dict[str, Callable[[], LSGrid]]:
     from test_augmented_features import (
-        _solved_multislack_grid, _solved_hvdc_droop_grid, _solved_shared_bus_vc_grid)
+        _solved_hvdc_droop_grid,
+        _solved_multislack_grid,
+        _solved_shared_bus_vc_grid,
+    )
     return {
         "multislack": _solved_multislack_grid,
         "hvdc_droop": _solved_hvdc_droop_grid,

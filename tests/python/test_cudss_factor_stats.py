@@ -8,22 +8,43 @@ Surfaced on every batch session's timings (``cudss_lu_nnz``, ``cudss_mem_*``)
 and by ``benchmark_cudss_batch_raw``, which runs the driver's own
 ``CudssBatchSolver`` on an arbitrary CSR matrix.
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol, cast
+
 import pytest
 import scipy.sparse as sp
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from gpusim2grid._gpusim2grid import CudssBatchBenchResult
+    from gpusim2grid._typing import NDArray
+
+    class _Csr(Protocol):
+        """what the tests read off a scipy CSR matrix (scipy's stubs type these Optional)"""
+
+        shape: tuple[int, int]
+        nnz: int
+        indptr: NDArray[np.int32]
+        indices: NDArray[np.int32]
+        data: NDArray[np.float64]
 
 pytestmark = requires_gpu
 
 
-def _random_system(n=200, seed=0):
-    A = sp.random(n, n, density=0.02, random_state=seed, format="csr") + 5.0 * sp.eye(n)
+def _random_system(n: int = 200, seed: int = 0) -> _Csr:
+    # scipy's stubs list `rng` only; `random_state` is still accepted
+    A = sp.random(n, n, density=0.02, random_state=seed, format="csr") + 5.0 * sp.eye(n)  # pyright: ignore[reportCallIssue]
     A = sp.csr_matrix(A)
     A.sort_indices()
-    return A
+    return cast("_Csr", A)
 
 
-def _bench(A, batch_size, n_refactorize=2):
+def _bench(A: _Csr, batch_size: int, n_refactorize: int = 2) -> CudssBatchBenchResult:
     from gpusim2grid import _gpusim2grid as _c
     return _c.benchmark_cudss_batch_raw(
         A.shape[0], A.indptr.tolist(), A.indices.tolist(), A.data.tolist(),
@@ -58,7 +79,7 @@ def test_lu_nnz_grows_with_fill_in():
     B[0, 0] = 10.0 * n
     B = sp.csr_matrix(B)
     B.sort_indices()
-    assert _bench(B, batch_size=2).lu_nnz > _bench(A, batch_size=2).lu_nnz
+    assert _bench(cast("_Csr", B), batch_size=2).lu_nnz > _bench(A, batch_size=2).lu_nnz
 
 
 @pytest.mark.parametrize("n_groups", [2, 5])

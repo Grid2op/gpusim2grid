@@ -11,15 +11,23 @@ the Newton solve's slack weights. The reference is lightsim2grid itself
 contingency islands.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
 
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+
 pytestmark = [requires_gpu]
 
 
-def _has_flag():
+def _has_flag() -> bool:
     try:
         from lightsim2grid.lightsim2grid_cpp import LSGrid
     except ImportError:
@@ -28,7 +36,8 @@ def _has_flag():
 
 
 pytestmark.append(pytest.mark.skipif(not _has_flag(),
-                                     reason="needs a lightsim2grid with LSGrid.set_gen_can_participate_slack"))
+                                     reason="needs a lightsim2grid with "
+                                            "LSGrid.set_gen_can_participate_slack"))
 
 VN_KV = 138.
 CAPPED = 1          # gen 1: at its max_p, out of the slack
@@ -36,7 +45,7 @@ LEAF_LINE = 3       # line 1-4: taking it out islands bus 4
 MAX_IT, TOL = 30, 1e-11
 
 
-def _grid(flagged=True, leaf_gen_mw=0., overshoot_mw=0.):
+def _grid(flagged: bool = True, leaf_gen_mw: float = 0., overshoot_mw: float = 0.) -> LSGrid:
     """lightsim2grid's own test_can_participate_slack grid: buses 0-1-2-3 in a row plus
     a leaf bus 4 off bus 1; 60 MW of load on bus 3, 20 MW on bus 4 (and a `leaf_gen_mw`
     generator there). Gen 0 is the slack; gen 1 sits at its max_p, out of the slack,
@@ -57,7 +66,7 @@ def _grid(flagged=True, leaf_gen_mw=0., overshoot_mw=0.):
     grid.set_gen_p_limits(np.zeros(n), np.array([500., 40.] + ([100.] if leaf_gen_mw else [])))
     grid.add_gen_slackbus(0, 0.5)
     if flagged:
-        grid.set_gen_can_participate_slack(np.array([False, True] + [False] * (n - 2)),
+        grid.set_gen_can_participate_slack(np.array([False, True] + [False] * (n - 2)),  # pyright: ignore[reportArgumentType]  # pybind: an ndarray for a std::vector
                                            np.array([0., 0.5] + [0.] * (n - 2)))
         if overshoot_mw:
             grid.set_gen_can_participate_slack_overshoot(np.array([0., overshoot_mw] + [0.] * (n - 2)))
@@ -67,7 +76,8 @@ def _grid(flagged=True, leaf_gen_mw=0., overshoot_mw=0.):
     return grid
 
 
-def _one_off(flagged, leaf_gen_mw=0., overshoot_mw=0.):
+def _one_off(flagged: bool, leaf_gen_mw: float = 0.,
+             overshoot_mw: float = 0.) -> tuple[NDArray[np.complex128], Any]:
     grid = _grid(flagged, leaf_gen_mw, overshoot_mw)
     grid.deactivate_powerline(LEAF_LINE)
     report = grid.consider_only_main_component(True)
@@ -76,7 +86,7 @@ def _one_off(flagged, leaf_gen_mw=0., overshoot_mw=0.):
     return V, report
 
 
-def _gpu(grid):
+def _gpu(grid: LSGrid) -> tuple[ContingencyAnalysisGPU, ComplexArray]:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, tol_base=1e-10, handle_disconnected_grid=True,
                                 redistribute_slack=True)
@@ -115,7 +125,7 @@ def test_island_matches_lightsim2grid(solver_atol, flagged, leaf_gen_mw):
     assert rep["nb_participants"][0] == (2 if flagged else 1)
 
 
-def _has_overshoot():
+def _has_overshoot() -> bool:
     try:
         from lightsim2grid.lightsim2grid_cpp import LSGrid
     except ImportError:
@@ -142,5 +152,6 @@ def test_overshoot_matches_lightsim2grid(solver_atol, overshoot_mw):
     np.testing.assert_allclose(np.abs(V[live]), np.abs(V_ref[live]), rtol=0., atol=atol)
     ang = lambda x: np.angle(x[live]) - np.angle(x[0])    # noqa: E731
     np.testing.assert_allclose(ang(V), ang(V_ref), rtol=0., atol=atol)
-    assert ca.get_slack_redistribution_report()["mismatch_mw"][0] == pytest.approx(report.mismatch_mw, abs=1e-9)
+    assert (ca.get_slack_redistribution_report()["mismatch_mw"][0]
+            == pytest.approx(report.mismatch_mw, abs=1e-9))
 

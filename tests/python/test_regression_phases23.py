@@ -18,10 +18,21 @@ Phase 3: DirectIter0Only
     t_refactorize.wall_ms > 0 (if n_chunks > 1), voltages close to DirectRefactorEvery.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal, overload
+
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import BatchTimings
+    from gpusim2grid._typing import LSGrid, NDArray
+    from gpusim2grid.enums import StrategyLike
+    Run3 = tuple[NDArray[Any], NDArray[Any], BatchTimings]
+    Run4 = tuple[NDArray[Any], NDArray[Any], BatchTimings, NDArray[Any]]
 
 pytestmark = requires_gpu
 
@@ -32,8 +43,24 @@ _RESIDUAL_CONVERGED = 1e-4
 # Helper: run contingency analysis via the _ContingencyAnalysisSolver object API
 # =============================================================================
 
-def _run_with_strategy(ieee14_base_case, ieee14_grid, branch_ids_per_ctg,
-                       strategy, batch_size=5, nb_iter=10, compute_flows=False):
+@overload
+def _run_with_strategy(ieee14_base_case: dict[str, Any], ieee14_grid: LSGrid,
+                       branch_ids_per_ctg: list[list[int]],
+                       strategy: StrategyLike, batch_size: int = 5, nb_iter: int = 10, *,
+                       compute_flows: Literal[False] = False) -> Run3: ...
+
+
+@overload
+def _run_with_strategy(ieee14_base_case: dict[str, Any], ieee14_grid: LSGrid,
+                       branch_ids_per_ctg: list[list[int]],
+                       strategy: StrategyLike, batch_size: int = 5, nb_iter: int = 10, *,
+                       compute_flows: Literal[True]) -> Run4: ...
+
+
+def _run_with_strategy(ieee14_base_case: dict[str, Any], ieee14_grid: LSGrid,
+                       branch_ids_per_ctg: list[list[int]],
+                       strategy: StrategyLike, batch_size: int = 5, nb_iter: int = 10,
+                       compute_flows: bool = False) -> Run3 | Run4:
     """Run GPU contingency analysis using the stateful object API.
 
     Uses set_branch_data + build_contingencies so branch IDs can be passed
@@ -88,7 +115,7 @@ def _run_with_strategy(ieee14_base_case, ieee14_grid, branch_ids_per_ctg,
 # =============================================================================
 
 @pytest.fixture(scope="module")
-def n1_branch_ids(ieee14_grid):
+def n1_branch_ids(ieee14_grid: LSGrid) -> list[list[int]]:
     """12 single-branch N-1 contingencies (first 12 lines of IEEE 14-bus)."""
     n_lines = len(ieee14_grid.get_lines())
     n_ctg = min(12, n_lines)

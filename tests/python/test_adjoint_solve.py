@@ -14,10 +14,20 @@ All tests are skipped if no GPU is available.
 Tests 2 and 3 are additionally skipped in FP32 builds (insufficient precision
 to match the FP64 CPU reference at 1e-8 or to pass torch gradcheck).
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, cast
+
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+    from gpusim2grid._gpusim2grid import AcPfNrSession as _Session
 
 pytestmark = requires_gpu
 
@@ -36,7 +46,7 @@ def _is_fp32() -> bool:
         return False
 
 
-def _make_session(ieee14_base_case):
+def _make_session(ieee14_base_case: dict[str, Any]) -> _Session:
     from gpusim2grid._gpusim2grid import AcPfNrSession
     d = ieee14_base_case
     return AcPfNrSession(
@@ -70,6 +80,7 @@ class TestAdjointSolve:
             pytest.skip("FP32 build: Jᵀ regression requires FP64")
 
         import scipy.sparse.linalg as spla
+
         from _jacobian_ref import compute_jacobian
 
         d = ieee14_base_case
@@ -85,7 +96,7 @@ class TestAdjointSolve:
         rhs_np = rng.standard_normal(sess.dim_J).astype(np.float64)
 
         # CPU reference
-        lam_cpu = spla.spsolve(J_cpu.T.tocsr(), rhs_np)
+        lam_cpu = cast("np.ndarray[Any, Any]", spla.spsolve(J_cpu.T.tocsr(), rhs_np))   # a dense rhs: dense
 
         # GPU solve
         rhs_t = torch.from_numpy(rhs_np).cuda()
@@ -149,7 +160,7 @@ class TestAdjointSolve:
         pv, pq = d["pv"], d["pq"]
         slack, slack_weights = d["slack"], d["slack_weights"]
 
-        def pf_fn(Sr, Si):
+        def pf_fn(Sr: Tensor, Si: Tensor) -> Tensor:
             return PowerFlowFunction.apply(
                 Sr, Si, Ybus, Vinit, pv, pq, slack, slack_weights, 10, 1e-8)
 

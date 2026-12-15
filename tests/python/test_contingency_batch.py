@@ -15,10 +15,19 @@ contingencies are built from branch IDs: id ``c`` trips line ``c`` for
 ``c < n_lines`` and trafo ``c - n_lines`` otherwise — the same lines-then-trafos
 order used by the triplet fixture and lightsim2grid's ``add_all_n1()``.
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu, branch_data_arrays
+from conftest import branch_data_arrays, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import BatchTimings
+    from gpusim2grid._typing import LSGrid, NDArray
 
 
 pytestmark = requires_gpu
@@ -33,7 +42,8 @@ _VOLTAGE_ATOL_VS_CPU   = 5e-4   # |V_gpu| vs |V_cpu| for converged cases (pu)
 _RESIDUAL_CONVERGED    = 1e-4   # threshold used to call a contingency "converged"
 
 
-def _run_ca(ieee14_grid, ieee14_base_case, batch_size, nb_iter=10):
+def _run_ca(ieee14_grid: LSGrid, ieee14_base_case: dict[str, Any], batch_size: int,
+            nb_iter: int = 10) -> tuple[NDArray[Any], NDArray[Any], BatchTimings, int, int]:
     """Run GPU contingency analysis via _ContingencyAnalysisSolver.
 
     Returns (V_2d, residuals, timings, n_lines, n_trafos).
@@ -88,7 +98,8 @@ class TestConvergenceRate:
             ieee14_grid, ieee14_base_case, batch_size=5
         )
         simulated = np.isfinite(v_out).all(axis=1)
-        assert np.all(np.isfinite(residuals[simulated])), "Non-finite residuals detected for simulated contingency"
+        assert np.all(np.isfinite(residuals[simulated])), \
+            "Non-finite residuals detected for simulated contingency"
 
     def test_voltages_are_finite_for_converged(
         self, ieee14_grid, ieee14_base_case

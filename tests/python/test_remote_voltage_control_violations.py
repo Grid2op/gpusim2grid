@@ -14,11 +14,21 @@ standby = 2). The reference is lightsim2grid itself, on IEEE 14 with B6-G
 regulating the bus of a load further away.
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid import _gpusim2grid as _cpp
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import LSGrid
 
 pp = pytest.importorskip("pypowsybl")
 
@@ -29,7 +39,7 @@ pytestmark = [
 ]
 
 
-def _ls_has_remote_check():
+def _ls_has_remote_check() -> bool:
     try:
         from lightsim2grid.lightsim2grid_cpp import LSGrid
     except ImportError:
@@ -49,11 +59,11 @@ VN_KV = 12.   # the controller's own bus
 VM_RANGE = (0.8 * 1.02, 1.2 / 1.02)
 
 
-def _grid(target_v_kv):
+def _grid(target_v_kv: float) -> LSGrid:
     """IEEE 14, B6-G (12 kV) regulating the 12 kV bus of a load further away, with reactive
     limits wide enough that only its own voltage can stop it."""
     from lightsim2grid.network import init_from_pypowsybl
-    n = pp.network.create_ieee14()
+    n = pp.network.create_ieee14()  # pyright: ignore[reportPrivateImportUsage]  # not in pypowsybl's __all__
     loads = n.get_loads(attributes=["voltage_level_id"])
     load = loads.index[loads["voltage_level_id"] == "VL12"][0]
     n.update_generators(id="B6-G", regulated_element_id=load, target_v=target_v_kv,
@@ -65,14 +75,14 @@ def _grid(target_v_kv):
     return grid
 
 
-def _remote(viols):
+def _remote(viols: Iterable[Any]) -> list[tuple[int, int, float, float]]:
     """[(gen_id, type, value, limit)] of the remote control records only."""
     return [(int(v.element_id), int(v.violation_type), float(v.value), float(v.limit))
             for v in viols
             if int(v.element_type) == GEN and int(v.violation_type) in (LOW_RC, HIGH_RC)]
 
 
-def _gpu_ca(grid, branches):
+def _gpu_ca(grid: LSGrid, branches: Iterable[int]) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True)
     ca.physical_violation_tol_mva = 0.
@@ -82,7 +92,7 @@ def _gpu_ca(grid, branches):
     return ca
 
 
-def _one_off(grid, branch):
+def _one_off(grid: LSGrid, branch: int) -> list[tuple[int, int, float, float]]:
     """The remote control records of lightsim2grid's own single solve with ``branch``
     (lines then trafos) disconnected. It starts from the base case's voltages, as the
     GPU analysis starts each contingency; the records compared are those of the
@@ -98,9 +108,10 @@ def _one_off(grid, branch):
     return _remote(g.get_physical_violations(True, 0., 0.))
 
 
-def _assert_same(ref, got, atol_kv):
+def _assert_same(ref: Sequence[tuple[int, int, float, float]], got: Sequence[tuple[int, int, float, float]],
+                 atol_kv: float) -> None:
     assert [x[:2] for x in ref] == [x[:2] for x in got], f"{ref} vs {got}"
-    for a, b in zip(ref, got):
+    for a, b in zip(ref, got, strict=False):
         np.testing.assert_allclose(b[2], a[2], atol=atol_kv)
         np.testing.assert_allclose(b[3], a[3], atol=atol_kv)
 
@@ -146,7 +157,7 @@ def test_matches_lightsim2grid(solver_atol, target_v_kv, nb):
 
 def test_range_off_reports_nothing():
     grid = _grid(14.2)
-    grid.set_remote_voltage_control_vm_range(np.nan, np.nan)
+    grid.set_remote_voltage_control_vm_range(np.nan, np.nan)  # pyright: ignore[reportAttributeAccessIssue]  # a newer lightsim2grid (module skipped without it)
     ca = _gpu_ca(grid, [0])
     assert _remote(ca.get_physical_violations_n()) == []
     assert all(_remote(r) == [] for r in ca.get_physical_violations())

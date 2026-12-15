@@ -9,25 +9,33 @@ origins, the resolved configs, the report built from a fake solver read-back, an
 diagnostics report built from fake entries. No GPU:
 these run on the GPU-less CI legs too (the GPU side is test_run_options_gpu.py)."""
 
+from __future__ import annotations
+
 import os
 import pathlib
 import re
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from gpusim2grid import _options as opt
 from gpusim2grid._options import Resolved, RunContext, build_report
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import DiagnosticEntry, LinearSolverApplied
+    from gpusim2grid.contingency_analysis._scheduling import SchedulingEngineMixin
+
+ROOT: pathlib.Path = pathlib.Path(__file__).resolve().parents[2]
 # The GPU CI (Modal) has tests/python alone; the build legs run these on a full checkout.
 needs_sources = pytest.mark.skipif(not (ROOT / "src" / "_cpp").is_dir(), reason="needs the source tree")
 
 
 # ----------------------------------------------------------------- registry vs the world
-def _quoted_names_in_sources():
+def _quoted_names_in_sources() -> set[str]:
     pat = re.compile(r"""["'](GPUSIM2GRID_[A-Z0-9_]+)["']""")
-    names = set()
+    names: set[str] = set()
     for d in ("src/_cpp", "src/gpusim2grid", "_build_backend"):
         for p in (ROOT / d).rglob("*"):
             if p.suffix in {".cu", ".cuh", ".cpp", ".hpp", ".h", ".py"} and "eigen" not in p.parts:
@@ -61,7 +69,8 @@ def test_registry_names_are_unique_and_grouped():
 def test_check_mode_flags_follow_the_cpp_tests():
     """The check modes are still read by the C++: their parsers are its rules."""
     # e && *e && *e != '0'   (note: "false" is on -- the C++ only looks at the first character)
-    assert [opt._flag(s) for s in ("", "0", "00", "1", "yes", "false")] == [False, False, False, True, True, True]
+    assert [opt._flag(s) for s in ("", "0", "00", "1", "yes", "false")] == [False, False, False,
+                                                                            True, True, True]
     # cudss_env_flag
     assert [opt._cudss_flag(s) for s in ("", "0", "false", "False", "FALSE", "1", "no")] == \
         [False, False, False, False, False, True, True]
@@ -105,17 +114,19 @@ def test_malformed_value_names_the_variable(env, raw, match):
 def test_empty_value_counts_as_not_set():
     r = opt.resolve("own_lu.pdl", {"GPUSIM2GRID_TOP_LU_PDL": ""})
     assert (r.value, r.origin) == (True, "default")
-    r = opt.resolve("diag.low_rank_check", {"GPUSIM2GRID_OWN_LU_LOWRANK_CHECK": ""})   # the C++ took any value
+    # the C++ took any value
+    r = opt.resolve("diag.low_rank_check", {"GPUSIM2GRID_OWN_LU_LOWRANK_CHECK": ""})
     assert (r.value, r.origin) == (False, "default")
 
 
 def test_registry_defaults_are_the_cpp_ones():
     """What a solver built without a session (raw benchmark, C++ test) uses is what the
     report calls the default."""
-    from gpusim2grid import _gpusim2grid as cpp
     import math
+
+    from gpusim2grid import _gpusim2grid as cpp
     cfg = cpp.OwnLuConfig()
-    for name, check in opt._OWN_LU_CHECKS.items():
+    for name, _check in opt._OWN_LU_CHECKS.items():
         d = opt.spec(f"own_lu.{name}").default_value()
         if name == "refine":
             assert cfg.refine_all == (1 if d == "all" else 0)
@@ -155,7 +166,8 @@ def test_precedence_and_overridden():
     assert (r.value, r.origin) == (False, "argument")
     assert r.overridden == ["process_default True", "env_var GPUSIM2GRID_OWN_LU_TOP=1"]
     r = opt.resolve("own_lu.top", env, process_default=False)
-    assert (r.value, r.origin, r.overridden) == (False, "process_default", ["env_var GPUSIM2GRID_OWN_LU_TOP=1"])
+    assert (r.value, r.origin, r.overridden) == (False, "process_default",
+                                                 ["env_var GPUSIM2GRID_OWN_LU_TOP=1"])
 
 
 def test_an_overridden_malformed_variable_is_not_parsed():
@@ -164,7 +176,8 @@ def test_an_overridden_malformed_variable_is_not_parsed():
     env = {"GPUSIM2GRID_OWN_LU_LOWRANK_K": "0"}
     r = opt.resolve("own_lu.low_rank_max_rows", env, argument=8)
     assert (r.value, r.origin) == (8, "argument")
-    assert len(r.overridden) == 1 and r.overridden[0].startswith("env_var GPUSIM2GRID_OWN_LU_LOWRANK_K=0 (malformed")
+    assert len(r.overridden) == 1 and r.overridden[0].startswith(
+        "env_var GPUSIM2GRID_OWN_LU_LOWRANK_K=0 (malformed")
     r = opt.resolve("own_lu.low_rank_max_rows", env, process_default=6)
     assert (r.value, r.origin) == (6, "process_default")
     cfg = opt.resolve_own_lu_config(opt.OwnLuOptions(low_rank_max_rows=8), env)
@@ -179,7 +192,7 @@ def test_an_overridden_malformed_variable_is_not_parsed():
 
 
 # --------------------------------------------------------------------------- report
-def _applied(**kw):
+def _applied(**kw: Any) -> LinearSolverApplied:
     """A stand-in for _gpusim2grid.LinearSolverApplied."""
     a = dict(valid=True, solver="cudss", top=False, pivot_eps=float("nan"), refine_all=False, fuse=False,
              plan_cache=False, top_block=-1, top_block_large=-1, top_large_until=-1, top_fuse_until=-1,
@@ -188,10 +201,10 @@ def _applied(**kw):
              low_rank_max_mb=float("nan"), low_rank_factorizations=0, low_rank_matrices_seen=0,
              low_rank_matrices_taken=0)
     a.update(kw)
-    return SimpleNamespace(**a)
+    return cast("LinearSolverApplied", SimpleNamespace(**a))   # duck-typed stand-in
 
 
-def _own_top(**kw):
+def _own_top(**kw: Any) -> LinearSolverApplied:
     base = dict(solver="own_lu", top=True, pivot_eps=1e-12, plan_cache=True, top_block=0, top_block_large=104,
                 top_large_until=768, top_fuse_until=0, pdl=True)
     base.update(kw)
@@ -226,7 +239,8 @@ def test_report_unknown_variable_suggests_the_close_one():
     env = {"GPUSIM2GRID_OWN_LU_LOWRNAK": "1", "GPUSIM2GRID_SOMETHING_ELSE": "x", "OTHER": "1"}
     rep = build_report(RunContext(Resolved("cudss", "default"), _applied()), environ=env)
     assert rep.warnings == [
-        "GPUSIM2GRID_OWN_LU_LOWRNAK is set but is not a gpusim2grid variable (did you mean GPUSIM2GRID_OWN_LU_LOWRANK?)",
+        "GPUSIM2GRID_OWN_LU_LOWRNAK is set but is not a gpusim2grid variable "
+        "(did you mean GPUSIM2GRID_OWN_LU_LOWRANK?)",
         "GPUSIM2GRID_SOMETHING_ELSE is set but is not a gpusim2grid variable",
     ]
 
@@ -239,7 +253,8 @@ def test_report_build_variables_are_known_but_not_reported():
 
 
 def test_report_low_rank_off_says_why():
-    env = {"GPUSIM2GRID_OWN_LU_TOP": "1", "GPUSIM2GRID_OWN_LU_LOWRANK": "1", "GPUSIM2GRID_OWN_LU_LOWRANK_K": "6"}
+    env = {"GPUSIM2GRID_OWN_LU_TOP": "1", "GPUSIM2GRID_OWN_LU_LOWRANK": "1",
+           "GPUSIM2GRID_OWN_LU_LOWRANK_K": "6"}
     ap = _own_top(low_rank_requested=True, low_rank_max_mb=1.0,
                   low_rank_reason="the reference's inverse (2 MB) exceeds low_rank_max_mb (1)")
     rep = build_report(RunContext(Resolved("own_lu", "argument"), ap), environ=env)
@@ -313,7 +328,7 @@ def test_own_lu_options_coercion():
     with pytest.raises(ValueError, match="unknown linear_solver_options"):
         opt.coerce_own_lu_options({"lowrank": True})
     with pytest.raises(TypeError, match="must be an OwnLuOptions"):
-        opt.coerce_own_lu_options("own_lu")
+        opt.coerce_own_lu_options("own_lu")  # pyright: ignore[reportArgumentType]  # deliberately wrong
 
 
 @pytest.mark.parametrize("kw, err, match", [
@@ -365,12 +380,13 @@ def test_report_argument_wins_over_the_variable():
 def test_report_argument_without_effect_warns():
     args = opt.own_lu_arguments(opt.OwnLuOptions(low_rank=True))
     rep = build_report(RunContext(Resolved("cudss", "default"), _applied(), arguments=args), environ={})
-    assert rep.warnings == ["linear_solver_options.low_rank is given but has no effect: linear_solver is not 'own_lu'"]
+    assert rep.warnings == ["linear_solver_options.low_rank is given but has no effect: "
+                            "linear_solver is not 'own_lu'"]
 
 
 # --------------------------------------------------------------------- process defaults
 @pytest.fixture
-def no_defaults():
+def no_defaults() -> Iterator[None]:
     opt.reset_default_options()
     yield
     opt.reset_default_options()
@@ -395,11 +411,13 @@ def test_own_lu_defaults_merge_field_by_field(no_defaults):
     assert got.given() == {"top": True, "low_rank": False, "pivot_eps": 1e-9}
     got.top = False                                   # a copy: the defaults do not move
     assert opt.get_default_options()["linear_solver_options"].top is True
-    assert opt.process_default_values() == {"own_lu.top": True, "own_lu.low_rank": False, "own_lu.pivot_eps": 1e-9}
+    assert opt.process_default_values() == {"own_lu.top": True, "own_lu.low_rank": False,
+                                            "own_lu.pivot_eps": 1e-9}
 
 
-@pytest.mark.parametrize("kw, err", [({"linear_solver": "klu"}, ValueError), ({"async_timers": "yes"}, TypeError),
-                                     ({"linear_solver_options": {"low_rank_max_rows": 99}}, ValueError)])
+@pytest.mark.parametrize("kw, err",
+                         [({"linear_solver": "klu"}, ValueError), ({"async_timers": "yes"}, TypeError),
+                          ({"linear_solver_options": {"low_rank_max_rows": 99}}, ValueError)])
 def test_defaults_are_checked_when_set(no_defaults, kw, err):
     with pytest.raises(err):
         opt.set_default_options(**kw)
@@ -409,11 +427,11 @@ def test_defaults_are_checked_when_set(no_defaults, kw, err):
 def test_context_manager_restores_even_on_error(no_defaults):
     opt.set_default_options(linear_solver_options=opt.OwnLuOptions(top=True))
     with opt.options(async_timers=True, linear_solver_options={"low_rank": True}):
-        assert opt.process_default_values() == {"async_timers": True, "own_lu.top": True, "own_lu.low_rank": True}
+        assert opt.process_default_values() == {"async_timers": True, "own_lu.top": True,
+                                                "own_lu.low_rank": True}
     assert opt.process_default_values() == {"own_lu.top": True}
-    with pytest.raises(RuntimeError):
-        with opt.options(linear_solver="own_lu"):
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), opt.options(linear_solver="own_lu"):
+        raise RuntimeError("boom")
     assert opt.get_default_options().keys() == {"linear_solver_options"}
 
 
@@ -446,7 +464,8 @@ def test_report_process_default_origin(no_defaults):
                        environ=env)
     assert rep["linear_solver"].origin == "process_default"
     lr = rep["own_lu.low_rank"]
-    assert (lr.value, lr.origin, lr.overridden) == ("True", "process_default", ["env_var GPUSIM2GRID_OWN_LU_LOWRANK=0"])
+    assert (lr.value, lr.origin, lr.overridden) == ("True", "process_default",
+                                                    ["env_var GPUSIM2GRID_OWN_LU_LOWRANK=0"])
 
 
 # ---------------------------------------------------------------------- Diagnostics
@@ -459,7 +478,7 @@ def test_diagnostics_coercion():
     with pytest.raises(ValueError, match="unknown diagnostics"):
         opt.coerce_diagnostics({"profil": True})
     with pytest.raises(TypeError, match="must be a Diagnostics"):
-        opt.coerce_diagnostics(3)
+        opt.coerce_diagnostics(3)  # pyright: ignore[reportArgumentType]  # deliberately wrong
 
 
 @pytest.mark.parametrize("kw, err, match", [
@@ -489,7 +508,8 @@ def test_report_diagnostics_argument_origin_and_no_effect():
     assert (rep["diag.profile"].value, rep["diag.profile"].origin) == ("True", "argument")
     assert rep["diag.profile"].overridden == ["env_var GPUSIM2GRID_OC_PROFILE=0"]
     assert rep["diag.low_rank_check"].note == "no effect: linear_solver is not 'own_lu'"
-    assert rep.warnings == ["diagnostics.low_rank_check is given but has no effect: linear_solver is not 'own_lu'"]
+    assert rep.warnings == ["diagnostics.low_rank_check is given but has no effect: "
+                            "linear_solver is not 'own_lu'"]
     assert "diag.dump_j" not in rep                              # not set: not listed
 
 
@@ -505,13 +525,14 @@ def test_diagnostics_process_defaults_merge(no_defaults):
     assert opt.get_default_options() == {}
 
 
-def _fake_diag():
-    E = SimpleNamespace
-    return [E(source="forward/top_lu", name="factor below L0: launches", value=12.0, count=-1, unit=""),
+def _fake_diag() -> list[DiagnosticEntry]:
+    E = SimpleNamespace   # duck-typed stand-ins for _gpusim2grid.DiagnosticEntry
+    return cast("list[DiagnosticEntry]", [E(source="forward/top_lu", name="factor below L0: launches",
+                                            value=12.0, count=-1, unit=""),
             E(source="forward/low_rank", name="candidates", value=186.0, count=-1, unit=""),
             E(source="forward/low_rank", name="phase: inverse", value=1.25, count=3, unit="ms"),
             E(source="adjoint/own_lu", name="levels", value=40.0, count=-1, unit=""),
-            E(source="outer/host", name="check ReactiveLimits", value=0.5, count=10, unit="ms")]
+            E(source="outer/host", name="check ReactiveLimits", value=0.5, count=10, unit="ms")])
 
 
 def test_diagnostics_report_access_and_text():
@@ -535,7 +556,7 @@ def test_diagnostics_report_access_and_text():
 
 
 # ------------------------------------------------------------ a run's configs (engines)
-def _engine(linear_solver):
+def _engine(linear_solver: str) -> SchedulingEngineMixin[Any]:
     """An engine as _push_run_options sees it: the mixin over a stand-in session."""
     from gpusim2grid import _gpusim2grid as cpp
     from gpusim2grid.contingency_analysis._scheduling import SchedulingEngineMixin
@@ -562,7 +583,8 @@ def test_a_cudss_run_reads_no_own_lu_variable(monkeypatch):
     rep = build_report(RunContext(Resolved("cudss", "argument"), _applied()), environ=dict(os.environ))
     assert rep["own_lu.low_rank_max_rows"].value == "invalid"
     assert not any("a run refuses it" in w for w in rep.warnings), rep.warnings
-    assert any(w.startswith("GPUSIM2GRID_OWN_LU_LOWRANK_K='0'") and "ignored" in w for w in rep.warnings), rep.warnings
+    assert any(w.startswith("GPUSIM2GRID_OWN_LU_LOWRANK_K='0'") and "ignored" in w
+               for w in rep.warnings), rep.warnings
     # the own LU still refuses them
     e = _engine("OwnLu")
     with pytest.raises(ValueError, match="GPUSIM2GRID_(OWN_LU_LOWRANK_K='0'|TOP_LU_PDL='2')"):

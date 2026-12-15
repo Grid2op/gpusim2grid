@@ -19,11 +19,21 @@ solve's ``LSGrid.get_physical_violations`` and its batch classes, on a 4-bus
 radial feeder with a fixed-Q SVC on bus 2.
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid import _gpusim2grid as _cpp
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -32,7 +42,7 @@ pytestmark = [
 ]
 
 
-def _ls_has_svc_standby():
+def _ls_has_svc_standby() -> bool:
     try:
         from lightsim2grid.lightsim2grid_cpp import LSGrid
     except ImportError:
@@ -52,8 +62,8 @@ MAX_IT, TOL = 30, 1e-11
 REACTIVE_POWER_MODE, VOLTAGE_MODE = 2, 1   # SvcContainer.RegulationMode
 
 
-def _feeder(svc_bus=SVC_BUS, svc_reg_bus=None, svc_mode=REACTIVE_POWER_MODE, leaf=False,
-            pinned=False, load_scale=1.):
+def _feeder(svc_bus: int = SVC_BUS, svc_reg_bus: int | None = None, svc_mode: int = REACTIVE_POWER_MODE,
+            leaf: bool = False, pinned: bool = False, load_scale: float = 1.) -> LSGrid:
     """The 4-bus radial feeder 0-1-2-3 (`load_scale` x 80 MW / 60 MVAr load on
     bus 3), gen 0 the PV slack on bus 0, and one SVC (fixed Q = 0) on `svc_bus`.
     `leaf` adds a leaf bus 4 off bus 1 (line 3); `pinned` adds gen 1, a PQ
@@ -73,7 +83,7 @@ def _feeder(svc_bus=SVC_BUS, svc_reg_bus=None, svc_mode=REACTIVE_POWER_MODE, lea
         grid.init_generators_full(np.array([0., 10.]), np.array([1.02, 1.10]),
                                   np.array([0., -5.]), [True, False],
                                   np.array([-1e3, -5.]), np.array([1e3, 20.]), np.array([0, 1]))
-        grid.set_gen_can_be_pv(np.array([False, True]))
+        grid.set_gen_can_be_pv(np.array([False, True]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     else:
         grid.init_generators_full(np.array([0.]), np.array([1.02]), np.array([0.]), [True],
                                   np.array([-1e3]), np.array([1e3]), np.array([0]))
@@ -86,18 +96,18 @@ def _feeder(svc_bus=SVC_BUS, svc_reg_bus=None, svc_mode=REACTIVE_POWER_MODE, lea
     return grid
 
 
-def _solve(grid):
+def _solve(grid: LSGrid) -> NDArray[np.complex128]:
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
     assert V.shape[0] > 0
     return V
 
 
-def _flag(grid, low, high):
-    grid.set_svc_standby(np.array([True]), np.array([low]), np.array([high]))
+def _flag(grid: LSGrid, low: float, high: float) -> NDArray[np.complex128]:
+    grid.set_svc_standby(np.array([True]), np.array([low]), np.array([high]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     return _solve(grid)
 
 
-def _outside(high=True, **kwargs):
+def _outside(high: bool = True, **kwargs: Any) -> tuple[LSGrid, NDArray[np.complex128], tuple[float, float]]:
     """the feeder, its SVC flagged with thresholds the solved voltage of its bus is
     above (`high`) or below"""
     grid = _feeder(**kwargs)
@@ -107,19 +117,20 @@ def _outside(high=True, **kwargs):
     return grid, V, (low, hi)
 
 
-def _standby(viols):
+def _standby(viols: Iterable[Any]) -> list[tuple[int, int, float, float]]:
     """[(svc_id, type, value, limit)] of the standby records only."""
     return [(int(v.element_id), int(v.violation_type), float(v.value), float(v.limit))
             for v in viols
             if int(v.element_type) == SVC and int(v.violation_type) in (LOW_SB, HIGH_SB)]
 
 
-def _release(viols):
+def _release(viols: Iterable[Any]) -> list[tuple[int, int, float, float]]:
     return [(int(v.element_id), int(v.violation_type), float(v.value), float(v.limit))
             for v in viols if int(v.element_type) == GEN and int(v.violation_type) == LOW_VM]
 
 
-def _gpu_ca(grid, branches, handle_disconnected_grid=False, tol_vm_pu=0.):
+def _gpu_ca(grid: LSGrid, branches: Iterable[int], handle_disconnected_grid: bool = False,
+            tol_vm_pu: float = 0.) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
                                 handle_disconnected_grid=handle_disconnected_grid)
@@ -130,14 +141,15 @@ def _gpu_ca(grid, branches, handle_disconnected_grid=False, tol_vm_pu=0.):
     return ca
 
 
-def _assert_same(ref, got, atol_kv):
+def _assert_same(ref: Sequence[tuple[int, int, float, float]], got: Sequence[tuple[int, int, float, float]],
+                 atol_kv: float) -> None:
     assert [x[:2] for x in ref] == [x[:2] for x in got], f"{ref} vs {got}"
-    for a, b in zip(ref, got):
+    for a, b in zip(ref, got, strict=False):
         np.testing.assert_allclose(b[2], a[2], atol=atol_kv)
         np.testing.assert_allclose(b[3], a[3], atol=atol_kv)
 
 
-def _kv_atol(solver_atol):
+def _kv_atol(solver_atol: float) -> float:
     return 10. * VN_KV * solver_atol
 
 
@@ -241,6 +253,7 @@ def test_scenario_sweep_rows_match_lightsim2grid(solver_atol):
     varies (set_gen_v): the SVC entries keep their thresholds (no row moves
     them), the generator its own row target -- both as lightsim2grid."""
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
     from gpusim2grid import ScenarioSweepGPU
     # 70 % of the feeder's load: the full one already sits close to voltage collapse
     base_scale = 0.7
@@ -277,7 +290,7 @@ def test_scenario_sweep_rows_match_lightsim2grid(solver_atol):
     sw.set_gen_v(gen_v)
     sw.compute(batch_size=n)
     got = sw.get_physical_violations()
-    for a, b in zip(ref_sb, [_standby(r) for r in got]):
+    for a, b in zip(ref_sb, [_standby(r) for r in got], strict=False):
         _assert_same(a, b, _kv_atol(solver_atol))
-    for a, b in zip(ref_gr, [_release(r) for r in got]):
+    for a, b in zip(ref_gr, [_release(r) for r in got], strict=False):
         _assert_same(a, b, _kv_atol(solver_atol))

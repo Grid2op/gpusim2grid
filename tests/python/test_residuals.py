@@ -15,13 +15,28 @@ the public ``_ContingencyAnalysisSolver`` (session) API; contingency ``c`` trips
 branch ``c`` (lines first, then trafos) — the same order as the triplet fixture,
 so ``ieee14_contingencies[c]`` is the matching patch for GPU contingency ``c``.
 """
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
-import pytest
 
 from conftest import (
-    compute_pq_mismatch, requires_gpu, _is_fp32,
-    branch_data_arrays, branch_eff_triplet,
+    _is_fp32,
+    branch_data_arrays,
+    branch_eff_triplet,
+    compute_pq_mismatch,
+    requires_gpu,
 )
+
+if TYPE_CHECKING:
+    import scipy.sparse as _sp
+
+    from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+
+    from conftest import Triplet
 
 
 pytestmark = requires_gpu
@@ -41,7 +56,7 @@ _NOISE_FLOOR_RESIDUAL = 1e-4 if _is_fp32() else 1e-12
 # ---------------------------------------------------------------------------
 
 class TestBaseResiduals:
-    def _solve_gpu(self, d, tol=1e-6, max_iter=10):
+    def _solve_gpu(self, d: dict[str, Any], tol: float = 1e-6, max_iter: int = 10) -> ComplexArray:
         from gpusim2grid.acpf_nr import acpf_nr_gpu
         v_out = np.zeros(d["n_bus"], dtype=complex)
         acpf_nr_gpu(
@@ -110,7 +125,8 @@ class TestBaseResiduals:
 # Contingency residuals (patched Ybus)
 # ---------------------------------------------------------------------------
 
-def _run_ca(ieee14_grid, ieee14_base_case, batch_size=5, nb_iter=10):
+def _run_ca(ieee14_grid: LSGrid, ieee14_base_case: dict[str, Any], batch_size: int = 5,
+            nb_iter: int = 10) -> tuple[NDArray[Any], NDArray[Any], tuple[Any, ...], int, int]:
     """Run all N-1 contingencies via _ContingencyAnalysisSolver.
 
     Returns (V_flat, residuals, branch_data, n_lines, n_trafos).
@@ -134,9 +150,8 @@ def _run_ca(ieee14_grid, ieee14_base_case, batch_size=5, nb_iter=10):
             branch_data, n_lines, n_trafos)
 
 
-def _build_patched_ybus(Ybus, contingency):
+def _build_patched_ybus(Ybus: Any, contingency: Iterable[Triplet]) -> _sp.csr_matrix:
     """Return Ybus with the branch admittance contribution removed (CSR)."""
-    from scipy.sparse import lil_matrix
     Y = Ybus.tolil()
     for row, col, yr, yi in contingency:
         Y[row, col] -= complex(yr, yi)

@@ -13,10 +13,20 @@ Tests:
 
 All tests require GPU.  gradcheck tests are skipped in FP32 builds.
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+    from gpusim2grid._typing import LSGrid
 
 pytestmark = requires_gpu
 
@@ -40,7 +50,7 @@ def _is_fp32() -> bool:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
-def branch_data(ieee14_grid):
+def branch_data(ieee14_grid: LSGrid) -> dict[str, Any]:
     """Branch admittance arrays and connectivity for the IEEE 14-bus grid."""
     grid   = ieee14_grid
     lines  = grid.get_lines()
@@ -88,21 +98,17 @@ class TestComputeFlows:
         b = branch_data
         V_ref = d["v_ref"]   # converged AC reference solution
 
-        # Determine expected complex dtype
-        if _is_fp32():
-            cdtype = torch.complex64
-            fdtype = torch.float32
-            atol   = 1e-2   # FP32: ~1e-2 A tolerance
-        else:
-            cdtype = torch.complex128
-            fdtype = torch.float64
-            atol   = 1e-4   # FP64: ~1e-4 A tolerance
+        atol = 1e-2 if _is_fp32() else 1e-4   # FP32: ~1e-2 A tolerance, FP64: ~1e-4 A
 
         V_t   = torch.from_numpy(V_ref.astype(np.complex128 if not _is_fp32() else np.complex64)).cuda()
-        yff_eff_t = torch.from_numpy(b["yff_eff"].astype(np.complex128 if not _is_fp32() else np.complex64)).cuda()
-        yft_eff_t = torch.from_numpy(b["yft_eff"].astype(np.complex128 if not _is_fp32() else np.complex64)).cuda()
-        ytf_eff_t = torch.from_numpy(b["ytf_eff"].astype(np.complex128 if not _is_fp32() else np.complex64)).cuda()
-        ytt_eff_t = torch.from_numpy(b["ytt_eff"].astype(np.complex128 if not _is_fp32() else np.complex64)).cuda()
+        yff_eff_t = torch.from_numpy(b["yff_eff"].astype(np.complex128 if not _is_fp32() else
+        np.complex64)).cuda()
+        yft_eff_t = torch.from_numpy(b["yft_eff"].astype(np.complex128 if not _is_fp32() else
+        np.complex64)).cuda()
+        ytf_eff_t = torch.from_numpy(b["ytf_eff"].astype(np.complex128 if not _is_fp32() else
+        np.complex64)).cuda()
+        ytt_eff_t = torch.from_numpy(b["ytt_eff"].astype(np.complex128 if not _is_fp32() else
+        np.complex64)).cuda()
         frm   = torch.from_numpy(b["branch_from"].astype(np.int64)).cuda()
         to_   = torch.from_numpy(b["branch_to"].astype(np.int64)).cuda()
         vn_t  = torch.from_numpy(b["vn_kv"].astype(np.float64 if not _is_fp32() else np.float32)).cuda()
@@ -126,8 +132,8 @@ class TestComputeFlows:
 
     def test_sign_convention_p_or(self, ieee14_base_case, branch_data):
         """p_or_mw is in the expected range for a loaded IEEE 14-bus grid."""
-        from gpusim2grid.differentiable import compute_flows
         from gpusim2grid._gpusim2grid import AcPfNrSession
+        from gpusim2grid.differentiable import compute_flows
 
         d = ieee14_base_case
         b = branch_data
@@ -165,7 +171,7 @@ class TestComputeFlows:
         if _is_fp32():
             pytest.skip("FP32 build: gradcheck requires FP64")
 
-        from gpusim2grid.differentiable import solve_power_flow, compute_flows
+        from gpusim2grid.differentiable import compute_flows, solve_power_flow
 
         d = ieee14_base_case
         b = branch_data
@@ -190,7 +196,7 @@ class TestComputeFlows:
         pv, pq_arr = d["pv"], d["pq"]
         slack, slack_weights = d["slack"], d["slack_weights"]
 
-        def loss_fn(Sr, Si):
+        def loss_fn(Sr: Tensor, Si: Tensor) -> Tensor:
             V = solve_power_flow(
                 Sr, Si, Ybus, Vinit, pv, pq_arr, slack, slack_weights, 10, 1e-8)
             flows = compute_flows(V, yff_eff_t, yft_eff_t, ytf_eff_t, ytt_eff_t,
@@ -258,6 +264,6 @@ class TestHalfOpenEndpoint:
 
         # The -1 side contributes nothing, and nothing reaches the last bus
         # (only branch 1's live end, bus 2, and bus 1 / bus 0 are read).
-        sum(v.sum() for v in out.values()).backward()
+        sum(v.sum() for v in out.values()).backward()  # pyright: ignore[reportAttributeAccessIssue]  # a sum of tensors
         assert torch.isfinite(torch.view_as_real(V.grad)).all()
         assert torch.all(V.grad[:, 3] == 0)

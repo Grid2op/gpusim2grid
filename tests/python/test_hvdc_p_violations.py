@@ -10,30 +10,43 @@ is its single solve: the published station injection is -p_flow, and the flow
 itself is p0 + k (theta1 - theta2) (controller side, r = 0 here).
 """
 
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid._typing import ComplexArray, LSGrid
 
 pytestmark = requires_gpu
 
 needs_bridge = pytest.mark.skipif(
     not have_ls2g_bridge, reason="hvdc droop data comes through the lightsim2grid C++ bridge")
 
-_BIG_Q = 1e4
+#: one HVDC record: (hvdc id, side, value MW, limit MW)
+HvdcRecord = tuple[int, int, float, float]
+
+_BIG_Q: float = 1e4
 MAX_IT, TOL = 30, 1e-10
 
 
-def _droop_grid(pmax12=300., pmax21=300., p0=10., k_mw_per_deg=5., status=0,
-                b1=3, b2=9, lf1=0.01, lf2=0.02, frozen=False):
+def _droop_grid(pmax12: float = 300., pmax21: float = 300., p0: float = 10., k_mw_per_deg: float = 5.,
+                status: int = 0,
+                b1: int = 3, b2: int = 9, lf1: float = 0.01, lf2: float = 0.02,
+                frozen: bool = False) -> tuple[LSGrid, ComplexArray]:
     """case14 with one droop-enabled VSC-VSC hvdc line (the augmented-features
     helper, with the limits and the regime as parameters), ac-solved."""
     pn = pytest.importorskip("pandapower.networks")
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         grid = init_from_pandapower(pn.case14())
@@ -64,15 +77,16 @@ def _droop_grid(pmax12=300., pmax21=300., p0=10., k_mw_per_deg=5., status=0,
     return grid, v0
 
 
-def _expected_from_V(grid, V_solver, tol_mw=0.):
+def _expected_from_V(grid: LSGrid, V_solver: ComplexArray, tol_mw: float = 0.) -> list[HvdcRecord]:
     """The check recomputed from a converged voltage vector (solver
     numbering): [(hvdc id, side, value MW, limit MW)], linear regime only."""
     me2s = np.asarray(grid.id_me_to_ac_solver(), dtype=int)
-    out = []
+    out: list[HvdcRecord] = []
     for h in grid.get_dclines():
         if not h.droop_enabled or h.status_droop != 0:
             continue
-        th1 = np.angle(V_solver[me2s[h.bus1_id]]); th2 = np.angle(V_solver[me2s[h.bus2_id]])
+        th1 = np.angle(V_solver[me2s[h.bus1_id]])
+        th2 = np.angle(V_solver[me2s[h.bus2_id]])
         raw = h.droop_p0_mw + h.droop_k_mw_per_rad * (th1 - th2)
         if raw >= 0 and raw > h.pmax_1to2_mw + tol_mw:
             out.append((h.id, 1, raw, h.pmax_1to2_mw))
@@ -81,7 +95,7 @@ def _expected_from_V(grid, V_solver, tol_mw=0.):
     return out
 
 
-def _hvdc_only(rows):
+def _hvdc_only(rows: Sequence[Sequence[Any]]) -> list[list[Any]]:
     """the HVDC records of a physical report (case14's own generator limits do
     get violated on a few contingencies -- those BUS records are the other
     check's business)"""
@@ -89,20 +103,21 @@ def _hvdc_only(rows):
     return [[v for v in row if v.element_type == ViolationElementType.HVDC] for row in rows]
 
 
-def _got(rows):
+def _got(rows: Sequence[Sequence[Any]]) -> list[list[HvdcRecord]]:
     return [[(v.element_id, v.side, v.value, v.limit) for v in row] for row in _hvdc_only(rows)]
 
 
-def _assert_same(ref, got, atol_mw):
+def _assert_same(ref: Sequence[Sequence[HvdcRecord]], got: Sequence[Sequence[HvdcRecord]],
+                 atol_mw: float) -> None:
     assert len(ref) == len(got)
-    for a, b in zip(ref, got):
+    for a, b in zip(ref, got, strict=False):
         assert [x[:2] for x in a] == [x[:2] for x in b], (a, b)
-        for x, y in zip(a, b):
+        for x, y in zip(a, b, strict=False):
             np.testing.assert_allclose(y[2], x[2], atol=atol_mw)
             np.testing.assert_allclose(y[3], x[3], atol=atol_mw)
 
 
-def _n1(grid, n=6):
+def _n1(grid: LSGrid, n: int = 6) -> list[list[int]]:
     return [[i] for i in range(n)]
 
 
@@ -113,9 +128,9 @@ def test_saturation_detected_both_directions(solver_atol, p0, pmax12, pmax21, si
     goes, equal to the flow lightsim2grid publishes (-res_p_side) and to the
     droop formula recomputed on lightsim2grid's own contingency voltages."""
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
-    from gpusim2grid.contingency_analysis import (
-        LimitViolationType, ViolationCategory, ViolationElementType)
+    from gpusim2grid.contingency_analysis import LimitViolationType, ViolationCategory, ViolationElementType
     grid, v0 = _droop_grid(pmax12=pmax12, pmax21=pmax21, p0=p0)
     h = grid.get_dclines()[0]
     atol_mw = 50. * float(grid.get_sn_mva()) * solver_atol
@@ -149,7 +164,8 @@ def test_saturation_detected_both_directions(solver_atol, p0, pmax12, pmax21, si
     expected = []
     for r in range(len(ctgs)):
         if not ref.converged_mask()[r]:
-            expected.append([]); continue
+            expected.append([])
+            continue
         Vr = Vs[r, :n_bus]
         expected.append(_expected_from_V(grid, Vr))
     got = ca.get_physical_violations()
@@ -158,15 +174,16 @@ def test_saturation_detected_both_directions(solver_atol, p0, pmax12, pmax21, si
     assert not ca.get_physical_violations_truncated().any()
 
 
-def _expected_release_from_V(grid, V_solver, tol_mw=0.):
+def _expected_release_from_V(grid: LSGrid, V_solver: ComplexArray, tol_mw: float = 0.) -> list[HvdcRecord]:
     """the release check recomputed from a converged voltage vector (solver numbering),
     for a line frozen 1 -> 2: [(hvdc id, 1, flow MW, limit MW)]"""
     me2s = np.asarray(grid.id_me_to_ac_solver(), dtype=int)
-    out = []
+    out: list[HvdcRecord] = []
     for h in grid.get_dclines():
         if not h.ac_emulation_frozen:
             continue
-        th1 = np.angle(V_solver[me2s[h.bus1_id]]); th2 = np.angle(V_solver[me2s[h.bus2_id]])
+        th1 = np.angle(V_solver[me2s[h.bus1_id]])
+        th2 = np.angle(V_solver[me2s[h.bus2_id]])
         raw = h.droop_p0_mw + h.droop_k_mw_per_rad * (th1 - th2)
         if raw < h.pmax_1to2_mw - tol_mw:
             out.append((h.id, 1, raw, h.pmax_1to2_mw))
@@ -181,6 +198,7 @@ def test_frozen_line_release(solver_atol, p0, released):
     lightsim2grid's own report in N, the droop recomputed on its contingency
     voltages in N-1"""
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid.contingency_analysis import LimitViolationType, ViolationCategory
     grid, v0 = _droop_grid(pmax12=15., p0=p0, frozen=True)
@@ -198,7 +216,7 @@ def test_frozen_line_release(solver_atol, p0, released):
     ls_n = [el for el in grid.get_physical_violations(True, 0., 0.)
             if el.violation_type == type(el.violation_type).HVDC_AC_EMULATION_RELEASE]
     assert len(n) == len(ls_n) == int(released)
-    for v, el in zip(n, ls_n):
+    for v, el in zip(n, ls_n, strict=False):
         assert v.violation_type == LimitViolationType.HVDC_AC_EMULATION_RELEASE
         assert v.category == ViolationCategory.CONTROL
         assert (v.element_id, v.side) == (el.element_id, el.side) == (0, 1)
@@ -223,7 +241,8 @@ def test_frozen_line_release(solver_atol, p0, released):
 @needs_bridge
 def test_wide_pmax_saturated_regime_and_no_hvdc_report_nothing():
     from gpusim2grid import ContingencyAnalysisGPU
-    for kwargs in (dict(pmax12=300.), dict(pmax12=15., status=1)):
+    cases: tuple[dict[str, Any], ...] = (dict(pmax12=300.), dict(pmax12=15., status=1))
+    for kwargs in cases:
         grid, _ = _droop_grid(**kwargs)
         ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True)
         ca.physical_violation_tol_mva = 0.
@@ -273,13 +292,14 @@ def test_defaults_flag_off_and_tolerance():
 
 @needs_bridge
 def test_scenario_and_injection_sweeps(solver_atol):
-    from gpusim2grid import ScenarioSweepGPU, InjectionSweepGPU
+    from gpusim2grid import InjectionSweepGPU, ScenarioSweepGPU
     grid, _ = _droop_grid(pmax12=15.)
     atol_mw = 50. * float(grid.get_sn_mva()) * solver_atol
     load_p, load_q = (np.asarray(a, dtype=np.float64) for a in grid.get_loads_res_full()[:2])
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=np.float64)
     ks = [0.8, 1.0, 1.2]
-    lp = np.stack([k * load_p for k in ks]); lq = np.stack([k * load_q for k in ks])
+    lp = np.stack([k * load_p for k in ks])
+    lq = np.stack([k * load_q for k in ks])
     gp = np.repeat(gen_p[None, :], len(ks), axis=0)
     n_bus = grid.get_Ybus_solver().shape[0]
 

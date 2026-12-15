@@ -22,11 +22,22 @@ remote regulator):
   ``can_be_pv``, so that group pins, plain switches and releases share rows.
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, TypedDict
+
 import numpy as np
 import pytest
+from _typing_helpers import nn
+
+from gpusim2grid import _gpusim2grid as _cpp
 
 from conftest import requires_gpu
-from gpusim2grid import _gpusim2grid as _cpp
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
+    from gpusim2grid._typing import LSGrid, NDArray
 
 pytestmark = [
     requires_gpu,
@@ -36,12 +47,27 @@ pytestmark = [
                        reason="needs the bridge built against a lightsim2grid with can_be_pv"),
 ]
 
-VN_KV = 138.
+VN_KV: float = 138.
 TOL_MVA, TOL_VM = 1e-3, 1e-4
 LOW_Q, HIGH_Q, REL_LOW, REL_HIGH = 5, 6, 9, 10
 
-# (bus, p_mw, vm_pu, q_mvar, voltage_regulator_on, min_q, max_q, regulated bus)
-GROUPS = dict(
+#: (bus, p_mw, vm_pu, q_mvar, voltage_regulator_on, min_q, max_q, regulated bus)
+GenRow = tuple[int, float, float, float, bool, float, float, int]
+
+
+class GridSpec(TypedDict):
+    """one test grid: its buses, lines (the `step_up` ones of lower reactance), loads
+    (bus, p_mw, q_mvar), generators and their can_be_pv flags"""
+
+    n_bus: int
+    lines: list[tuple[int, int]]
+    step_up: set[int]
+    loads: list[tuple[int, float, float]]
+    gens: list[GenRow]
+    can_be_pv: tuple[bool, ...]
+
+
+GROUPS = GridSpec(
     n_bus=9,
     lines=[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0), (1, 4), (0, 3), (2, 6), (4, 7), (4, 8)],
     step_up={8, 9, 10},
@@ -52,9 +78,10 @@ GROUPS = dict(
           (8, 20., 1.02, 0., True, -5., 15., 4)],
     can_be_pv=(False, False, False, False),
 )
-MIXED = dict(
+MIXED = GridSpec(
     n_bus=9,
-    lines=[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0), (1, 4), (2, 6), (6, 7), (7, 3), (0, 6), (5, 7), (2, 8)],
+    lines=[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0), (1, 4), (2, 6), (6, 7), (7, 3), (0, 6), (5, 7),
+           (2, 8)],
     step_up={12},
     loads=[(3, 60., 25.), (4, 50., 20.), (5, 40., 15.), (6, 30., 10.), (7, 45., 18.)],
     gens=[(0, 0., 1.03, 0., True, -500., 500., 0),
@@ -65,7 +92,8 @@ MIXED = dict(
 )
 
 
-def _build(spec, gens=None, can_be_pv=None):
+def _build(spec: GridSpec, gens: Sequence[Sequence[Any]] | None = None,
+           can_be_pv: Sequence[bool] | None = None) -> tuple[LSGrid, NDArray[np.complex128]]:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
     gens = spec["gens"] if gens is None else gens
     can_be_pv = spec["can_be_pv"] if can_be_pv is None else can_be_pv
@@ -78,8 +106,8 @@ def _build(spec, gens=None, can_be_pv=None):
     grid.init_powerlines(np.full(len(lines), 0.01), x, np.full(len(lines), 0.02j),
                          np.array([a for a, _ in lines]), np.array([b for _, b in lines]))
     loads = spec["loads"]
-    grid.init_loads(np.array([l[1] for l in loads]), np.array([l[2] for l in loads]),
-                    np.array([l[0] for l in loads]))
+    grid.init_loads(np.array([ld[1] for ld in loads]), np.array([ld[2] for ld in loads]),
+                    np.array([ld[0] for ld in loads]))
     grid.init_generators_full(np.array([g[1] for g in gens]), np.array([g[2] for g in gens]),
                               np.array([g[3] for g in gens]), [g[4] for g in gens],
                               np.array([g[5] for g in gens]), np.array([g[6] for g in gens]),
@@ -87,7 +115,7 @@ def _build(spec, gens=None, can_be_pv=None):
     for k, g in enumerate(gens):
         if g[7] != g[0]:
             grid.set_gen_regulated_bus(k, g[7])
-    grid.set_gen_can_be_pv(np.array(can_be_pv))
+    grid.set_gen_can_be_pv(np.array(can_be_pv))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
     grid.add_gen_slackbus(0, 1.)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(n_bus, 1.0 + 0j), 50, 1e-12)
@@ -95,7 +123,7 @@ def _build(spec, gens=None, can_be_pv=None):
     return grid, V
 
 
-def _ca(grid, n_lines, outer_loop=True):
+def _ca(grid: LSGrid, n_lines: int, outer_loop: bool = True) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
                                 reactive_limits_outer_loop=outer_loop)
@@ -106,31 +134,33 @@ def _ca(grid, n_lines, outer_loop=True):
     return ca
 
 
-def _switched(spec, sw, gens=None):
+def _switched(spec: GridSpec, sw: dict[str, dict[int, Any]],
+              gens: Sequence[Sequence[Any]] | None = None) -> LSGrid:
     """The grid with one contingency's switches applied by hand (see the module doc)."""
-    gens = [list(g) for g in (spec["gens"] if gens is None else gens)]
+    gen_rows: list[list[Any]] = [list(g) for g in (spec["gens"] if gens is None else gens)]
     can_be_pv = list(spec["can_be_pv"])
     for b, (_q, at_min) in sw["to_pq"].items():
-        for k, g in enumerate(gens):
+        for k, g in enumerate(gen_rows):
             if g[0] == b and g[4] and g[7] == b:
                 g[4], g[3], can_be_pv[k] = False, (g[5] if at_min else g[6]), True
     for _grp, (at_min, gen_ids) in sw["vc_pin"].items():
         for k in gen_ids:
-            g = gens[k]
+            g = gen_rows[k]
             g[4], g[3], can_be_pv[k] = False, (g[5] if at_min else g[6]), True
     for _b, (gen_ids, vm) in sw["to_pv"].items():
         for k in gen_ids:
-            gens[k][4], gens[k][2], can_be_pv[k] = True, vm, False
-    return _build(spec, [tuple(g) for g in gens], tuple(can_be_pv))[0]
+            gen_rows[k][4], gen_rows[k][2], can_be_pv[k] = True, vm, False
+    return _build(spec, [tuple(g) for g in gen_rows], tuple(can_be_pv))[0]
 
 
-def _records(viols):
+def _records(viols: Iterable[Any]) -> list[tuple[int, int, float]]:
     return sorted((int(v.violation_type), int(v.element_id), round(float(v.value), 6))
                   for v in viols)
 
 
 @pytest.fixture(scope="module", params=["groups", "mixed"])
-def run(request):
+def run(request: pytest.FixtureRequest) -> tuple[str, GridSpec, NDArray[np.complex128],
+                                                 ContingencyAnalysisGPU]:
     spec = GROUPS if request.param == "groups" else MIXED
     grid, V0 = _build(spec)
     return request.param, spec, V0, _ca(grid, len(spec["lines"]))
@@ -168,9 +198,9 @@ def test_two_bus_group_and_cascade():
     ca = _ca(grid, len(GROUPS["lines"]))
     st, sw = ca.get_outer_loop_status(), ca.get_outer_loop_switches()
     assert st[5] == S.RECOMPUTED
-    assert sorted(gens for _at_min, gens in sw[5]["vc_pin"].values()) == [(2, 3)]
-    assert all(not at_min for at_min, _ in sw[5]["vc_pin"].values())
-    assert st[7] == S.RECOMPUTED and [g for _a, g in sw[7]["vc_pin"].values()] == [(1,)]
+    assert sorted(gens for _at_min, gens in nn(sw[5])["vc_pin"].values()) == [(2, 3)]
+    assert all(not at_min for at_min, _ in nn(sw[5])["vc_pin"].values())
+    assert st[7] == S.RECOMPUTED and [g for _a, g in nn(sw[7])["vc_pin"].values()] == [(1,)]
     assert [(t, b) for t, b, _ in _records(ca.get_physical_violations()[7])] == [(HIGH_Q, 7), (HIGH_Q, 8)]
 
 
@@ -180,7 +210,7 @@ def test_group_switch_back_is_reported():
     the group would regulate again, reported on its generator against bus 2."""
     grid, _ = _build(MIXED)
     ca = _ca(grid, len(MIXED["lines"]))
-    sw = ca.get_outer_loop_switches()[2]
+    sw = nn(ca.get_outer_loop_switches()[2])
     assert [v for v in sw["vc_pin"].values()] == [(True, (1,))]
     assert list(sw["to_pq"]) == [7]
     rel = [v for v in ca.get_physical_violations()[2]
@@ -220,8 +250,8 @@ def test_session_refuses_a_partial_group():
     first = min(two)
     sess.set_vc_controller_pins([[(first, 0.1)]])
     sweep.set_injections_from_elements(
-        np.array([[l.target_p_mw for l in grid.get_loads()]]),
-        np.array([[l.target_q_mvar for l in grid.get_loads()]]),
+        np.array([[ld.target_p_mw for ld in grid.get_loads()]]),
+        np.array([[ld.target_q_mvar for ld in grid.get_loads()]]),
         np.array([[g.target_p_mw for g in grid.get_generators()]]))
     with pytest.raises(RuntimeError, match="either all of them are held"):
         sweep.compute(batch_size=1)

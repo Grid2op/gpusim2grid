@@ -9,15 +9,18 @@ generator (its row's own ReactiveLimits plan) included."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
-from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 
 from gpusim2grid.actions import Action
 
+from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid.enums import OuterLoopsBackendLike
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
@@ -36,7 +39,8 @@ def grid() -> Any:
 N_CTG: int = len(CONTINGENCIES)
 
 
-def _run(grid: Any, backend: str, actions: list[Action], warm: bool = True, trace: bool = False) -> Any:
+def _run(grid: Any, backend: OuterLoopsBackendLike, actions: list[Action], warm: bool = True,
+         trace: bool = False) -> Any:
     from gpusim2grid import ContingencyAnalysisGPU
 
     ca = ContingencyAnalysisGPU(

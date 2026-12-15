@@ -24,33 +24,51 @@ unit saturates, lightsim2grid's one-off moves its angle reference, gpusim2grid
 keeps its structural one (a constant angle shift).
 """
 
+from __future__ import annotations
+
 import os
 import sys
 import warnings
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    import torch
+    from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP, SlackRedistributionReport
+
+    from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
+    from gpusim2grid._typing import BoolArray, LSGrid, NDArray
+    from gpusim2grid.differentiable import BatchPowerFlow
+
+    F64 = NDArray[np.float64]       # what lightsim2grid's bindings take
+    C128 = NDArray[np.complex128]
+    #: per-unit (min_p, max_p) of a case's generators, MW
+    Limits = Callable[[Any], tuple[F64, F64]]
 
 pytestmark = [
     requires_gpu,
     pytest.mark.skipif(not have_ls2g_bridge, reason="needs the lightsim2grid C++ bridge"),
 ]
 
-LEAF_BUS = 7
-LEAF_P_MW = 40.
+LEAF_BUS: int = 7
+LEAF_P_MW: float = 40.
 MAX_IT, TOL = 30, 1e-10
 
 
-def _needs_upstream():
+def _needs_upstream() -> None:
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
     if not hasattr(ContingencyAnalysisCPP, "redistribute_slack"):
         pytest.skip("this lightsim2grid build has no redistribute_slack (PR #216)")
 
 
-def _solve(grid):
+def _solve(grid: LSGrid) -> C128:
     n = grid.get_bus_vn_kv().shape[0]
     V = grid.ac_pf(np.ones(n, dtype=complex), MAX_IT, TOL)
     assert V.shape[0] > 0, "lightsim2grid diverged"
@@ -60,12 +78,12 @@ def _solve(grid):
 class Case14:
     """lightsim2grid's TestContingencyAnalysisRedistributeSlack grid, solved."""
 
-    def __init__(self, limits=None):
+    def __init__(self, limits: Limits | None = None) -> None:
         import pandapower.networks as pn
         from lightsim2grid.network import init_from_pandapower
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            self.grid = init_from_pandapower(pn.case14())
+            self.grid: LSGrid = init_from_pandapower(pn.case14())
         gens = self.grid.get_generators()
         self.n_gen = len(gens)
         self.n_line = len(self.grid.get_lines())
@@ -86,15 +104,15 @@ class Case14:
         self.s2me = np.asarray(self.grid.id_ac_solver_to_me(), dtype=int)
         self.n_bus = len(self.s2me)
 
-    def two_clamped(self, extra=(3., 3.)):
+    def two_clamped(self, extra: Sequence[float] = (3., 3.)) -> tuple[F64, F64]:
         """two of the units that stay can only take `extra` MW more"""
         others = [g for g in range(self.n_gen) if g != self.leaf_gen]
         max_p = np.full(self.n_gen, np.inf)
-        for g, e in zip(others[:2], extra):
+        for g, e in zip(others[:2], extra, strict=False):
             max_p[g] = self.targets[g] + e
         return np.full(self.n_gen, -np.inf), max_p
 
-    def one_off_island(self):
+    def one_off_island(self) -> tuple[C128, Any]:
         ref = self.grid.copy()
         if self.leaf_branch < self.n_line:
             ref.deactivate_powerline(self.leaf_branch)
@@ -104,18 +122,19 @@ class Case14:
         return _solve(ref), report
 
 
-def _in_solver(V_me, s2me):
+def _in_solver(V_me: C128, s2me: Any) -> C128:
     """a grid-numbered voltage vector (lightsim2grid's) in solver numbering"""
     return np.asarray(V_me)[s2me]
 
 
-def _assert_same_state(V_gpu, V_ref, live, atol):
+def _assert_same_state(V_gpu: C128, V_ref: C128, live: Any, atol: float) -> None:
     np.testing.assert_allclose(np.abs(V_gpu[live]), np.abs(V_ref[live]), rtol=0., atol=atol)
     ang = lambda V: np.angle(V[live]) - np.angle(V[0])    # noqa: E731
     np.testing.assert_allclose(ang(V_gpu), ang(V_ref), rtol=0., atol=atol)
 
 
-def _gpu_ca(case, branches, redistribute=True, **kw):
+def _gpu_ca(case: Case14, branches: Sequence[int], redistribute: bool = True,
+            **kw: Any) -> tuple[ContingencyAnalysisGPU, C128]:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(case.grid, nb_iter=10, tol_base=1e-10,
                                 handle_disconnected_grid=True,
@@ -126,7 +145,8 @@ def _gpu_ca(case, branches, redistribute=True, **kw):
     return ca, V
 
 
-def _ls_ca(case, branches, redistribute=True, physical=False):
+def _ls_ca(case: Case14, branches: Sequence[int], redistribute: bool = True,
+           physical: bool = False) -> tuple[ContingencyAnalysisCPP, list[C128], list[int]]:
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
     ca = ContingencyAnalysisCPP(case.grid)
     for b in branches:
@@ -143,7 +163,8 @@ def _ls_ca(case, branches, redistribute=True, physical=False):
 
 
 # ------------------------------------------------------------ the pure loop
-def _olf_oracle(inj, w, lo, hi, mismatch, eps=1e-6):
+def _olf_oracle(inj: Any, w: F64, lo: F64, hi: F64, mismatch: float,
+                eps: float = 1e-6) -> tuple[F64, BoolArray, float]:
     """A plain Python re-implementation of OLF's GenerationActivePowerDistributionStep
     (the same rules as lightsim2grid's test_main_component_slack oracle)."""
     inj = np.array(inj, dtype=float)
@@ -216,7 +237,7 @@ def test_ca_island_matches_lightsim2grid(solver_atol, limits):
     batch with the same option, and its one-off path."""
     _needs_upstream()
 
-    def lim(case):
+    def lim(case: Case14) -> tuple[F64, F64]:
         if limits == "two_clamped":
             return case.two_clamped()
         max_p = np.full(case.n_gen, np.inf)
@@ -286,12 +307,12 @@ def test_ca_hvdc_island(solver_atol):
     negative), and the row equals lightsim2grid's batch."""
     _needs_upstream()
     import lightsim2grid
-    tests_dir = os.path.join(os.path.dirname(lightsim2grid.__file__), "tests")
+    tests_dir = os.path.join(os.path.dirname(cast(str, lightsim2grid.__file__)), "tests")
     if not os.path.isfile(os.path.join(tests_dir, "_aux_make_hvdc.py")):
         pytest.skip("lightsim2grid's test helpers are not installed")
     sys.path.insert(0, tests_dir)
     try:
-        from _aux_make_hvdc import make_case14_hvdc
+        from _aux_make_hvdc import make_case14_hvdc  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests dir
     finally:
         sys.path.remove(tests_dir)
     psp = 30.
@@ -385,8 +406,12 @@ class SweepCase(Case14):
     """lightsim2grid's TestScenarioSweepRedistributeSlack grid: a non-slack
     generator on bus 2 producing 20 MW, the others all in the slack."""
 
-    def __init__(self, limits=None):
-        def setup(case):
+    non_slack: int
+    slack_gen: int
+    clamped_gen: int   # set by the limits of some tests
+
+    def __init__(self, limits: Limits | None = None) -> None:
+        def setup(case: SweepCase) -> tuple[F64, F64]:
             gens = case.grid.get_generators()
             case.non_slack = [g.id for g in gens if g.bus_id == 2][0]
             case.grid.remove_gen_slackbus(case.non_slack)
@@ -400,7 +425,7 @@ class SweepCase(Case14):
             return lo, hi
         super().__init__(setup)
 
-    def elements(self, n_rows, gen_scale=None):
+    def elements(self, n_rows: int, gen_scale: Any = None) -> tuple[F64, F64, F64]:
         load_p, load_q = (np.asarray(a, dtype=np.float64) for a in self.grid.get_loads_res_full()[:2])
         gen_p = np.asarray(self.grid.get_gen_target_p(), dtype=np.float64)
         rep = lambda a: np.repeat(a[None, :], n_rows, axis=0)   # noqa: E731
@@ -410,8 +435,9 @@ class SweepCase(Case14):
         return rep(load_p), rep(load_q), gp
 
 
-def _gpu_ss(case, gen_mask, gen_p_rows=None, topology=None, redistribute=True,
-            load_p_rows=None, **kw):
+def _gpu_ss(case: SweepCase, gen_mask: BoolArray, gen_p_rows: F64 | None = None,
+            topology: list[list[int]] | None = None, redistribute: bool = True,
+            load_p_rows: F64 | None = None, **kw: Any) -> tuple[ScenarioSweepGPU, C128]:
     from gpusim2grid import ScenarioSweepGPU
     n = gen_mask.shape[0]
     load_p, load_q, gen_p = case.elements(n)
@@ -429,8 +455,9 @@ def _gpu_ss(case, gen_mask, gen_p_rows=None, topology=None, redistribute=True,
     return sw, sw.solver.V_results.to_numpy().reshape(n, case.n_bus)
 
 
-def _ls_ss(case, gen_mask, gen_p_rows=None, branches_off=None, redistribute=True,
-           load_p_rows=None):
+def _ls_ss(case: SweepCase, gen_mask: BoolArray, gen_p_rows: F64 | None = None,
+           branches_off: BoolArray | None = None, redistribute: bool = True,
+           load_p_rows: F64 | None = None) -> C128:
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
     n = gen_mask.shape[0]
     load_p, load_q, gen_p = case.elements(n)
@@ -450,7 +477,8 @@ def _ls_ss(case, gen_mask, gen_p_rows=None, branches_off=None, redistribute=True
     return np.asarray(sw.get_voltages())
 
 
-def _one_off_gen_off(case, gen_off, row_p=None):
+def _one_off_gen_off(case: SweepCase, gen_off: int,
+                     row_p: F64 | None = None) -> tuple[C128, SlackRedistributionReport]:
     ref = case.grid.copy()
     lost = 0.
     if row_p is not None:
@@ -468,7 +496,7 @@ def _one_off_gen_off(case, gen_off, row_p=None):
 def test_ss_gen_off_matches_lightsim2grid(solver_atol, which):
     _needs_upstream()
 
-    def lim(case):
+    def lim(case: SweepCase) -> tuple[F64, F64]:
         off = case.slack_gen if which == "slack_gen" else case.non_slack
         others = [g for g in range(case.n_gen) if g not in (off, case.non_slack)]
         hi = np.full(case.n_gen, np.inf)
@@ -495,7 +523,7 @@ def test_ss_row_setpoints_are_the_rows_own(solver_atol):
     """The lost power, and the units' starting points, are the ROW's gen_p."""
     _needs_upstream()
 
-    def lim(case):
+    def lim(case: SweepCase) -> tuple[F64, F64]:
         others = [g for g in range(case.n_gen) if g not in (case.slack_gen, case.non_slack)]
         hi = np.full(case.n_gen, np.inf)
         hi[others[0]] = case.targets[others[0]] + 2.
@@ -514,7 +542,7 @@ def test_ss_row_setpoints_are_the_rows_own(solver_atol):
         _assert_same_state(V[r], _in_solver(V_one, case.s2me), every, 10 * solver_atol)
 
 
-def _injection_change_rows(case):
+def _injection_change_rows(case: SweepCase) -> tuple[F64, F64, BoolArray, BoolArray, list[list[int]]]:
     """four rows (load_p, gen_p, gen off mask, trips): the base case; a load
     raised by 15 MW; the non-slack generator producing 30 MW more; and one row
     raising a load, moving every set-point by 5 %, disconnecting the slack
@@ -533,7 +561,7 @@ def _injection_change_rows(case):
     return load_p, gen_p, mask, branches_off, topology
 
 
-def _injection_change_limits(case):
+def _injection_change_limits(case: SweepCase) -> tuple[F64, F64]:
     """one unit that stays in every row can only move 2 MW each way"""
     others = [g for g in range(case.n_gen)
               if g not in (case.slack_gen, case.non_slack, case.leaf_gen)]
@@ -632,7 +660,7 @@ def test_ss_island_and_gen_off_in_one_row(solver_atol):
     both; the rows equal lightsim2grid's batch."""
     _needs_upstream()
 
-    def lim(case):
+    def lim(case: SweepCase) -> tuple[F64, F64]:
         others = [g for g in range(case.n_gen)
                   if g not in (case.slack_gen, case.non_slack, case.leaf_gen)]
         hi = np.full(case.n_gen, np.inf)
@@ -664,7 +692,7 @@ def test_ss_hot_runs_and_flag_toggle(solver_atol):
     gives back exactly the plain run."""
     _needs_upstream()
 
-    def lim(case):
+    def lim(case: SweepCase) -> tuple[F64, F64]:
         others = [g for g in range(case.n_gen) if g not in (case.slack_gen, case.non_slack)]
         hi = np.full(case.n_gen, np.inf)
         hi[others[0]] = case.targets[others[0]] + 2.
@@ -707,7 +735,7 @@ def test_ss_per_bus_injections_fall_back_to_grid_targets(solver_atol):
     from gpusim2grid import ScenarioSweepGPU
     from gpusim2grid._ls2g_utils import build_bus_injections, extract_injection_elements
 
-    def lim(case):
+    def lim(case: SweepCase) -> tuple[F64, F64]:
         others = [g for g in range(case.n_gen) if g not in (case.slack_gen, case.non_slack)]
         hi = np.full(case.n_gen, np.inf)
         hi[others[0]] = case.targets[others[0]] + 2.
@@ -728,7 +756,7 @@ def test_ss_per_bus_injections_fall_back_to_grid_targets(solver_atol):
                                rtol=0., atol=10 * solver_atol)
 
 
-def _ieee14_battery(sto_margin_mw=1.):
+def _ieee14_battery(sto_margin_mw: float = 1.) -> LSGrid:
     """pypowsybl IEEE 14 with a battery on bus B3 sharing the slack with B1-G
     and B2-G; the battery can only move `sto_margin_mw` around its set-point."""
     pypo = pytest.importorskip("pypowsybl")
@@ -755,7 +783,7 @@ def test_ss_storage_unit_saturates(solver_atol):
     _needs_upstream()
     grid = _ieee14_battery()
     V0 = _solve(grid)
-    case = Case14.__new__(Case14)
+    case = cast(Any, Case14.__new__(Case14))   # an ad-hoc case: SweepCase's elements on another grid
     case.grid, case.V0 = grid, V0
     case.n_gen = len(grid.get_generators())
     case.s2me = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -790,11 +818,11 @@ def test_ss_refuses_device_injections():
 
 
 # ---------------------------------------------------------------- BatchPowerFlow
-def _bpf_case():
+def _bpf_case() -> tuple[SweepCase, BoolArray, BoolArray]:
     """SweepCase with one unit that can only take 2 MW more: rows 0 / 3 island
     the leaf bus, rows 1 / 3 disconnect the slack generator of bus 1, row 2
     loses nothing."""
-    def lim(case):
+    def lim(case: SweepCase) -> tuple[F64, F64]:
         # the clamped unit and the ones perturbed below all produce: a unit at
         # exactly 0 MW sits on OLF's "never cross 0 MW" kink
         others = [g for g in range(case.n_gen)
@@ -815,7 +843,7 @@ def _bpf_case():
     return case, trafo_status, gen_status
 
 
-def _bpf(case, **kw):
+def _bpf(case: SweepCase, **kw: Any) -> BatchPowerFlow:
     from gpusim2grid.differentiable import BatchPowerFlow
     return BatchPowerFlow.from_lsgrid(case.grid, nb_iter=20, tol_base=1e-11,
                                       handle_disconnected_grid=True, **kw)
@@ -898,7 +926,7 @@ def test_batch_power_flow_gradient_is_the_finite_difference():
     load_p = load_p.clone()
     load_p[2, loads[2]] += 5.
 
-    def loss(lp, lq, gp, gv):
+    def loss(lp: torch.Tensor, lq: torch.Tensor, gp: torch.Tensor, gv: torch.Tensor) -> torch.Tensor:
         V = pf(load_p=lp, load_q=lq, gen_p=gp, gen_v=gv, trafo_status=ts, gen_status=gs)
         n = pf.n_bus
         wr = torch.linspace(0.5, 1.5, n, dtype=torch.float64, device="cuda")
@@ -928,8 +956,8 @@ def test_batch_power_flow_gradient_is_the_finite_difference():
         (3, 1, pv, 1e-6, "live"),
     ]
 
-    def fd(model_loss, i, r, c, h):
-        vals = []
+    def fd(model_loss: Callable[..., torch.Tensor], i: int, r: int, c: int, h: float) -> float:
+        vals: list[float] = []
         for sign in (1.0, -1.0):
             args = [x.detach().clone() for x in inputs]
             args[i][r, c] += sign * h
@@ -950,7 +978,7 @@ def test_batch_power_flow_gradient_is_the_finite_difference():
     # the zero above is the pre-pass' doing
     pf_off = _bpf(case)
 
-    def loss_off(lp, lq, gp, gv):
+    def loss_off(lp: torch.Tensor, lq: torch.Tensor, gp: torch.Tensor, gv: torch.Tensor) -> torch.Tensor:
         V = pf_off(load_p=lp, load_q=lq, gen_p=gp, gen_v=gv, trafo_status=ts, gen_status=gs)
         ok = torch.isfinite(V.real) & torch.isfinite(V.imag)
         Vs = torch.where(ok, V, torch.zeros_like(V))
@@ -976,7 +1004,7 @@ def test_batch_power_flow_continuous_gradient_is_the_chunked_one():
     ts = torch.as_tensor(trafo_status, device="cuda")
     gs = torch.as_tensor(gen_status, device="cuda")
 
-    def run(pf):
+    def run(pf: BatchPowerFlow) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
         x = [a.clone().requires_grad_(True) for a in (load_p, load_q, gen_p)]
         V = pf(load_p=x[0], load_q=x[1], gen_p=x[2], trafo_status=ts, gen_status=gs)
         ok = torch.isfinite(V.real)
@@ -992,5 +1020,5 @@ def test_batch_power_flow_continuous_gradient_is_the_chunked_one():
         ok = torch.isfinite(V_ref.real)
         torch.testing.assert_close(torch.isfinite(V.real), ok)
         torch.testing.assert_close(V[ok], V_ref[ok], atol=1e-10, rtol=0)
-        for a, b in zip(g, g_ref):
+        for a, b in zip(g, g_ref, strict=False):
             torch.testing.assert_close(a, b, atol=1e-8, rtol=1e-6)

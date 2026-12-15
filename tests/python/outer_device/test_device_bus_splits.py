@@ -11,13 +11,18 @@ from __future__ import annotations
 import os
 import sys
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
-from _outer_device_helpers import MAX_IT, OUTER, TOL_MVA, needs_fp64, needs_outer_loops
 
+from _outer_device_helpers import MAX_IT, OUTER, TOL_MVA, needs_fp64, needs_outer_loops
 from conftest import parity_tol, requires_gpu
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid.enums import OuterLoopsBackendLike
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
@@ -38,7 +43,7 @@ def grid() -> Any:
 
     from _topo_helpers import _two_busbars
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.0
     net.gen["max_q_mvar"] = 15.0
     with warnings.catch_warnings():
@@ -66,7 +71,7 @@ def _same_strategies(
     contingencies = SPLIT_CONTINGENCIES if contingencies is None else contingencies
     strategies = [(c, [a]) for c in range(len(contingencies)) for a in range(len(actions))]
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -140,7 +145,7 @@ def _case14_gen_on_busbar2() -> Any:
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.0
     net.gen["max_q_mvar"] = 15.0
     n_sub = len(net.bus)
@@ -149,7 +154,7 @@ def _case14_gen_on_busbar2() -> Any:
     sub = int(net.gen.bus.iloc[2])
     net.bus.loc[n_sub + sub, "in_service"] = True
     net.gen.loc[net.gen.index[2], "bus"] = n_sub + sub
-    line = int(net.line.index[(net.line.from_bus == sub) | (net.line.to_bus == sub)][0])
+    line = int(net.line.index[(net.line.from_bus == sub) | (net.line.to_bus == sub)][0])  # pyright: ignore[reportArgumentType]  # an index label
     end = "from_bus" if int(net.line.from_bus.loc[line]) == sub else "to_bus"
     net.line.loc[line, end] = n_sub + sub
     with warnings.catch_warnings():

@@ -5,13 +5,17 @@
 """The batch's one-pass update of V (``update_V_fused_kernel``, angle then magnitude per bus) against the
 single solve's two passes (``update_Va_kernel`` then ``update_Vm_kernel``): the same Newton iterates."""
 
+from __future__ import annotations
+
 import warnings
+from typing import Any
 
 import numpy as np
 import pytest
 
-from conftest import parity_tol, requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import parity_tol, requires_gpu
 
 pytestmark = [
     requires_gpu,
@@ -20,7 +24,7 @@ pytestmark = [
 
 
 @pytest.fixture(scope="module", params=["case14", "case118", "case300"])
-def solved(request):
+def solved(request: pytest.FixtureRequest) -> tuple[Any, ...]:
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
     with warnings.catch_warnings():
@@ -54,7 +58,8 @@ def test_one_pass_update_gives_the_two_pass_iterates(solved, angle_spread, n_ite
     for k in range(1, n_iter + 1):
         single = AcPfGPU(grid, precision="fp64", max_iter=k, tol=1e-30, init_from_n_powerflow=False)
         two_pass = np.asarray(single.session.get_v())
-        sweep = InjectionSweepGPU(grid, precision="fp64", nb_iter=k, max_iter_base=0, init_from_n_powerflow=False)
+        sweep = InjectionSweepGPU(grid, precision="fp64", nb_iter=k, max_iter_base=0,
+                                  init_from_n_powerflow=False)
         sweep.set_injections(np.tile(Sbus.real, (3, 1)), np.tile(Sbus.imag, (3, 1)), sn_mva=1.)
         sweep.compute(batch_size=3)
         one_pass = sweep.V_results.to_numpy().reshape(3, -1)

@@ -12,38 +12,56 @@ session on the same inputs gives. ``V_results`` / residuals / flows come
 back through a pinned, chunked staging buffer and must equal the device
 buffers exactly.
 """
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
 from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
+    from gpusim2grid._gpusim2grid import (
+        ContingencyAnalysisSession,
+        InjectionSweepSession,
+        ScenarioSweepSession,
+    )
+    from gpusim2grid._typing import ArrayLike, ComplexArray, FloatArray, LSGrid, NDArray
+
+    Facade = ContingencyAnalysisGPU | InjectionSweepGPU | ScenarioSweepGPU
+    Session = ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession
 
 pytestmark = requires_gpu
 
 torch = pytest.importorskip("torch")
 
 
-def _elements(grid):
-    load_p = np.asarray([l.target_p_mw for l in grid.get_loads()])
-    load_q = np.asarray([l.target_q_mvar for l in grid.get_loads()])
+def _elements(grid: LSGrid) -> tuple[FloatArray, FloatArray, FloatArray]:
+    load_p = np.asarray([ld.target_p_mw for ld in grid.get_loads()])
+    load_q = np.asarray([ld.target_q_mvar for ld in grid.get_loads()])
     gen_p = np.asarray([g.target_p_mw for g in grid.get_generators()])
     return load_p, load_q, gen_p
 
 
-def _injections(grid, factors):
+def _injections(grid: LSGrid, factors: ArrayLike) -> tuple[FloatArray, FloatArray, FloatArray]:
     load_p, load_q, gen_p = _elements(grid)
     f = np.asarray(factors, dtype=float)[:, None]
     return load_p[None] * f, load_q[None] * f, gen_p[None] * f
 
 
-def _session(facade):
+def _session(facade: Facade) -> Session:
     return facade.solver._s
 
 
-def _device_V(facade):
+def _device_V(facade: Facade) -> NDArray[Any]:
     return torch.from_dlpack(_session(facade).v_results_dlpack()).cpu().numpy().ravel()
 
 
-def _assert_same(a, b, atol):
+def _assert_same(a: ArrayLike, b: ArrayLike, atol: float) -> None:
     a, b = np.asarray(a), np.asarray(b)
     assert a.shape == b.shape
     np.testing.assert_array_equal(np.isnan(a), np.isnan(b))
@@ -55,7 +73,7 @@ def _assert_same(a, b, atol):
 # Contingency analysis
 # ---------------------------------------------------------------------------
 
-def _ca(grid, branches, **kw):
+def _ca(grid: LSGrid, branches: Iterable[int], **kw: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, **kw)
     ca.add_contingencies_by_branch_id([[b] for b in branches])
@@ -79,7 +97,7 @@ def test_ca_repeated_compute_reuses_the_driver(ieee14_base_case, solver_atol):
     _assert_same(V2, _ca_V(grid, range(10)), 1e-3 * solver_atol)   # = a fresh session
 
 
-def _ca_V(grid, branches, **kw):
+def _ca_V(grid: LSGrid, branches: Iterable[int], **kw: Any) -> ComplexArray:
     ca = _ca(grid, branches, **kw)
     ca.compute()
     return ca.V_results.to_numpy()
@@ -123,7 +141,7 @@ def test_ca_continuous_reuses_the_driver(ieee14_base_case, solver_atol, linear_s
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
     kw = dict(scheduling="continuous", handle_disconnected_grid=True, linear_solver=linear_solver)
 
-    def make():
+    def make() -> ContingencyAnalysisGPU:
         ca = _ca(grid, range(n_br), **kw)
         ca.cudss_tail = {"nb_groups": 2, "group_size": 1}
         return ca
@@ -175,14 +193,14 @@ def test_ca_downloads_are_exact(ieee14_base_case):
 # Injection sweep
 # ---------------------------------------------------------------------------
 
-def _is(grid, factors, **kw):
+def _is(grid: LSGrid, factors: ArrayLike, **kw: Any) -> InjectionSweepGPU:
     from gpusim2grid import InjectionSweepGPU
     sw = InjectionSweepGPU(grid, **kw)
     sw.set_injections_from_elements(*_injections(grid, factors))
     return sw
 
 
-def _is_V(grid, factors, gen_v=None, **kw):
+def _is_V(grid: LSGrid, factors: ArrayLike, gen_v: FloatArray | None = None, **kw: Any) -> ComplexArray:
     sw = _is(grid, factors, **kw)
     if gen_v is not None:
         sw.set_gen_v(gen_v)
@@ -244,12 +262,12 @@ def test_is_continuous_reuses_the_driver(ieee14_base_case, solver_atol, linear_s
     gen_v[:, 0] = np.linspace(1.0, 1.06, len(F1))
     kw = dict(scheduling="continuous", linear_solver=linear_solver)
 
-    def make(factors):
+    def make(factors: ArrayLike) -> InjectionSweepGPU:
         sw = _is(grid, factors, **kw)
         sw.cudss_tail = {"nb_groups": 2, "group_size": 1}
         return sw
 
-    def fresh(factors, gv):
+    def fresh(factors: ArrayLike, gv: FloatArray | None) -> tuple[ComplexArray, NDArray[Any]]:
         sw = make(factors)
         if gv is not None:
             sw.set_gen_v(gv)
@@ -305,7 +323,7 @@ def test_is_hot_gen_v_drives_remote_regulators(solver_atol):
     from gpusim2grid._gpusim2grid import have_ls2g_bridge
     if not have_ls2g_bridge:
         pytest.skip("VoltageControl needs the lightsim2grid C++ bridge")
-    from test_gen_v_regulated_bus import _remote_case14, GEN_REMOTE, REG_BUS, NB_ITER, TOL
+    from test_gen_v_regulated_bus import GEN_REMOTE, NB_ITER, REG_BUS, TOL, _remote_case14
     model, V0 = _remote_case14()
     sn = model.get_sn_mva()
     S = np.asarray(model.get_Sbus_solver())
@@ -319,7 +337,7 @@ def test_is_hot_gen_v_drives_remote_regulators(solver_atol):
     remote_v2 = np.array([1.04, 1.02])
     atol = 10 * solver_atol
 
-    def gv(remote=None, local=False):
+    def gv(remote: FloatArray | None = None, local: bool = False) -> FloatArray:
         g = np.full((n, n_gen), np.nan)
         if remote is not None:
             g[:, GEN_REMOTE] = remote
@@ -327,7 +345,7 @@ def test_is_hot_gen_v_drives_remote_regulators(solver_atol):
             g[:, LOCAL] = local_v
         return g
 
-    def build(gen_v=None):
+    def build(gen_v: FloatArray | None = None) -> InjectionSweepGPU:
         sw = InjectionSweepGPU(model, nb_iter=NB_ITER, tol_base=TOL)
         sw.set_injections(p, q, sn)
         if gen_v is not None:
@@ -335,10 +353,10 @@ def test_is_hot_gen_v_drives_remote_regulators(solver_atol):
         sw.compute(batch_size=4)
         return sw
 
-    def V(sw):
+    def V(sw: InjectionSweepGPU) -> ComplexArray:
         return sw.solver.V_results.to_numpy().reshape(n, n_bus)
 
-    def hot(sw, gen_v):
+    def hot(sw: InjectionSweepGPU, gen_v: FloatArray) -> ComplexArray:
         sw.set_gen_v(gen_v)
         sw.compute(batch_size=4)
         assert _session(sw).driver_build_counter == 1   # the reused driver is what is tested
@@ -387,9 +405,11 @@ def test_is_downloads_are_exact(ieee14_base_case):
 def test_download_spans_several_staging_chunks():
     """> 2 MB of voltages: several chunks through both staging halves."""
     import warnings
+
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import InjectionSweepGPU
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

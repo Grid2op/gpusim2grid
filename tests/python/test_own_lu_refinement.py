@@ -5,10 +5,13 @@
 """Which matrices ``ir_n_steps`` refines with ``linear_solver='own_lu'``: the ones whose factorization met a
 pivot small enough to spoil their solution, whether it was clamped or not."""
 
+from __future__ import annotations
+
 import pytest
 
-from conftest import requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
+
+from conftest import requires_gpu
 
 pytestmark = [
     requires_gpu,
@@ -17,15 +20,17 @@ pytestmark = [
 ]
 
 
-def _residuals(pivot, top, pivot_eps=None):
-    """Relative residual with 0, 1 and 2 refinement steps, on a saddle matrix of that first pivot (max|A| = 2).
+def _residuals(pivot: float, top: str, pivot_eps: float | None = None) -> list[float]:
+    """Relative residual with 0, 1 and 2 refinement steps, on a saddle matrix of that first pivot (max|A| =
+    2).
     The raw benchmark reads no variable: its own LU options are its own_lu_config."""
-    M = (3, [0, 3, 6, 9], [0, 1, 2] * 3, [pivot, 1., 2., 1., 1., 0., 2., 0., 1.])
+    M: tuple[int, list[int], list[int], list[float]] = (3, [0, 3, 6, 9], [0, 1, 2] * 3,
+                                                        [pivot, 1., 2., 1., 1., 0., 2., 0., 1.])
     cfg = _cpp.OwnLuConfig()
     cfg.top = int(top)
     if pivot_eps is not None:
         cfg.pivot_eps = pivot_eps
-    out = []
+    out: list[float] = []
     for ir in (0, 1, 2):
         r = _cpp.benchmark_cudss_batch_raw(*M, 4, n_refactorize=1, ir_n_steps=ir,
                                            reordering_alg=_cpp.ReorderingAlg.NoReordering,
@@ -45,7 +50,8 @@ def test_a_tiny_pivot_above_the_clamp_is_refined(top, pivot):
 
 @pytest.mark.parametrize("pivot", [1e-13, 3e-12])
 def test_without_a_clamp_a_tiny_pivot_is_refined(top, pivot):
-    """pivot_eps=0 (GPUSIM2GRID_OWN_LU_EPS=0) clamps nothing: the count of clamped pivots then says nothing."""
+    """pivot_eps=0 (GPUSIM2GRID_OWN_LU_EPS=0) clamps nothing: the count of clamped pivots then says
+    nothing."""
     r0, _, r2 = _residuals(pivot, top, pivot_eps=0.)
     assert r0 > 1e-9
     assert r2 < 1e-3 * r0, (r0, r2)
