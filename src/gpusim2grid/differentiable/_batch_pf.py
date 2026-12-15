@@ -198,8 +198,9 @@ but ``V`` is kept until the backward, whatever ``n_scen``; the extra cost is
 one reload + Jacobian fill per ``batch_size`` rows in each backward. With
 ``snapshot_jacobian=True`` the snapshot is just ``V``, but any forward may change
 the batch source the backward reads (a hot one too: the slack weights follow
-the injections), so a backward must come before the next forward in both modes (and ``torch.autograd.gradcheck``, which runs
-several forwards first, cannot be used: check with central differences).
+the injections), so a backward must come before the next forward in both modes (and
+``torch.autograd.gradcheck``, which runs several forwards first, cannot be used: check with
+central differences).
 """
 
 from __future__ import annotations
@@ -710,7 +711,8 @@ class BatchPowerFlow:
         # with the outer loops, gen_p also enters through what they hold (a unit the
         # distributed slack parks, a capability curve a frozen unit follows): the op's
         # backward adds those terms to its gradient
-        return _BatchPowerFlowOp.apply(p_pu, q_pu, gen_v_t, gen_p_in if self._sweep.outer_loops else None, self)
+        gen_p_aux = gen_p_in if self._sweep.outer_loops else None
+        return _BatchPowerFlowOp.apply(p_pu, q_pu, gen_v_t, gen_p_aux, self)
 
     def _row_masks(self, n_scen: int) -> tuple[Tensor, Tensor]:
         """(n_scen, n_bus) bool: the buses each row's topology masks (none
@@ -802,8 +804,8 @@ class BatchPowerFlow:
         w = rd["weight"].unsqueeze(0).expand(n_scen, -1)
         w_free = (w * free.to(p_pu.dtype)).sum(1, keepdim=True)
         rest = (lost - dp_clamped.sum(1)).unsqueeze(1)
-        dp_free = torch.where(free & (w_free > 0), w * rest / torch.where(w_free > 0, w_free, torch.ones_like(w_free)),
-                              torch.zeros_like(inj))
+        w_free_safe = torch.where(w_free > 0, w_free, torch.ones_like(w_free))
+        dp_free = torch.where(free & (w_free > 0), w * rest / w_free_safe, torch.zeros_like(inj))
         shares = (lost.detach().abs() > 1e-6).unsqueeze(1)
         dp_lin = torch.where(shares & pool, dp_clamped + dp_free, torch.zeros_like(inj))
         dp_host = torch.where(pool, new - inj.detach(), torch.zeros_like(inj))

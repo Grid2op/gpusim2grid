@@ -113,5 +113,6 @@ def check_build() -> None:
                 f"must be recompiled against the installed version:\n"
                 f"    pip install --force-reinstall --no-deps --no-cache-dir "
                 f"--no-build-isolation gpusim2grid\n"
-                f"(needs scikit-build-core, pybind11 and cmake installed), or install lightsim2grid=={info.LIGHTSIM2GRID_VERSION}. "
+                f"(needs scikit-build-core, pybind11 and cmake installed), "
+                f"or install lightsim2grid=={info.LIGHTSIM2GRID_VERSION}. "
                 f"GPUSIM2GRID_SKIP_BUILD_CHECKS=1 skips this check.")

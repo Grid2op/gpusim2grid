@@ -595,7 +595,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                                     bus_vn_kv, sn_mva)
         self._n_branches = len(branch_from)
         # kept for what needs them without a grid (violation_threshold's voltage anchor)
-        self._branch_data_args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
+        self._branch_data_args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
+                                  bus_vn_kv, sn_mva)
 
     def set_injections(self, p_mw: ArrayLike, q_mvar: ArrayLike, sn_mva: float) -> None:
         """Store the (n_scenarios, n_bus) MW / MVAr injection arrays.
@@ -926,7 +927,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
 
     def _set_more_trip(self, name: str, mask: ArrayLike) -> None:
         if self._elements is None:
-            raise RuntimeError(f"{name}() needs a lightsim2grid grid; explicit-array (tuple) mode has no such element.")
+            raise RuntimeError(f"{name}() needs a lightsim2grid grid; explicit-array (tuple) mode has "
+                               "no such element.")
         mask_arr = np.asarray(mask)
         if mask_arr.ndim != 2:
             raise ValueError(f"'mask' must be 2-D (n_scenarios, n_element), got shape {mask_arr.shape}.")
@@ -996,8 +998,9 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
             dtype = np.complex128 if name in ("h1", "h2") else np.float64
             arr = np.asarray(val, dtype=dtype)
             if arr.ndim != 2 or arr.shape[1] != nb_ids:
-                raise ValueError(f"{setter}: `{name}` should be a matrix of shape (n_scenarios, {nb_ids}): one row "
-                                 f"per scenario, one column per element named, got shape {arr.shape}.")
+                raise ValueError(f"{setter}: `{name}` should be a matrix of shape "
+                                 f"(n_scenarios, {nb_ids}): one row per scenario, one column per element "
+                                 f"named, got shape {arr.shape}.")
             if n_rows is None:
                 n_rows = arr.shape[0]
             elif arr.shape[0] != n_rows:
@@ -1142,7 +1145,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
             t_ids, tm = tp
             t_args = (t_ids, tm["r"], tm["x"], tm["h1"], tm["h2"], tm["ratio"], tm["shift_rad"])
         else:
-            t_args = (none_ids, empty_real(), empty_real(), empty_cplx(), empty_cplx(), empty_real(), empty_real())
+            t_args = (none_ids, empty_real(), empty_real(), empty_cplx(), empty_cplx(),
+                      empty_real(), empty_real())
         rows, branches, y = _cpp._branch_param_blocks(self._grid, *l_args, *t_args)
         self._inner._s.set_branch_param_blocks(rows, branches, y, n)
 
@@ -1210,7 +1214,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                                f"generators or storage units to read.")
         if self.outer_loops and self.outer_loops_backend == OuterLoopsBackend.DEVICE:
             raise NotImplementedError(f"{setter}() with outer_loops_backend='device': the device model's "
-                                      "DistributedSlack loop shares with the grid's weights; use the host backend.")
+                                      "DistributedSlack loop shares with the grid's weights; use the "
+                                      "host backend.")
         container = self._grid.get_generators() if family == "gen" else self._grid.get_storages()
         kind = "generator" if family == "gen" else "storage unit"
         unit_ids = self._element_ids(ids, container, kind)
@@ -1218,8 +1223,9 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
         if unit_ids.size == 0 and w.size == 0:
             w = np.zeros((0, 0), dtype=np.float64)
         elif w.ndim != 2 or w.shape[1] != unit_ids.size:
-            raise ValueError(f"{setter}: `weights` should be a matrix of shape (n_scenarios, {unit_ids.size}): "
-                             f"one row per scenario, one column per element named, got shape {w.shape}.")
+            raise ValueError(f"{setter}: `weights` should be a matrix of shape "
+                             f"(n_scenarios, {unit_ids.size}): one row per scenario, one column per "
+                             f"element named, got shape {w.shape}.")
         if self._n_injection_rows is not None and unit_ids.size and w.shape[0] != self._n_injection_rows:
             raise ValueError(f"{setter}: `weights` has {w.shape[0]} rows, but the injections have "
                              f"{self._n_injection_rows} scenarios.")
@@ -1349,9 +1355,9 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                     if solver_id >= 0:
                         bus_vmin_kv[solver_id] = bus_vmin_model[grid_id]
                         bus_vmax_kv[solver_id] = bus_vmax_model[grid_id]
-            limit_a1_ka = np.array([l.limit_a1_ka for l in grid.get_lines()] +
+            limit_a1_ka = np.array([line.limit_a1_ka for line in grid.get_lines()] +
                                     [t.limit_a1_ka for t in grid.get_trafos()])
-            limit_a2_ka = np.array([l.limit_a2_ka for l in grid.get_lines()] +
+            limit_a2_ka = np.array([line.limit_a2_ka for line in grid.get_lines()] +
                                     [t.limit_a2_ka for t in grid.get_trafos()])
         return bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines
 

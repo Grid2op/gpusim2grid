@@ -249,9 +249,9 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
         Run the grid's own outer loops (lightsim2grid's ``NROuter_*`` / ``NROuterDist_*``) on every
         row; see :class:`ScenarioSweepGPU`. Requires ``scheduling="continuous"`` and
         ``nb_iter_per_round=1``, by design (neither is planned to change); pass
-        ``ir_n_steps=1`` with it (see there). Each row's generator targets are the ones :meth:`set_injections_from_elements` gives. With
-        ``init_from_n_powerflow`` (default) the rows resume from where the
-        grid's own solve left its loops. :meth:`get_outer_results`.
+        ``ir_n_steps=1`` with it (see there). Each row's generator targets are the ones
+        :meth:`set_injections_from_elements` gives. With ``init_from_n_powerflow`` (default)
+        the rows resume from where the grid's own solve left its loops. :meth:`get_outer_results`.
     outer_loops_backend : OuterLoopsBackend or {"host", "device"}, default OuterLoopsBackend.HOST
         Where the outer loops run with ``outer_loops=True`` (docs/outer_loops_on_device.md):
         ``"host"`` is lightsim2grid's loops ported on the host, ``"device"`` CUDA kernels. A grid
@@ -298,7 +298,8 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
                  device: int | str | None = None,
                  auto_branch_data: bool = True, use_bridge: bool | None = None,
                  reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
-                 matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None, pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
+                 matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
+                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
                  ir_n_steps: int = 0,
                  linear_solver: LinearSolverKindLike | None = None,
                  linear_solver_options: OwnLuOptionsArg = None,

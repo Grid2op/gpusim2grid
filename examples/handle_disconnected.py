@@ -35,7 +35,8 @@ if TYPE_CHECKING:
     from gpusim2grid._typing import ComplexArray, LSGrid
 
 
-def _screen(grid: LSGrid, cont: Sequence[Sequence[int]], handle_disconnected_grid: bool) -> tuple[int, ComplexArray]:
+def _screen(grid: LSGrid, cont: Sequence[Sequence[int]],
+            handle_disconnected_grid: bool) -> tuple[int, ComplexArray]:
     """Run the N-1 screen and return (n_skipped, voltages [n_ctg, n_bus])."""
     ca = ContingencyAnalysisGPU(
         grid, handle_disconnected_grid=handle_disconnected_grid, nb_iter=8)

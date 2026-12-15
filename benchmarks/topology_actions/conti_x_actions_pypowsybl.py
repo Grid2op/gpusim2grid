@@ -117,7 +117,7 @@ def _set_permanent_limits(net: Network, grid: LSGrid) -> None:
     lim = lim[(lim["type"] == "CURRENT") & (lim["acceptable_duration"] == -1)]
     ids, sides, amps = lim["element_id"], lim["side"], lim["value"]
     perm: dict[tuple[str, str], float] = {
-        (str(e), str(s)): float(v) * 1e-3 for e, s, v in zip(ids, sides, amps)
+        (str(e), str(s)): float(v) * 1e-3 for e, s, v in zip(ids, sides, amps, strict=False)
     }
     for container, set1, set2 in (
         (grid.get_lines(), grid.set_line_current_limit_side1, grid.set_line_current_limit_side2),

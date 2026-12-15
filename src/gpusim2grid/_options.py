@@ -176,7 +176,8 @@ REGISTRY: tuple[OptionSpec, ...] = (
           "own LU top: the last elimination levels factored in shared memory (prototype)"),
     _spec("own_lu.top_block", "GPUSIM2GRID_TOP_LU_M", "solver", 0, _own_lu_env("top_block"),
           "largest trailing block, 0 = as large as shared memory holds"),
-    _spec("own_lu.top_block_large", "GPUSIM2GRID_TOP_LU_M_LARGE", "solver", 104, _own_lu_env("top_block_large"),
+    _spec("own_lu.top_block_large", "GPUSIM2GRID_TOP_LU_M_LARGE", "solver", 104,
+          _own_lu_env("top_block_large"),
           "trailing block above top_large_until active matrices"),
     _spec("own_lu.top_large_until", "GPUSIM2GRID_TOP_LU_NB", "solver", 768, _own_lu_env("top_large_until"),
           "up to this many active matrices the large trailing block"),
@@ -186,15 +187,20 @@ REGISTRY: tuple[OptionSpec, ...] = (
           "programmatic dependent launch"),
     _spec("own_lu.low_rank", "GPUSIM2GRID_OWN_LU_LOWRANK", "solver", False, _own_lu_env("low_rank"),
           "a row's first Newton iteration by a low-rank update (prototype, FP64, needs own_lu.top)"),
-    _spec("own_lu.low_rank_max_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "solver", 12, _own_lu_env("low_rank_max_rows"),
+    _spec("own_lu.low_rank_max_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_K", "solver", 12,
+          _own_lu_env("low_rank_max_rows"),
           "most rows a matrix may differ from the reference by"),
-    _spec("own_lu.low_rank_max_rhs_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_KF", "solver", 8, _own_lu_env("low_rank_max_rhs_rows"),
+    _spec("own_lu.low_rank_max_rhs_rows", "GPUSIM2GRID_OWN_LU_LOWRANK_KF", "solver", 8,
+          _own_lu_env("low_rank_max_rhs_rows"),
           "up to this many right-hand-side rows off the reference's, no solve"),
-    _spec("own_lu.low_rank_min_matrices", "GPUSIM2GRID_OWN_LU_LOWRANK_MIN", "solver", 32, _own_lu_env("low_rank_min_matrices"),
+    _spec("own_lu.low_rank_min_matrices", "GPUSIM2GRID_OWN_LU_LOWRANK_MIN", "solver", 32,
+          _own_lu_env("low_rank_min_matrices"),
           "fewest matrices that must fit for the path to be taken"),
-    _spec("own_lu.low_rank_max_mb", "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "solver", 4096.0, _own_lu_env("low_rank_max_mb"),
+    _spec("own_lu.low_rank_max_mb", "GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "solver", 4096.0,
+          _own_lu_env("low_rank_max_mb"),
           "the path stays off when the reference's inverse is larger"),
-    _spec("own_lu.pivot_eps", "GPUSIM2GRID_OWN_LU_EPS", "solver", _pivot_eps_default, _own_lu_env("pivot_eps"),
+    _spec("own_lu.pivot_eps", "GPUSIM2GRID_OWN_LU_EPS", "solver", _pivot_eps_default,
+          _own_lu_env("pivot_eps"),
           "relative pivot clamp"),
     _spec("own_lu.refine", "GPUSIM2GRID_OWN_LU_IR", "solver", "clamped", _own_lu_env("refine"),
           "what ir_n_steps refines: 'clamped' or 'all' matrices"),
@@ -255,8 +261,9 @@ _BY_ENV: dict[str, OptionSpec] = {s.env: s for s in REGISTRY if s.env}
 RETIRED_ENV: dict[str, str] = {
     "GPUSIM2GRID_OWN_LU_STATS": "BatchedLu's launch widths are always in diagnostic_data() ('*/own_lu')",
     "GPUSIM2GRID_TOP_LU_STATS": "own LU top's launches are always in diagnostic_data() ('*/top_lu')",
-    "GPUSIM2GRID_OWN_LU_LOWRANK_STATS": ("the low-rank counts are always in diagnostic_data() ('*/low_rank'); "
-                                         "its phase times are Diagnostics(profile=True)"),
+    "GPUSIM2GRID_OWN_LU_LOWRANK_STATS": (
+        "the low-rank counts are always in diagnostic_data() ('*/low_rank'); "
+        "its phase times are Diagnostics(profile=True)"),
 }
 
 
@@ -355,7 +362,8 @@ def coerce_own_lu_options(value: OwnLuOptionsArg) -> OwnLuOptions:
                              f"OwnLuOptions takes {[f.name for f in dataclasses.fields(OwnLuOptions)]}")
         value = OwnLuOptions(**value)
     elif not isinstance(value, OwnLuOptions):  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped callers
-        raise TypeError(f"linear_solver_options must be an OwnLuOptions, a dict or None, not {type(value).__name__}")
+        raise TypeError("linear_solver_options must be an OwnLuOptions, a dict or None, "
+                        f"not {type(value).__name__}")
     check_own_lu_options(value)
     return value
 
@@ -378,7 +386,8 @@ def check_own_lu_options(opts: OwnLuOptions) -> None:
                   else (isinstance(value, numbers.Real) and not isinstance(value, bool)  # pyright: ignore[reportUnnecessaryIsInstance]
                         and math.isfinite(value)))
             if not ok:
-                raise TypeError(f"{where} must be {'an int' if kind[0] == 'int' else 'a finite number'}, not {value!r}")
+                expected = "an int" if kind[0] == "int" else "a finite number"
+                raise TypeError(f"{where} must be {expected}, not {value!r}")
             lo, hi = kind[1], kind[2]
             if (lo is not None and value < lo) or (hi is not None and value > hi):
                 rng = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
@@ -389,7 +398,8 @@ def own_lu_arguments(opts: OwnLuOptions | None) -> dict[str, Any]:
     """{registry name: value} of the given fields: the report's "argument" origins."""
     if opts is None:
         return {}
-    return {f"own_lu.{k}": (bool(v) if _OWN_LU_CHECKS[k][0] == "bool" else v) for k, v in opts.given().items()}
+    return {f"own_lu.{k}": (bool(v) if _OWN_LU_CHECKS[k][0] == "bool" else v)
+            for k, v in opts.given().items()}
 
 
 # -------------------------------------------------------------- Diagnostics (arguments)
@@ -429,8 +439,9 @@ class Diagnostics:
 
 
 # field -> (kind, lower bound); every field's registry name is "diag.<field>"
-_DIAG_CHECKS: dict[str, tuple[Any, ...]] = {"count_pivots": ("bool",), "profile": ("bool",), "low_rank_check": ("bool",),
-                "dump_j": ("path",), "dump_j_max": ("int", 0)}
+_DIAG_CHECKS: dict[str, tuple[Any, ...]] = {"count_pivots": ("bool",), "profile": ("bool",),
+                                            "low_rank_check": ("bool",), "dump_j": ("path",),
+                                            "dump_j_max": ("int", 0)}
 
 
 def check_diagnostics(diag: Diagnostics) -> None:
@@ -579,7 +590,8 @@ _TailT = TypeVar("_TailT", CudssTailOptions, OwnLuTailOptions)
 
 # class -> (argument name, registry prefix, {field: (kind, lower bound)})
 _TAIL_KINDS: dict[type[_TailOptions], tuple[str, dict[str, tuple[Any, ...]]]] = {
-    CudssTailOptions: ("cudss_tail", {"enabled": ("bool",), "group_size": ("int", 1), "nb_groups": ("int", 0)}),
+    CudssTailOptions: ("cudss_tail", {"enabled": ("bool",), "group_size": ("int", 1),
+                                      "nb_groups": ("int", 0)}),
     OwnLuTailOptions: ("own_lu_tail", {"enabled": ("bool",), "decrease_start_free_slots": ("int", 1),
                                        "decrease_step_size": ("int", 1)}),
 }
@@ -668,10 +680,11 @@ def resolve_tail_config(cudss_tail: CudssTailOptions | None, own_lu_tail: OwnLuT
 
 # ---------------------------------------------------------------------- process defaults
 _PD_LOCK = threading.Lock()
-_PD: dict[str, Any] = {}          # "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool,
-                          # "diagnostics" -> Diagnostics, "cudss_tail" -> CudssTailOptions,
-                          # "own_lu_tail" -> OwnLuTailOptions
-_PD_KEYS: tuple[str, ...] = ("linear_solver", "linear_solver_options", "async_timers", "diagnostics", "cudss_tail", "own_lu_tail")
+# "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool,
+# "diagnostics" -> Diagnostics, "cudss_tail" -> CudssTailOptions, "own_lu_tail" -> OwnLuTailOptions
+_PD: dict[str, Any] = {}
+_PD_KEYS: tuple[str, ...] = ("linear_solver", "linear_solver_options", "async_timers", "diagnostics",
+                             "cudss_tail", "own_lu_tail")
 _PD_DATACLASSES: tuple[type, ...] = (OwnLuOptions, Diagnostics, CudssTailOptions, OwnLuTailOptions)
 _LINEAR_SOLVERS: tuple[LinearSolverKindName, ...] = ("cudss", "own_lu")
 
@@ -688,14 +701,16 @@ def _check_pd(linear_solver: LinearSolverKindLike | None, linear_solver_options:
     if async_timers is not None and not (isinstance(async_timers, (bool, numbers.Integral))  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped callers
                                          and async_timers in (0, 1)):
         raise TypeError(f"async_timers must be a bool, not {async_timers!r}")
-    own = None if linear_solver_options is None else dataclasses.replace(coerce_own_lu_options(linear_solver_options))
+    own = (None if linear_solver_options is None
+           else dataclasses.replace(coerce_own_lu_options(linear_solver_options)))
     diag = None if diagnostics is None else dataclasses.replace(coerce_diagnostics(diagnostics))
     ct = None if cudss_tail is None else dataclasses.replace(coerce_cudss_tail(cudss_tail))
     ot = None if own_lu_tail is None else dataclasses.replace(coerce_own_lu_tail(own_lu_tail))
     return own, diag, ct, ot
 
 
-def set_default_options(*, linear_solver: LinearSolverKindLike | None = None, linear_solver_options: OwnLuOptionsArg = None,
+def set_default_options(*, linear_solver: LinearSolverKindLike | None = None,
+                        linear_solver_options: OwnLuOptionsArg = None,
                         async_timers: bool | None = None, diagnostics: DiagnosticsArg = None,
                         cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None) -> None:
     """Process-wide defaults of the run options, for every batch facade of this process
@@ -735,7 +750,8 @@ def set_default_options(*, linear_solver: LinearSolverKindLike | None = None, li
         if ct is not None:
             _PD["cudss_tail"] = dataclasses.replace(_PD.get("cudss_tail") or CudssTailOptions(), **ct.given())
         if ot is not None:
-            _PD["own_lu_tail"] = dataclasses.replace(_PD.get("own_lu_tail") or OwnLuTailOptions(), **ot.given())
+            _PD["own_lu_tail"] = dataclasses.replace(_PD.get("own_lu_tail") or OwnLuTailOptions(),
+                                                     **ot.given())
 
 
 def get_default_options() -> dict[str, Any]:
@@ -763,7 +779,8 @@ def reset_default_options(*names: str) -> None:
 
 
 @contextlib.contextmanager
-def options(*, linear_solver: LinearSolverKindLike | None = None, linear_solver_options: OwnLuOptionsArg = None,
+def options(*, linear_solver: LinearSolverKindLike | None = None,
+            linear_solver_options: OwnLuOptionsArg = None,
             async_timers: bool | None = None, diagnostics: DiagnosticsArg = None,
             cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None) -> Generator[None, None, None]:
     """``with gpusim2grid.options(...):`` -- :func:`set_default_options` for the block only:
@@ -956,7 +973,7 @@ class OptionsReport:
         widths = [max(len(head[i]), *(len(r[i]) for r in rows)) if rows else len(head[i])
                   for i in range(4)]
         def fmt(r: tuple[str, ...]) -> str:
-            return "  ".join(c.ljust(w) for c, w in zip(r[:4], widths)) + "  " + r[4]
+            return "  ".join(c.ljust(w) for c, w in zip(r[:4], widths, strict=False)) + "  " + r[4]
 
         lines = [fmt(head).rstrip()] + [fmt(r).rstrip() for r in rows]
         if self.warnings:
@@ -984,7 +1001,8 @@ class DiagnosticsReport:
 
     def __init__(self, entries: Iterable[dict[str, Any] | DiagnosticEntry] = ()) -> None:
         self.entries: list[dict[str, Any]] = [e if isinstance(e, dict) else
-                        {"source": e.source, "name": e.name, "value": e.value, "count": e.count, "unit": e.unit}
+                        {"source": e.source, "name": e.name, "value": e.value, "count": e.count,
+                         "unit": e.unit}
                         for e in entries]
 
     @classmethod
@@ -1146,9 +1164,9 @@ def _no_effect(name: str, values: Mapping[str, Any], ctx: RunContext) -> str | N
     own = values.get("linear_solver") == "own_lu"
     top = bool(values.get("own_lu.top"))
     lr = bool(values.get("own_lu.low_rank"))
-    if name.startswith("own_lu.") or name.startswith("own_lu_tail.") or name == "diag.low_rank_check":
-        if not own:
-            return "linear_solver is not 'own_lu'"
+    if (name.startswith("own_lu.") or name.startswith("own_lu_tail.") or name == "diag.low_rank_check") \
+            and not own:
+        return "linear_solver is not 'own_lu'"
     if name.startswith("cudss_tail.") and own:
         return "linear_solver is not 'cudss'"
     if name.startswith(("cudss_tail.", "own_lu_tail.")) and not name.endswith(".enabled"):
@@ -1165,7 +1183,8 @@ def _no_effect(name: str, values: Mapping[str, Any], ctx: RunContext) -> str | N
         return "own_lu.low_rank is off"
     if name == "diag.dump_j_max" and not values.get("diag.dump_j"):
         return "diag.dump_j is not set"
-    if name == "check.nd_no_postmove" and ctx.reordering_alg is not None and ctx.reordering_alg != "Ls2gConstrainedNd":
+    if (name == "check.nd_no_postmove" and ctx.reordering_alg is not None
+            and ctx.reordering_alg != "Ls2gConstrainedNd"):
         return "reordering_alg is not 'ls2g_constrained_nd'"
     return None
 
@@ -1186,7 +1205,8 @@ def build_report(ctx: RunContext, environ: Mapping[str, str] | None = None) -> O
             invalid[s.name] = str(e)
     values = {k: r.value for k, r in resolved.items()}
     ap = ctx.applied if (ctx.applied is not None and getattr(ctx.applied, "valid", False)) else None
-    ta = ctx.tail_applied if (ctx.tail_applied is not None and getattr(ctx.tail_applied, "valid", False)) else None
+    ta = (ctx.tail_applied if (ctx.tail_applied is not None and getattr(ctx.tail_applied, "valid", False))
+          else None)
 
     entries: list[OptionEntry] = []
     warnings: list[str] = []

@@ -231,5 +231,5 @@ class ViolationThresholdFacadeMixin:
             nan_l if limits[3] is None else limits[3],
         ]
         eff = effective_limits(t, bus_vn_kv, *filled)
-        out = compute_n(*(None if c is None else e for c, e in zip(limits, eff)))
+        out = compute_n(*(None if c is None else e for c, e in zip(limits, eff, strict=False)))
         return self._restore_limits([out])[0]

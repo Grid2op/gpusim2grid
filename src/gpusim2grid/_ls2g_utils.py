@@ -223,10 +223,8 @@ def extract_branch_data(grid: LSGrid) -> tuple[BranchDataArgs, int, int]:
     # id) instead of a scatter through the forward one.
     vn_kv_model = grid.get_bus_vn_kv().copy()
     solver_to_me = np.asarray(grid.id_ac_solver_to_me())
-    if solver_to_me.size == 0:
-        vn_kv = vn_kv_model   # identity numbering
-    else:
-        vn_kv = vn_kv_model[solver_to_me]
+    # empty map: identity numbering
+    vn_kv = vn_kv_model if solver_to_me.size == 0 else vn_kv_model[solver_to_me]
     sn_mva = grid.get_sn_mva()
     args: BranchDataArgs = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, vn_kv, sn_mva)
     return args, len(lines), len(trafos)

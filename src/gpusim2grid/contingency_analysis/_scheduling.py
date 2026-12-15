@@ -136,7 +136,8 @@ class RowStatus(IntEnum):
 
 # the rows the outer loops gave up on: their last inner solve converged, so the violation
 # kernel scanned a state no engine accepts (get_violations reports them as diverged)
-OUTER_FAILURE_STATUSES: frozenset[RowStatus] = frozenset((RowStatus.OUTER_FAILED, RowStatus.OUTER_UNSTABLE, RowStatus.UNREALISTIC))
+OUTER_FAILURE_STATUSES: frozenset[RowStatus] = frozenset(
+    (RowStatus.OUTER_FAILED, RowStatus.OUTER_UNSTABLE, RowStatus.UNREALISTIC))
 
 
 def outer_failure_rows(
@@ -320,8 +321,9 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
           own fill-reducing order (AMD or MinFill), AMD otherwise; ``'amd'``,
           ``'none'``, ``'ls2g_constrained'`` (same as the default),
           ``'ls2g_constrained_nd'`` and ``'ls2g_constrained_minfill'`` (MinFill
-          whatever the grid's setting) are taken too. A pivot below ``1e-12 * max|J|`` (``1e-5`` in an FP32 build) is clamped (counted by
-          ``timings.cudss_npivots_*`` with ``diagnostics={'count_pivots': True}``);
+          whatever the grid's setting) are taken too. A pivot below ``1e-12 * max|J|``
+          (``1e-5`` in an FP32 build) is clamped (counted by ``timings.cudss_npivots_*`` with
+          ``diagnostics={'count_pivots': True}``);
           ``ir_n_steps`` refines. ``matching_alg`` must stay ``'none'``.
 
         None (the constructor's default) is the process default
@@ -417,7 +419,8 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
             check_diagnostics(self._diagnostics)
         self._s.diagnostics_config = resolve_diagnostics_config(self._diagnostics, os.environ, pd)
         self._s.tail_config = self._resolved_tail_config(pd)
-        set_async_timers(bool(resolve("async_timers", os.environ, process_default=pd.get("async_timers")).value))
+        timers = resolve("async_timers", os.environ, process_default=pd.get("async_timers"))
+        set_async_timers(bool(timers.value))
 
     # ------------------------------------------------------------ run options report
     _linear_solver_origin: Literal["default", "argument"] = "default"
@@ -439,7 +442,8 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
             tail_arguments,
         )
         pd = process_default_values()
-        arg = (_LINEAR_SOLVER_NAME[self._s.linear_solver] if self._linear_solver_origin == "argument" else None)
+        arg = (_LINEAR_SOLVER_NAME[self._s.linear_solver] if self._linear_solver_origin == "argument"
+               else None)
         ls = resolve("linear_solver", {}, argument=arg, process_default=pd.get("linear_solver"))
         return RunContext(ls, applied=self._s.get_linear_solver_applied(),
                           reordering_alg=self._s.reordering_alg.name,

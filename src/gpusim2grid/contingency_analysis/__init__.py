@@ -128,7 +128,7 @@ def _resolve_reordering_alg(value: object) -> _ReorderingAlg:
         except KeyError:
             raise ValueError(
                 f"Unknown reordering_alg {value!r}. "
-                f"Choose from: {list(_REORDERING_ALG_MAP)}")
+                f"Choose from: {list(_REORDERING_ALG_MAP)}") from None
     raise TypeError(
         f"reordering_alg must be a str or ReorderingAlg, got {type(value).__name__}")
 
@@ -158,7 +158,7 @@ def _resolve_matching_alg(value: object) -> _MatchingAlg:
         except KeyError:
             raise ValueError(
                 f"Unknown matching_alg {value!r}. "
-                f"Choose from: {list(_MATCHING_ALG_MAP)}")
+                f"Choose from: {list(_MATCHING_ALG_MAP)}") from None
     raise TypeError(
         f"matching_alg must be a str or MatchingAlg, got {type(value).__name__}")
 
@@ -185,7 +185,7 @@ def _resolve_pivot_epsilon_alg(value: object) -> _PivotEpsilonAlg:
         except KeyError:
             raise ValueError(
                 f"Unknown pivot_epsilon_alg {value!r}. "
-                f"Choose from: {list(_PIVOT_EPSILON_ALG_MAP)}")
+                f"Choose from: {list(_PIVOT_EPSILON_ALG_MAP)}") from None
     raise TypeError(
         f"pivot_epsilon_alg must be a str or PivotEpsilonAlg, got "
         f"{type(value).__name__}")
@@ -367,7 +367,8 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin[_ContingencyAnalysisS
                  presolved_v: bool = False,
                  reordering_alg: ReorderingAlgorithmLike | _ReorderingAlg = 'default',
                  matching_alg: MatchingAlgorithmLike | _MatchingAlg = 'none',
-                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | _PivotEpsilonAlg = 'default', ir_n_steps: int = 0,
+                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | _PivotEpsilonAlg = 'default',
+                 ir_n_steps: int = 0,
                  debug_base_case: bool = False,
                  scaling_max_voltage_change: bool = False, max_dVa: float = 0.5, max_dVm: float = 0.1,
                  scheduling: SchedulingLike = 'chunked', nb_iter_per_round: int = 1,
@@ -593,7 +594,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin[_ContingencyAnalysisS
     @property
     def used_batch_size(self) -> int:
         return self._s.used_batch_size
-    
+
     def set_branch_data(self, branch_from: IntArray, branch_to: IntArray,
                         yff_eff: ComplexArray, yft_eff: ComplexArray,
                         ytf_eff: ComplexArray, ytt_eff: ComplexArray,
@@ -850,6 +851,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin[_ContingencyAnalysisS
 # Not in __all__: documented separately as gpusim2grid.ContingencyAnalysisGPU /
 # gpusim2grid.optimize_reference_slack (see docs/api.rst) to avoid duplicate
 # autodoc entries for the same classes/functions.
-from ._strategies import ResultRows, StrategyCondition
-from .gpu_facade import ContingencyAnalysisGPU as ContingencyAnalysisGPU
-from .gpu_facade import optimize_reference_slack as optimize_reference_slack
+# at the end: gpu_facade imports this package (circular otherwise)
+from ._strategies import ResultRows, StrategyCondition  # noqa: E402
+from .gpu_facade import ContingencyAnalysisGPU as ContingencyAnalysisGPU  # noqa: E402
+from .gpu_facade import optimize_reference_slack as optimize_reference_slack  # noqa: E402

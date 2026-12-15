@@ -52,7 +52,8 @@ def main(args: argparse.Namespace) -> None:
     nb_max_cont_cpu = int(args.nb_max_cont_cpu)
     nb_max_cont_gpu = int(args.nb_max_cont_gpu)
     if nb_max_cont_cpu > nb_max_cont_gpu:
-        raise ValueError(f"nb_max_cont_cpu(={nb_max_cont_cpu}) should be <= nb_max_cont_gpu(={nb_max_cont_gpu}) ")
+        raise ValueError(f"nb_max_cont_cpu(={nb_max_cont_cpu}) should be <= "
+                         f"nb_max_cont_gpu(={nb_max_cont_gpu}) ")
 
     max_cont = max(nb_max_cont_cpu, nb_max_cont_gpu)
 
@@ -61,7 +62,7 @@ def main(args: argparse.Namespace) -> None:
     n_lines = len(lines)
     n_trafos = len(trafos)
     n_branches = n_lines + n_trafos
-    
+
     if n_branches > nb_max_cont_cpu:
         prng = np.random.default_rng(0)
         cont_ids_both = prng.choice(list(range(n_branches)), size=nb_max_cont_cpu, replace=False)
@@ -95,7 +96,8 @@ def main(args: argparse.Namespace) -> None:
     print(f"Total time spent in \"computer\" to solve everything: {1e3*computer.total_time():.1f}ms "
         f"({computer.nb_solved() / computer.total_time():.0f} pf / s), "
         f"{1000.*computer.total_time() / computer.nb_solved():.3f} ms / pf)")
-    print(f"\t - time to compute the coefficients to simulate line disconnection: {1e3*computer.preprocessing_time():.2f}ms")
+    print("\t - time to compute the coefficients to simulate line disconnection: "
+          f"{1e3*computer.preprocessing_time():.2f}ms")
     print(f"\t - time to pre process Ybus: {1e3*computer.modif_Ybus_time():.2f}ms")
     print(f"\t - time to perform powerflows: {1e3*computer.solver_time():.2f}ms "
         f"({computer.nb_solved() / computer.solver_time():.0f} pf / s, "
@@ -104,13 +106,15 @@ def main(args: argparse.Namespace) -> None:
         f"from the complex voltages (in total "
         f"{computer.nb_solved() / ( computer.total_time() + computer.amps_computation_time()):.1f} "
         "pf /s, "
-        f"{1000.*( computer.total_time() + computer.amps_computation_time()) / computer.nb_solved():.3f} ms / pf)")
+        f"{1000.*( computer.total_time() + computer.amps_computation_time()) / computer.nb_solved():.3f} "
+        "ms / pf)")
 
-    print(f"Grid: {n_sub} buses, {n_lines} lines, {n_trafos} trafos → {n_branches} N-1 possible contingencies")
+    print(f"Grid: {n_sub} buses, {n_lines} lines, {n_trafos} trafos → "
+          f"{n_branches} N-1 possible contingencies")
 
     # Each contingency disconnects exactly one branch (N-1).
     # cont_branch_ids[c] = [branch_id] for contingency c.
-    cont_branch_ids = [[l] for l in range(n_lines)] + [[n_lines + t] for t in range(n_trafos)]
+    cont_branch_ids = [[line] for line in range(n_lines)] + [[n_lines + t] for t in range(n_trafos)]
     if max_ is not None and cont_ids_both is not None:   # set together
         print(f"Simulating {max_} / {n_branches} random contingencies")
         n_conts_id_simul = [cont_branch_ids[i] for i in cont_ids_both]
@@ -134,7 +138,8 @@ def main(args: argparse.Namespace) -> None:
     # t_context_init_ms, but still inside the wall-clock totals below.
     print(f"GPU warm-up (CUDA/cuSPARSE/cuDSS init): {warmup():.1f} ms")
 
-    print(f"\nRunning contingency analysis on GPU (strategy={args.strategy}, batch_size={batch_size}, nb_iter={nb_iter}, n cont = {n_conts_simul}) ...")
+    print(f"\nRunning contingency analysis on GPU (strategy={args.strategy}, batch_size={batch_size}, "
+          f"nb_iter={nb_iter}, n cont = {n_conts_simul}) ...")
     ca = ContingencyAnalysisGPU(
         grid, nb_iter=nb_iter, max_iter_base=10, tol_base=1e-6,
         scheduling=args.scheduling, nb_iter_per_round=args.nb_iter_per_round)
@@ -157,7 +162,7 @@ def main(args: argparse.Namespace) -> None:
     or_amps = ca.or_amps.to_numpy().reshape(n_conts_simul, n_branches)[:nb_max_cont_cpu, :]
     # ex_amps = ca.ex_amps.to_numpy().reshape(n_conts_simul, n_branches)
     timings = ca.timings   # full timings after compute_flows()
-    
+
     # --- Validate voltages against reference ---
     has_error = False
     for c_id in range(nb_max_cont_cpu):
@@ -179,13 +184,13 @@ def main(args: argparse.Namespace) -> None:
         if diff_ > 1e-5:
             print(f"Voltage difference for contingency {reported_id} ({l_or_t}): {diff_:.4e} pu")
             has_error = True
-        
+
         diff_aor = or_amps[c_id] - ref_amps[c_id]
         max_diff_a =  np.abs(diff_aor).max()
         if max_diff_a > 1e-3:
             has_error = True
             print(f"Flow (A) max difference for contingency {reported_id} ({l_or_t}): {max_diff_a:.4e} A")
-            
+
     if not has_error:
         print("All contingencies results match between l2g and g2g")
 
@@ -199,10 +204,10 @@ def main(args: argparse.Namespace) -> None:
         for c_id in range(n_check):
             if not converged_mask[c_id]:
                 continue
-            for l in n_conts_id_simul[c_id]:
-                if or_amps[c_id, l] != 0.0: # or ex_amps[c_id, l] != 0.0:
-                    print(f"  WARNING: contingency {c_id}, branch {l} should be 0 "
-                          f"but or={or_amps[c_id,l]:.2f}")#, ex={ex_amps[c_id,l]:.2f}")
+            for br in n_conts_id_simul[c_id]:
+                if or_amps[c_id, br] != 0.0: # or ex_amps[c_id, br] != 0.0:
+                    print(f"  WARNING: contingency {c_id}, branch {br} should be 0 "
+                          f"but or={or_amps[c_id,br]:.2f}")#, ex={ex_amps[c_id,br]:.2f}")
                     zero_ok = False
         if zero_ok:
             print(f"  Tripped-branch flows are correctly zeroed (checked {n_check} contingencies)")
@@ -215,7 +220,7 @@ def main(args: argparse.Namespace) -> None:
     print()
 
     # --- Timings ---
-    print(f"Timings breakdown:")
+    print("Timings breakdown:")
     print(f"  Base case NR           : {timings.t_base_case_ms:.2f} ms")
     print(f"  CPU preprocessing      : {timings.t_preprocess_ms:.2f} ms")
     print(f"  Device allocation      : {timings.t_alloc_ms:.2f} ms")
@@ -248,7 +253,7 @@ def main(args: argparse.Namespace) -> None:
     print(f"  Per contingency        : {timings.t_per_contingency_ms:.3f} ms/ctg")
     print(f"  Throughput             : {1000./timings.t_per_contingency_ms:.0f} ctg/s")
     print()
-    print(f"Coarse aggregation:")
+    print("Coarse aggregation:")
     print(f"  CPU preprocessing (total)  : {timings.t_cpu_preprocess_ms:.2f} ms")
     print(f"  Host->device (total)       : {timings.t_host_to_device_ms:.2f} ms")
     print(f"  Context init (total)       : {timings.t_context_init_ms:.2f} ms")
@@ -259,7 +264,7 @@ def main(args: argparse.Namespace) -> None:
     t_real_total_ms = (timings.t_preprocess_ms + timings.t_alloc_ms +
                        timings.t_analysis_ms + timings.t_chunks_total_wall_ms)
     t_real_per_ctg_ms = t_real_total_ms / n_conts_simul
-    print(f"--- Real end-to-end totals (preprocessing + alloc + analysis + chunks) ---")
+    print("--- Real end-to-end totals (preprocessing + alloc + analysis + chunks) ---")
     print( "    (Excludes the computation of the NR in the base case)  ")
     print(f"  Total real time        : {t_real_total_ms:.2f} ms")
     print(f"  Per contingency        : {t_real_per_ctg_ms:.3f} ms/ctg")
@@ -280,10 +285,7 @@ if __name__ == "__main__":
     parser = get_parser()
     args = parser.parse_args()
     print("==================================")
-    if is_fp32:
-        fp_used = "Float 32 bits (fp32)"
-    else:
-        fp_used = "Float 64 bits (fp64)"
+    fp_used = "Float 32 bits (fp32)" if is_fp32 else "Float 64 bits (fp64)"
     print(f"Computation used (cuda side) {fp_used}\n")
     main(args)
     print("==================================")

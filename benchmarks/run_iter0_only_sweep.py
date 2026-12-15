@@ -52,7 +52,8 @@ RE_LIGHTSIM = re.compile(r"In addition.*?(\d+\.?\d+) ms / pf\)")
 RE_FP = re.compile(r"\((fp(?:32|64))\)")
 RE_PER_CTG = re.compile(r"Per contingency\s+:\s+(\d+\.?\d+) ms/ctg")
 RE_REAL_E2E = re.compile(
-    r"Real end-to-end totals.*?Total real time\s+:\s+(\d+\.?\d+) ms.*?Per contingency\s+:\s+(\d+\.?\d+) ms/ctg",
+    r"Real end-to-end totals.*?Total real time\s+:\s+(\d+\.?\d+) ms.*?"
+    r"Per contingency\s+:\s+(\d+\.?\d+) ms/ctg",
     re.DOTALL,
 )
 RE_GPU = re.compile(r"GPU used:\s*(.+)")
@@ -143,7 +144,7 @@ def run_one(grid_name: str, batch_size: int, nb_iter: int,
 
     row = parse_output(result.stdout, nb_iter=nb_iter, batch_size=batch_size, grid_name=grid_name)
     if row is None:
-        print(f"    [PARSE ERROR] could not extract metrics from stdout")
+        print("    [PARSE ERROR] could not extract metrics from stdout")
         for line in result.stdout.strip().splitlines()[-10:]:
             print(f"      {line}")
     else:
@@ -246,7 +247,8 @@ def main() -> None:
                 if row is not None:
                     row["package_version"] = package_version
                     try:
-                        speedup = float(row["lightsim_ms_per_contingency"]) / float(row["real_per_contingency_ms"])
+                        speedup = (float(row["lightsim_ms_per_contingency"])
+                                   / float(row["real_per_contingency_ms"]))
                         row["speedup_vs_l2g"] = f"{speedup:.3f}"
                     except (ValueError, ZeroDivisionError):
                         row["speedup_vs_l2g"] = "N/A"

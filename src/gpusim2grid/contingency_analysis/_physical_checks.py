@@ -108,7 +108,7 @@ def _merge_rows(*per_check: list[list[LimitViolation]]) -> list[list[LimitViolat
     after it, like lightsim2grid --, then hvdc saturation, then the slack
     machines' active power)."""
     empty: list[LimitViolation] = []
-    return [sum(rows, empty) for rows in zip(*per_check)]
+    return [sum(rows, empty) for rows in zip(*per_check, strict=False)]
 
 
 #: the compiled session of an engine carrying :class:`PhysicalChecksEngineMixin`
@@ -443,9 +443,9 @@ class PhysicalChecksFacadeMixin(Generic[_PhysEngine]):
         the SVCs flagged as frozen at a limit with ``LSGrid.set_svc_can_be_pv``
         (the same ``build_gen_pv_release_plan``) and the idle standby SVCs
         flagged with ``LSGrid.set_svc_standby`` (lightsim2grid's own
-        ``build_svc_standby_plan``, when the lightsim2grid built against has it) -- and hand it to the session. Needs the compiled
-        bridge, built against a lightsim2grid that has ``can_be_pv`` (PR #216).
-        Done automatically
+        ``build_svc_standby_plan``, when the lightsim2grid built against has it) -- and hand
+        it to the session. Needs the compiled bridge, built against a lightsim2grid that has
+        ``can_be_pv`` (PR #216). Done automatically
         when ``compute_physical_violations`` is turned on and no plan was set
         yet; call it again if the flags changed on the grid. In explicit-array mode use
         :meth:`set_gen_pv_release_capability` instead (or nothing: an unset

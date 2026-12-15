@@ -103,7 +103,8 @@ def child(args: argparse.Namespace, out: str) -> None:
     t["n_violations"] = int(sum(len(r) for r in ca.get_violations()))
     t["stopwatch_ms"] = 1e3 * wall
     t["n_bus_solver"] = int(grid.get_Ybus_solver().shape[0])
-    json.dump(t, open(out + ".json", "w"), default=str)
+    with open(out + ".json", "w") as f:
+        json.dump(t, f, default=str)
 
 
 def main() -> None:
@@ -128,7 +129,8 @@ def main() -> None:
             last = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"exit {r.returncode}"
             print(f"--- {m} FAILED: {last}")
             continue
-        out[m] = (np.load(path + ".npz"), json.load(open(path + ".json")))
+        with open(path + ".json") as f:
+            out[m] = (np.load(path + ".npz"), json.load(f))
     if not out:
         sys.exit("every mode failed")
 
@@ -172,9 +174,10 @@ def main() -> None:
         summary[n] = s
 
     if args.out:
-        json.dump({"args": vars(args), "summary": summary,
-                   "timings": {n: t for n, (_, t) in out.items()}},
-                  open(args.out, "w"), indent=1, default=str)
+        with open(args.out, "w") as f:
+            json.dump({"args": vars(args), "summary": summary,
+                       "timings": {n: t for n, (_, t) in out.items()}},
+                      f, indent=1, default=str)
         print(f"\nwritten {args.out}")
 
 

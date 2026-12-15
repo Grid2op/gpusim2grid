@@ -540,7 +540,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         # with strategies for the warm start (a plain N-1 keeps its chunked default)
         self._scheduling_auto: bool = scheduling is None
         if scheduling is None:
-            scheduling = ("continuous" if self._outer_loops or strategy_condition is not StrategyCondition.TRUE
+            scheduling = ("continuous"
+                          if self._outer_loops or strategy_condition is not StrategyCondition.TRUE
                           else "chunked")
         if strategy_condition is not StrategyCondition.TRUE and scheduling != "continuous":
             raise ValueError("strategy_condition=ANY_VIOLATION releases a contingency's strategies as it "
@@ -785,7 +786,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                                     bus_vn_kv, sn_mva)
         self._n_branches = len(branch_from)
         # kept for what needs them without a grid (violation_threshold's voltage anchor)
-        self._branch_data_args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
+        self._branch_data_args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
+                                  bus_vn_kv, sn_mva)
 
     def set_limits(self, bus_vmin_kv: FloatArray, bus_vmax_kv: FloatArray, branch_limit_a1_ka: FloatArray,
                    branch_limit_a2_ka: FloatArray, n_lines: int) -> None:
@@ -831,13 +833,13 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         """Hand `elements` (the whole list) to the session, and keep it only once the
         session took it: a refused list (an id out of range, an element this session
         has no data for) leaves the facade's own, and the session's, as they were."""
-        b, s, l, g, b1, b2, sg, st, sv, hv = ([list(c[k]) for c in elements] for k in range(10))
+        b, s, ld, g, b1, b2, sg, st, sv, hv = ([list(c[k]) for c in elements] for k in range(10))
         if any(sg) or any(st) or any(sv) or any(hv):
-            self._inner.build_contingencies_full(b, s, l, g, b1, b2, sg, st, sv, hv)
+            self._inner.build_contingencies_full(b, s, ld, g, b1, b2, sg, st, sv, hv)
         elif any(b1) or any(b2):
-            self._inner.build_contingencies_full(b, s, l, g, b1, b2)
-        elif any(s) or any(l) or any(g):
-            self._inner.build_contingencies_full(b, s, l, g)
+            self._inner.build_contingencies_full(b, s, ld, g, b1, b2)
+        elif any(s) or any(ld) or any(g):
+            self._inner.build_contingencies_full(b, s, ld, g)
         else:
             self._inner.build_contingencies(b)
         self._ctg_elements = elements
@@ -1076,7 +1078,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             a = np.asarray(action_idx, dtype=np.int64).ravel()
             if c.shape != a.shape:
                 raise ValueError("ctg_idx and action_idx must have the same length")
-            new: list[Strategy] = [(int(ci), (int(ai),)) for ci, ai in zip(c, a)]
+            new: list[Strategy] = [(int(ci), (int(ai),)) for ci, ai in zip(c, a, strict=False)]
         else:
             new = [(int(ci), tuple(int(x) for x in acts)) for ci, acts in strategies]
         n_ctg: int = len(self._ctg_elements or [])
@@ -1155,8 +1157,10 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             return np.full(rm.n_out, np.nan), np.full(rm.n_out, -1, dtype=np.int64)
         # reduced on the device (one rho and one branch per row come back), the branches whose
         # values or ends a row changes at the row's own admittance and buses (set_row_branch_blocks)
-        lim1_a: NDArray[np.float64] = np.where(np.asarray(lim1, dtype=float) > 0, np.asarray(lim1, dtype=float), np.nan)
-        lim2_a: NDArray[np.float64] = np.where(np.asarray(lim2, dtype=float) > 0, np.asarray(lim2, dtype=float), np.nan)
+        lim1_a: NDArray[np.float64] = np.where(np.asarray(lim1, dtype=float) > 0,
+                                               np.asarray(lim1, dtype=float), np.nan)
+        lim2_a: NDArray[np.float64] = np.where(np.asarray(lim2, dtype=float) > 0,
+                                               np.asarray(lim2, dtype=float), np.nan)
         rho_d, branch_d = self._inner._s.compute_max_loading(lim1_a, lim2_a)
         rho: FloatArray = np.asarray(rho_d, dtype=float)
         branch: IntArray = np.asarray(branch_d, dtype=np.int64)
@@ -1643,7 +1647,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             viol_tr = sweep.get_violations_truncated() if viol is not None else None
             viol_cnt = sweep.get_violation_counts() if viol is not None else None
             offsets = held_release_offsets(ctx, run_switches)
-            for i, r in zip(ok, dst):
+            for i, r in zip(ok, dst, strict=False):
                 out["phys"][r] = fix_held_release_records(phys[i], offsets[i])
                 out["phys_trunc"][r] = bool(phys_tr[i])
                 if viol is not None and viol_tr is not None and viol_cnt is not None:
@@ -1698,9 +1702,9 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                     if solver_id >= 0:
                         bus_vmin_kv[solver_id] = bus_vmin_model[grid_id]
                         bus_vmax_kv[solver_id] = bus_vmax_model[grid_id]
-            limit_a1_ka = np.array([l.limit_a1_ka for l in grid.get_lines()] +
+            limit_a1_ka = np.array([line.limit_a1_ka for line in grid.get_lines()] +
                                     [t.limit_a1_ka for t in grid.get_trafos()])
-            limit_a2_ka = np.array([l.limit_a2_ka for l in grid.get_lines()] +
+            limit_a2_ka = np.array([line.limit_a2_ka for line in grid.get_lines()] +
                                     [t.limit_a2_ka for t in grid.get_trafos()])
         return bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines
 
@@ -1756,7 +1760,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         rm = self._rowmap
         if rm is None:
             out: dict[int, list[LimitViolation]] = dict(
-                zip(picked.tolist(), self._inner.get_violations(picked.tolist())))
+                zip(picked.tolist(), self._inner.get_violations(picked.tolist()), strict=False))
         else:
             pos: IntArray = rm.session_pos(picked)
             run: BoolArray = pos >= 0
@@ -1765,9 +1769,11 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             if not run.all():
                 reasons: list[str] = self.get_batch_unsupported_reasons()
                 for r in picked[~run].tolist():
-                    kind = LimitViolationType.BATCH_UNSUPPORTED if reasons[r] else LimitViolationType.NOT_SIMULATED
-                    out[r] = [LimitViolation(ViolationElementType.GRID, -1, 0, kind, float("nan"), float("nan"))]
-            out.update(zip(picked[run].tolist(), built))
+                    kind = (LimitViolationType.BATCH_UNSUPPORTED if reasons[r]
+                            else LimitViolationType.NOT_SIMULATED)
+                    out[r] = [LimitViolation(ViolationElementType.GRID, -1, 0, kind,
+                                             float("nan"), float("nan"))]
+            out.update(zip(picked[run].tolist(), built, strict=False))
         if self._rl_result is not None:
             for r, v in self._rl_result["viol"].items():
                 if r in out:
@@ -1979,7 +1985,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
 
     # --------------------------------------------------------------- factory
     @classmethod
-    def from_pandapower(cls, net: pandapowerNet, solver_type: str = "KLU", **kwargs: Any) -> ContingencyAnalysisGPU:
+    def from_pandapower(cls, net: pandapowerNet, solver_type: str = "KLU",
+                        **kwargs: Any) -> ContingencyAnalysisGPU:
         """Build directly from a pandapower network (convenience).
 
         Converts to a lightsim2grid grid, solves the base case on the CPU, then

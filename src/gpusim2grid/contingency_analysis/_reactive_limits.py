@@ -269,8 +269,8 @@ def build_context(grid: LSGrid, sweep: ScenarioSweepGPU) -> _Context:
         gen_target_vm=np.array([float(g.target_vm_pu) for g in gens], dtype=np.float64),
         gen_min_q=np.array([float(g.min_q_mvar) for g in gens], dtype=np.float64),
         gen_max_q=np.array([float(g.max_q_mvar) for g in gens], dtype=np.float64),
-        base_load_p=np.array([float(l.target_p_mw) for l in loads], dtype=np.float64),
-        base_load_q=np.array([float(l.target_q_mvar) for l in loads], dtype=np.float64),
+        base_load_p=np.array([float(ld.target_p_mw) for ld in loads], dtype=np.float64),
+        base_load_q=np.array([float(ld.target_q_mvar) for ld in loads], dtype=np.float64),
         base_gen_p=np.array([float(g.target_p_mw) for g in gens], dtype=np.float64),
         bq=_plan_arrays_bq(sess.physical_checks.bus_q_plan),
         gr=_plan_arrays_gr(sess.physical_checks.gen_pv_release_plan),
@@ -285,12 +285,12 @@ def build_context(grid: LSGrid, sweep: ScenarioSweepGPU) -> _Context:
     ctx.bq_entry_of_bus = {int(b): k for k, b in enumerate(ctx.bq["bus_solver"])}
     # the releases only: a remote voltage control entry (standby 2) names a generator too
     ctx.gr_entry_of_gen = {int(g): k for k, (g, e, c) in enumerate(zip(ctx.gr["gen_id"], ctx.gr["el_type"],
-                                                                       ctx.gr["standby"]))
+                                                                       ctx.gr["standby"], strict=False))
                            if int(e) == _EL_GEN and int(c) == 0}
     start = np.asarray(sess.vc_grp_start, dtype=np.int64)
     count = np.asarray(sess.vc_grp_count, dtype=np.int64)
     ctx.vc_grp_ctrls = [[j for j in range(int(s), int(s + c)) if not ctx.vc_ctrl_held[j]]
-                        for s, c in zip(start, count)]
+                        for s, c in zip(start, count, strict=False)]
     ctx.vc_grp_first = [int(s) for s in start]
     ctx.vc_grp_buses = [{int(ctx.vc_ctrl_bus[j]) for j in js} for js in ctx.vc_grp_ctrls]
     for j, b in enumerate(ctx.vc_ctrl_bus):
@@ -405,7 +405,8 @@ def plan_switches(
         r = int(r)
         # the release records of this row that are not a release of a frozen
         # machine (a standby SVC's switch on) are another loop's: not handled
-        rel: list[tuple[int, int, int, float]] = [(int(r_gid[i]), int(r_el[i]), int(r_type[i]), float(r_lim[i]))
+        rel: list[tuple[int, int, int, float]] = [
+            (int(r_gid[i]), int(r_el[i]), int(r_type[i]), float(r_lim[i]))
                for i in range(r * r_stride, r * r_stride + max(int(r_cnt[r]), 0))]
         if q_tr[r] or r_tr[r]:
             status[r] = ReactiveLimitsStatus.UNSUPPORTED
@@ -620,7 +621,7 @@ def _augmented_plans(
     gr_skip = np.zeros((n2, n_rel + nr), dtype=bool)
     gr_skip[:, n_rel:] = True
     for i, sw in enumerate(row_switches):
-        for b, (gens, _vm) in sw.to_pv.items():
+        for gens, _vm in sw.to_pv.values():
             for g in gens:
                 gr_skip[i, ctx.gr_entry_of_gen[g]] = True
         for g in sw.vc_release.values():
@@ -675,12 +676,17 @@ def run_second_pass(
         release_lists.append(sorted(int(j) for j in sw.vc_release))
         pq_list: list[int] = []
         for b, (lim, _at_min) in sw.to_pq.items():
-            dq_rows.append(i); dq_bus.append(b); dq_val.append(lim)   # the machines at their limit
+            # the machines at their limit
+            dq_rows.append(i)
+            dq_bus.append(b)
+            dq_val.append(lim)
             pq_list.append(int(b))
         pv_list: list[tuple[int, float]] = []
         for b, (gens, vm) in sw.to_pv.items():
             for g in gens:   # the frozen Q leaves the injection
-                dq_rows.append(i); dq_bus.append(b); dq_val.append(float(-ctx.gen_target_q[g]))
+                dq_rows.append(i)
+                dq_bus.append(b)
+                dq_val.append(float(-ctx.gen_target_q[g]))
             pv_list.append((int(b), float(vm)))
         to_pq_lists.append(sorted(pq_list))
         to_pv_lists.append(sorted(pv_list))

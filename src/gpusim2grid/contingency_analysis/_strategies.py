@@ -552,7 +552,7 @@ def strategy_row(
     triplets: list[Triplet] = []
     for b, y in branch_y.items():
         f, t = int(branch_from[b]), int(branch_to[b])
-        for (i, j), y0, y1 in zip(((f, f), (f, t), (t, f), (t, t)), base_y[b], y):
+        for (i, j), y0, y1 in zip(((f, f), (f, t), (t, f), (t, t)), base_y[b], y, strict=False):
             if i >= 0 and j >= 0:
                 d = y0 - y1  # subtracted from the row's Ybus: base - new
                 triplets.append((i, j, d.real, d.imag))
@@ -594,7 +594,8 @@ def strategy_row(
             # one of the row's opened ones (flows, the outer loops' view).
             kind, el = ("line", b) if b < topo.n_lines else ("trafo", b - topo.n_lines)
             if (f"{kind}_bus{open_side}", el) in moves:
-                return StrategyRow(None, reason=f"{kind}_bus{open_side}[{el}] is both opened and moved by its actions")
+                return StrategyRow(
+                    None, reason=f"{kind}_bus{open_side}[{el}] is both opened and moved by its actions")
             y = topo.branch_y[b]
             y_oo, y_ok, y_ko, y_kk = (y[0], y[1], y[2], y[3]) if open_side == 1 else (y[3], y[2], y[1], y[0])
             if f < 0 or t < 0 or y_oo == 0:
@@ -614,10 +615,10 @@ def strategy_row(
         # effective one, Kron-reduced onto the closed end, (y, 0, 0, 0) -- only that end moves
         # (placing the open one is a reconnection, refused by compile_action)
         y = topo.branch_y[b]
-        for (i, j), yv in zip(((f, f), (f, t), (t, f), (t, t)), y):
+        for (i, j), yv in zip(((f, f), (f, t), (t, f), (t, t)), y, strict=False):
             if i >= 0 and j >= 0:
                 triplets.append((i, j, yv.real, yv.imag))  # subtracted: out of the old ends
-        for (i, j), yv in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y):
+        for (i, j), yv in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y, strict=False):
             if i >= 0 and j >= 0:
                 triplets.append((i, j, -yv.real, -yv.imag))  # added at the new ones
         for old, new in ((f, f2), (t, t2)):
@@ -729,6 +730,6 @@ class RowMap:
 
     def expand_list(self, values: Sequence[T], fill: Callable[[], T]) -> list[T]:
         out: list[T] = [fill() for _ in range(self.n_out)]
-        for i, r in zip(*self._run_rows()):
+        for i, r in zip(*self._run_rows(), strict=False):
             out[int(r)] = values[int(i)]
         return out

@@ -131,10 +131,7 @@ class PowerFlowFunction(torch.autograd.Function):
         dev = grad_V.device
         n_bus = V.shape[0]
 
-        if V.dtype == torch.complex64:
-            rdtype = torch.float32
-        else:
-            rdtype = torch.float64
+        rdtype = torch.float32 if V.dtype == torch.complex64 else torch.float64
 
         # ------------------------------------------------------------------
         # Bus-indexed NRLedger maps (length n_bus, -1 sentinel). Identical to

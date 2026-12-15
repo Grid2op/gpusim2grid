@@ -22,6 +22,7 @@ def make_diag_csr(Ybus: csr_matrix, nb_solve: int) -> csr_matrix:
 
     data_ = np.concat([data for _ in range(nb_solve)])
     indices_ = np.concatenate([i * size + indices for i in range(nb_solve)])
-    indptr_ = np.concatenate([np.zeros(shape=(1,), dtype=int)] + [i * last_indptr + indptr[1:] for i in range(nb_solve)])
+    indptr_ = np.concatenate([np.zeros(shape=(1,), dtype=int)]
+                             + [i * last_indptr + indptr[1:] for i in range(nb_solve)])
     Ybus_ = csr_matrix((data_, indices_, indptr_), shape=(size * nb_solve, size * nb_solve))
     return Ybus_

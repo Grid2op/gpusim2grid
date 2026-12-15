@@ -94,7 +94,8 @@ class AcPfGPU:
         Construction-time only, same reason as ``reordering_alg``.
         WARNING: ``"max_diag_product"``/``"auto"`` have been observed to
         produce NaN voltages on real power-flow Jacobians (reported as
-        ``timings.converged == False``) — do not rely on them. ``"none"``/``"max_diag_count"``/``"max_min_diag"``/
+        ``timings.converged == False``) — do not rely on them.
+        ``"none"``/``"max_diag_count"``/``"max_min_diag"``/
         ``"max_min_diag_alt"``/``"max_diag_sum"`` have been verified to
         reproduce the reference solution.
     pivot_epsilon_alg : str, default "default"

@@ -64,9 +64,9 @@ class ViolationElementType(IntEnum):
     #: HIGH_VOLTAGE_AT_MAX_Q). A REGULATING machine's reactive violation is
     #: reported on the BUS instead, because how a bus' reactive power is
     #: divided between its machines is a convention, while the active one is
-    #: divided by the participation factors the caller chose. A STORAGE record's value/limit are in the GENERATOR convention
-    #: (positive = injected), like its min_q/max_q and unlike the LOAD-convention
-    #: target_p_mw lightsim2grid stores for it.
+    #: divided by the participation factors the caller chose. A STORAGE record's
+    #: value/limit are in the GENERATOR convention (positive = injected), like its
+    #: min_q/max_q and unlike the LOAD-convention target_p_mw lightsim2grid stores for it.
     GENERATOR = 5
     STORAGE = 6
     #: A static var compensator, by its own id: an idle SVC flagged as carrying
@@ -325,8 +325,8 @@ def gen_pv_release_violations_from_result(
     gen_id, el_type, vtype, value, limit = res.gen_id, res.el_type, res.type, res.value, res.limit
     side = res.side
     return _rows_from_flat(res.count, res.stride, lambda i: LimitViolation(
-        ViolationElementType(int(el_type[i])), int(gen_id[i]), int(side[i]), LimitViolationType(int(vtype[i])),
-        float(value[i]), float(limit[i])))
+        ViolationElementType(int(el_type[i])), int(gen_id[i]), int(side[i]),
+        LimitViolationType(int(vtype[i])), float(value[i]), float(limit[i])))
 
 
 def compute_violations_n(
@@ -415,16 +415,16 @@ def compute_violations_n(
         or_amps, ex_amps = compute_branch_flows_cpu(
             V, branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
         or_ka, ex_ka = or_amps * 1e-3, ex_amps * 1e-3
-        for l in range(len(branch_from)):
-            etype = ViolationElementType.LINE if l < n_lines else ViolationElementType.TRAFO
-            eid = l if l < n_lines else l - n_lines
-            lim1, lim2 = branch_limit_a1_ka[l], branch_limit_a2_ka[l]
-            if not np.isnan(lim1) and or_ka[l] > lim1 * (1. + rel_tol):
+        for br in range(len(branch_from)):
+            etype = ViolationElementType.LINE if br < n_lines else ViolationElementType.TRAFO
+            eid = br if br < n_lines else br - n_lines
+            lim1, lim2 = branch_limit_a1_ka[br], branch_limit_a2_ka[br]
+            if not np.isnan(lim1) and or_ka[br] > lim1 * (1. + rel_tol):
                 out.append(LimitViolation(etype, eid, 1, LimitViolationType.CURRENT,
-                                           float(or_ka[l]), float(lim1)))
-            if not np.isnan(lim2) and ex_ka[l] > lim2 * (1. + rel_tol):
+                                           float(or_ka[br]), float(lim1)))
+            if not np.isnan(lim2) and ex_ka[br] > lim2 * (1. + rel_tol):
                 out.append(LimitViolation(etype, eid, 2, LimitViolationType.CURRENT,
-                                           float(ex_ka[l]), float(lim2)))
+                                           float(ex_ka[br]), float(lim2)))
 
     return out
 

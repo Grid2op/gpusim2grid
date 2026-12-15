@@ -45,9 +45,11 @@ def get_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sizes", default="8,15,16,32,64,128,256,512,1024,2048",
                         help="extra sizes of the one large handle (nb_th * queue_size are always added)")
     parser.add_argument("--rounds", type=int, default=20, help="timed rounds per measurement")
-    parser.add_argument("--ir_n_steps", type=int, default=1, help="cuDSS iterative refinement steps per solve")
+    parser.add_argument("--ir_n_steps", type=int, default=1,
+                        help="cuDSS iterative refinement steps per solve")
     parser.add_argument("--reordering_alg", default="default",
-                        help="cuDSS reordering ('none' avoids the batch NaN issue some grids hit with 'default')")
+                        help="cuDSS reordering ('none' avoids the batch NaN issue some grids hit with "
+                             "'default')")
     parser.add_argument("--out", default=None, help="JSON file for the results")
     return parser
 
@@ -111,7 +113,7 @@ def main() -> None:
     small: dict[str, dict[int, dict[str, Any]]] = {launch: {} for launch in LAUNCHES}
     print(f"\nnb_th handles of {q} matrices, ms per round (setup ms: creation + analysis + factorization; "
           f"* = some solutions not finite)")
-    print(f"{'nb_th':>5} {'S':>6} {'one handle':>10} " + " ".join(f"{l:>18}" for l in LAUNCHES))
+    print(f"{'nb_th':>5} {'S':>6} {'one handle':>10} " + " ".join(f"{launch:>18}" for launch in LAUNCHES))
     for k in nb_th:
         cells = []
         for launch in LAUNCHES:
@@ -128,7 +130,8 @@ def main() -> None:
             json.dump({"grid": name, "dim": dim, "nnz": J.nnz, "queue_size": q, "rounds": args.rounds,
                        "ir_n_steps": args.ir_n_steps, "reordering_alg": args.reordering_alg,
                        "large_round": {str(k): v for k, v in large.items()},
-                       "small_round": {l: {str(k): v for k, v in d.items()} for l, d in small.items()}},
+                       "small_round": {launch: {str(k): v for k, v in d.items()}
+                                       for launch, d in small.items()}},
                       f, indent=1)
 
 

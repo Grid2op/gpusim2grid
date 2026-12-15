@@ -131,7 +131,7 @@ def _resolve_strategy(strategy: object) -> _ContingencySolverType:
             raise ValueError(
                 f"Unknown strategy {strategy!r}. "
                 f"Choose from: {list(_STRATEGY_MAP)}"
-            )
+            ) from None
     raise TypeError(
         f"strategy must be a str or ContingencySolverType, got {type(strategy).__name__}"
     )
@@ -199,7 +199,8 @@ class _ScenarioSweepSolver(  # pyright: ignore[reportUnusedClass]  # used by gpu
                  handle_disconnected_grid: bool = False, presolved_v: bool = False,
                  reordering_alg: ReorderingAlgorithmLike | ReorderingAlg = 'default',
                  matching_alg: MatchingAlgorithmLike | MatchingAlg = 'none',
-                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg = 'default', ir_n_steps: int = 0,
+                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg = 'default',
+                 ir_n_steps: int = 0,
                  debug_base_case: bool = False,
                  scaling_max_voltage_change: bool = False, max_dVa: float = 0.5,
                  max_dVm: float = 0.1, scheduling: SchedulingLike = 'chunked',
@@ -885,4 +886,5 @@ class _ScenarioSweepSolver(  # pyright: ignore[reportUnusedClass]  # used by gpu
 
 # Not in __all__: documented separately as gpusim2grid.ScenarioSweepGPU (see
 # docs/api.rst) to avoid duplicate autodoc entries for the same class.
-from .gpu_facade import ScenarioSweepGPU as ScenarioSweepGPU
+# at the end: gpu_facade imports this package (circular otherwise)
+from .gpu_facade import ScenarioSweepGPU as ScenarioSweepGPU  # noqa: E402

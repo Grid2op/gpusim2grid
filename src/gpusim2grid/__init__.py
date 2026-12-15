@@ -4,16 +4,16 @@
 
 from __future__ import annotations
 
+import contextlib
+
 __version__: str = "0.4.0"
 
 # Import lightsim2grid first so liblightsim2grid_core.so is loaded into the
 # process: the compiled _gpusim2grid extension links against it (the zero-copy
 # bridge), and resolving the soname this way avoids depending on an rpath to
 # lightsim2grid's install dir. Harmless if the build has no bridge.
-try:  # pragma: no cover - environment dependent
+with contextlib.suppress(ImportError):  # pragma: no cover - environment dependent
     import lightsim2grid as _lightsim2grid  # noqa: F401  # pyright: ignore[reportUnusedImport]  # loads its .so
-except ImportError:
-    pass
 
 # The CUDA libraries, the driver and lightsim2grid must be the ones the extension
 # was built for (_build_checks.py); a clear ImportError rather than a crash later.
@@ -21,6 +21,8 @@ from ._build_checks import check_build as _check_build
 
 _check_build()
 
+# everything below loads the extension: after the check, so E402 there is by design
+# ruff: noqa: E402
 from . import enums
 from ._gpusim2grid import clear_solver_cache, warmup
 from ._options import (
@@ -107,4 +109,5 @@ def get_cmake_dir() -> str:
 
     from . import _gpusim2grid
     # next to the compiled module (in an editable install, not next to this file)
-    return os.path.join(os.path.dirname(os.path.abspath(_gpusim2grid.__file__)), "share", "cmake", "gpusim2grid_core")
+    return os.path.join(os.path.dirname(os.path.abspath(_gpusim2grid.__file__)),
+                        "share", "cmake", "gpusim2grid_core")

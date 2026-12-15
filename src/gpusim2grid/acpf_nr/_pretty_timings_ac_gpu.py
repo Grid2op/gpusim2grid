@@ -9,7 +9,8 @@ import numpy as np
 from .._gpusim2grid import AcPfTimings as AcPfTimings_GPU
 
 
-def pretty_timings_ac_gpu(timings: AcPfTimings_GPU, nb_solve: int = 1, batch_size : int = 1, detailed:int=0) -> str:
+def pretty_timings_ac_gpu(timings: AcPfTimings_GPU, nb_solve: int = 1, batch_size : int = 1,
+                          detailed:int=0) -> str:
     status: str = "CONVERGED" if timings.converged else "NOT CONVERGED"
     lines: list[str] = [
         f"Status               : {status}",
@@ -21,6 +22,7 @@ def pretty_timings_ac_gpu(timings: AcPfTimings_GPU, nb_solve: int = 1, batch_siz
         lines += [
             f"  Mismatch (sum)    : {np.sum(timings.t_mismatch.wall_ms):.3f} ms",
             f"  Jacobian (sum)    : {timings.t_fill_J.wall_ms:.3f} ms ",
-            f"  Linear (re)factorize (sum)    : {timings.t_first_factorize.wall_ms + timings.t_refactorize.wall_ms:.3f} ms ",
+            f"  Linear (re)factorize (sum)    : "
+            f"{timings.t_first_factorize.wall_ms + timings.t_refactorize.wall_ms:.3f} ms ",
             f"  Linear solve (sum): {t_solve:.3f} ms"]
     return "\n".join(lines)
