@@ -30,5 +30,6 @@ def test_scikit_build_finds_the_version():
 
 def test_publish_guard_finds_the_version():
     # publish.yml: sed -nE 's/^__version__\s*=\s*"([^"]+)"$/\1/p' src/gpusim2grid/__init__.py
-    found = [m.group(1) for m in re.finditer(r'^__version__\s*=\s*"([^"]+)"$', INIT.read_text(), re.MULTILINE)]
+    guard = re.compile(r'^__version__\s*=\s*"([^"]+)"$', re.MULTILINE)
+    found = [m.group(1) for m in guard.finditer(INIT.read_text())]
     assert len(found) == 1, f"publish.yml's guard needs exactly one __version__ line, found {found}"
