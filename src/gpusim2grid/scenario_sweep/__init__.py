@@ -49,12 +49,12 @@ if TYPE_CHECKING:
     from typing_extensions import CapsuleType
 
     from .._gpusim2grid import BatchTimings, MatchingAlg, PivotEpsilonAlg, ReorderingAlg
-    from .._typing import ArrayLike, BoolArray, ComplexArray, FloatArray, IntArray, NDArray
+    from .._typing import ArrayLike, BoolArray, ComplexArray, FloatArray, IntArray, IntLike, NDArray
+    from ..contingency_analysis._scheduling import SchedulingArg
     from ..enums import (
         MatchingAlgorithmLike,
         PivotEpsilonAlgorithmLike,
         ReorderingAlgorithmLike,
-        SchedulingLike,
         StrategyLike,
     )
 
@@ -200,10 +200,10 @@ class _ScenarioSweepSolver(  # pyright: ignore[reportUnusedClass]  # used by gpu
                  reordering_alg: ReorderingAlgorithmLike | ReorderingAlg = 'default',
                  matching_alg: MatchingAlgorithmLike | MatchingAlg = 'none',
                  pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg = 'default',
-                 ir_n_steps: int = 0,
+                 ir_n_steps: IntLike = 0,
                  debug_base_case: bool = False,
                  scaling_max_voltage_change: bool = False, max_dVa: float = 0.5,
-                 max_dVm: float = 0.1, scheduling: SchedulingLike = 'chunked',
+                 max_dVm: float = 0.1, scheduling: SchedulingArg = 'chunked',
                  nb_iter_per_round: int = 1, tol: float | None = None) -> None:
         self._max_iter_base = int(max_iter_base)
         self._tol_base = float(tol_base)
@@ -358,7 +358,7 @@ class _ScenarioSweepSolver(  # pyright: ignore[reportUnusedClass]  # used by gpu
         return self._s.ir_n_steps
 
     @ir_n_steps.setter
-    def ir_n_steps(self, value: int) -> None:
+    def ir_n_steps(self, value: IntLike) -> None:
         self._s.ir_n_steps = _check_ir_n_steps(value)
 
     @property

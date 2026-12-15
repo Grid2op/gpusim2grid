@@ -429,7 +429,7 @@ class Diagnostics:
     count_pivots: bool | None = None
     profile: bool | None = None
     low_rank_check: bool | None = None
-    dump_j: str | None = None
+    dump_j: str | os.PathLike[str] | None = None
     dump_j_max: int | None = None
 
     def given(self) -> dict[str, Any]:

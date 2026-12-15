@@ -72,8 +72,9 @@ if TYPE_CHECKING:
     )
     from .._ls2g_utils import BranchDataArgs, InjectionElements
     from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
-    from .._typing import ArrayLike, BoolArray, ComplexArray, FloatArray, IntArray, LSGrid, NDArray
+    from .._typing import ArrayLike, BoolArray, ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
     from ..contingency_analysis._limit_violations import LimitViolation
+    from ..contingency_analysis._scheduling import SchedulingArg
     from ..enums import (
         LinearSolverKindLike,
         MatchingAlgorithmLike,
@@ -82,7 +83,6 @@ if TYPE_CHECKING:
         PrecisionLike,
         ReferenceSlackLike,
         ReorderingAlgorithmLike,
-        SchedulingLike,
         StrategyLike,
     )
     from ..injection_sweep import _DeviceBuffer
@@ -339,7 +339,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                  reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
                  matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
                  pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
-                 ir_n_steps: int = 0,
+                 ir_n_steps: IntLike = 0,
                  linear_solver: LinearSolverKindLike | None = None,
                  linear_solver_options: OwnLuOptionsArg = None,
                  diagnostics: DiagnosticsArg = None,
@@ -351,7 +351,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                  use_distributed_slack: bool = True,
                  compute_physical_violations: bool = False, redistribute_slack: bool = False,
                  reference_slack: ReferenceSlackLike = "auto",
-                 scheduling: SchedulingLike | None = None, nb_iter_per_round: int = 1,
+                 scheduling: SchedulingArg | None = None, nb_iter_per_round: int = 1,
                  tol: float | None = None, outer_loops: bool = False,
                  keep_outer_trace: bool = False, violation_threshold: float = 1.0,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST,
@@ -1562,7 +1562,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
         return self._inner.ir_n_steps
 
     @ir_n_steps.setter
-    def ir_n_steps(self, value: int) -> None:
+    def ir_n_steps(self, value: IntLike) -> None:
         self._inner.ir_n_steps = value
 
     @property

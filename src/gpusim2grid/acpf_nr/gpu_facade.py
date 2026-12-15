@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from typing_extensions import CapsuleType
 
     from .._gpusim2grid import AcPfTimings, MatchingAlg, PivotEpsilonAlg, ReorderingAlg
+    from .._typing import IntLike
     from ..enums import (
         MatchingAlgorithmLike,
         PivotEpsilonAlgorithmLike,
@@ -190,7 +191,7 @@ class AcPfGPU:
                  reordering_alg: ReorderingAlgorithmLike | ReorderingAlg = "default",
                  matching_alg: MatchingAlgorithmLike | MatchingAlg = "none",
                  pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg = "default",
-                 ir_n_steps: int = 0, debug_base_case: bool = False,
+                 ir_n_steps: IntLike = 0, debug_base_case: bool = False,
                  scaling_max_voltage_change: bool | None = None, max_dVa: float | None = None,
                  max_dVm: float | None = None, use_distributed_slack: bool = True) -> None:
         _validate_precision(precision)

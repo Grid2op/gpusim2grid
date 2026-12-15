@@ -73,7 +73,7 @@ if TYPE_CHECKING:
         ReorderingAlg,
     )
     from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
-    from .._typing import BoolArray, ComplexArray, FloatArray, IntArray, LSGrid, NDArray
+    from .._typing import BoolArray, ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
     from ..actions import Action
     from ..enums import (
         LinearSolverKindLike,
@@ -83,12 +83,12 @@ if TYPE_CHECKING:
         PrecisionLike,
         ReferenceSlackLike,
         ReorderingAlgorithmLike,
-        SchedulingLike,
         StrategyLike,
     )
     from ..scenario_sweep.gpu_facade import ScenarioSweepGPU
     from ._limit_violations import LimitViolation
     from ._reactive_limits import RowSwitches, _Context
+    from ._scheduling import SchedulingArg
     from ._strategies import CompiledAction, CtgElements, ResultRowsLike, Strategy, StrategyConditionLike
 
     #: an explicit-array grid: (Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq)
@@ -512,7 +512,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                  reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
                  matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
                  pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
-                 ir_n_steps: int = 0,
+                 ir_n_steps: IntLike = 0,
                  linear_solver: LinearSolverKindLike | LinearSolver | None = None,
                  linear_solver_options: OwnLuOptionsArg = None, diagnostics: DiagnosticsArg = None,
                  cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
@@ -523,7 +523,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                  compute_physical_violations: bool = False, redistribute_slack: bool = False,
                  reference_slack: ReferenceSlackLike = "auto", reactive_limits_outer_loop: bool = False,
                  outer_loop_min_last_chunk: int = 250, outer_loop_warm_start: bool = True,
-                 outer_loop_nb_iter: int | None = None, scheduling: SchedulingLike | None = None,
+                 outer_loop_nb_iter: int | None = None, scheduling: SchedulingArg | None = None,
                  nb_iter_per_round: int = 1,
                  tol: float | None = None, outer_loops: bool = False, keep_outer_trace: bool = False,
                  violation_threshold: float = 1.0,
@@ -1957,7 +1957,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         return self._inner.ir_n_steps
 
     @ir_n_steps.setter
-    def ir_n_steps(self, value: int) -> None:
+    def ir_n_steps(self, value: IntLike) -> None:
         self._inner.ir_n_steps = value
 
     @property

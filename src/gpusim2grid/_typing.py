@@ -22,6 +22,7 @@ __all__ = [
     "ComplexArray",
     "FloatArray",
     "IntArray",
+    "IntLike",
     "LSGrid",
     "NDArray",
 ]
@@ -30,6 +31,8 @@ __all__ = [
 FloatArray = NDArray[np.floating[Any]]
 #: integer array (ids, indices, CSR structure), any width
 IntArray = NDArray[np.integer[Any]]
+#: an integer argument: a Python int or a numpy integer scalar
+IntLike = int | np.integer[Any]
 #: boolean mask
 BoolArray = NDArray[np.bool_]
 #: complex array (V, Sbus, admittances), complex128 or complex64

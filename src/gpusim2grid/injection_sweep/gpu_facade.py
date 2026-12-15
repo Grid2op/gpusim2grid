@@ -52,7 +52,8 @@ if TYPE_CHECKING:
     )
     from .._ls2g_utils import InjectionElements
     from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
-    from .._typing import ArrayLike, ComplexArray, FloatArray, IntArray, LSGrid, NDArray
+    from .._typing import ArrayLike, ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
+    from ..contingency_analysis._scheduling import SchedulingArg
     from ..enums import (
         LinearSolverKindLike,
         MatchingAlgorithmLike,
@@ -60,7 +61,6 @@ if TYPE_CHECKING:
         PivotEpsilonAlgorithmLike,
         PrecisionLike,
         ReorderingAlgorithmLike,
-        SchedulingLike,
         StrategyLike,
     )
     from . import _DeviceBuffer
@@ -300,7 +300,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
                  reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
                  matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
                  pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
-                 ir_n_steps: int = 0,
+                 ir_n_steps: IntLike = 0,
                  linear_solver: LinearSolverKindLike | None = None,
                  linear_solver_options: OwnLuOptionsArg = None,
                  diagnostics: DiagnosticsArg = None,
@@ -310,7 +310,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
                  scaling_max_voltage_change: bool | None = None, max_dVa: float | None = None,
                  max_dVm: float | None = None,
                  use_distributed_slack: bool = True,
-                 compute_physical_violations: bool = False, scheduling: SchedulingLike | None = None,
+                 compute_physical_violations: bool = False, scheduling: SchedulingArg | None = None,
                  nb_iter_per_round: int = 1, tol: float | None = None,
                  outer_loops: bool = False, keep_outer_trace: bool = False,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST,
@@ -702,7 +702,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
         return self._inner.ir_n_steps
 
     @ir_n_steps.setter
-    def ir_n_steps(self, value: int) -> None:
+    def ir_n_steps(self, value: IntLike) -> None:
         self._inner.ir_n_steps = value
 
     @property

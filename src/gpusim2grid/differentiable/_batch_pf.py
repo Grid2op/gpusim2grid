@@ -231,6 +231,8 @@ if TYPE_CHECKING:
         OwnLuOptionsArg,
         OwnLuTailArg,
     )
+    from .._typing import IntLike
+    from ..contingency_analysis._scheduling import SchedulingArg
     from ..enums import (
         LinearSolverKindLike,
         MatchingAlgorithmLike,
@@ -238,7 +240,6 @@ if TYPE_CHECKING:
         PivotEpsilonAlgorithmLike,
         PrecisionLike,
         ReorderingAlgorithmLike,
-        SchedulingLike,
         StrategyLike,
     )
     from ..scenario_sweep import _ScenarioSweepSolver
@@ -523,14 +524,14 @@ class BatchPowerFlow:
                     reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
                     matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
                     pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
-                    ir_n_steps: int = 0, linear_solver: LinearSolverKindLike | None = None,
+                    ir_n_steps: IntLike = 0, linear_solver: LinearSolverKindLike | None = None,
                     linear_solver_options: OwnLuOptionsArg = None, diagnostics: DiagnosticsArg = None,
                     cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
                     use_distributed_slack: bool = True, scaling_max_voltage_change: bool | None = None,
                     max_dVa: float | None = None, max_dVm: float | None = None,
                     init_from_n_powerflow: bool = True, max_iter_base: int = 10, tol_base: float = 1e-8,
                     precision: PrecisionLike | None = None, gen_v_conflict_tol: float = GEN_V_CONFLICT_TOL,
-                    redistribute_slack: bool = False, scheduling: SchedulingLike | None = None,
+                    redistribute_slack: bool = False, scheduling: SchedulingArg | None = None,
                     batch_size: int | None = None, nb_iter_per_round: int = 1, tol: float | None = None,
                     outer_loops: bool = False, keep_outer_trace: bool = False,
                     outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST) -> BatchPowerFlow:
