@@ -212,7 +212,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$NVIDIA_LIB:${LD_LIBRARY_PATH:-}"
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q "pyright==1.1.414" pybind11-stubgen pandas pypowsybl modal
+          pip install -q "pyright==1.1.414" pybind11-stubgen pandas pypowsybl modal nvtx
           tools/generate_stubs.sh python
           pyright
 

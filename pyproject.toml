@@ -181,6 +181,9 @@ typeCheckingMode = "standard"
 reportMissingModuleSource = "none"
 stubPath = "typings"
 extraPaths = [
+  # first: gpusim2grid is the source tree and its generated _gpusim2grid.pyi, never an
+  # installed copy (CI installs the wheel, whose .so has no stub next to it)
+  "src",
   "examples",
   "benchmarks",
   "benchmarks/topology_actions",
