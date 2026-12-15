@@ -62,50 +62,40 @@ import time
 import warnings
 
 import numpy as np
-from tqdm import tqdm
-
 import pandapower as pp
-from pandapower.auxiliary import LoadflowNotConverged
-from pandapower.converter.matpower import from_mpc
+from get_init_method import get_init_method
+from kcl_checker import KCLChecker, kcl_mismatch_per_scenario, summarize_kcl_mismatch
 from lightsim2grid.network import init_from_matpower
 from matpowercaseframes import CaseFrames
-
-from get_init_method import get_init_method
-from kcl_checker import KCLChecker, summarize_kcl_mismatch, kcl_mismatch_per_scenario
-from scenario_utils import (
-    TOL_PF,
-    REF_PATH,
-    PATH_RESULTS,
-    get_final_name
-)
-
+from pandapower.auxiliary import LoadflowNotConverged
+from pandapower.converter.matpower import from_mpc
 from pfdelta_utils import (
-    TOPOLOGIES,
-    RUNS,
-    TOL_NOSE,
     MATPOWER_FN,
     PF_ALGO,
-    load_pfdelta_rows,
-    _load_branch_topology,
+    RUNS,
+    TOL_NOSE,
+    TOPOLOGIES,
     _check_branch_order,
+    _load_branch_topology,
     _topology_dir,
+    load_pfdelta_rows,
 )
-
 from pp_injection import (
     PP_ALGO,
-    PP_TRAFO_MODEL,
     PP_BACKEND_KWARGS,
+    PP_TRAFO_MODEL,
+    _scenario_chunks,
+    bypass_lossy_trafo_conversion,
     get_bus_alignment,
     get_gen_alignment,
     get_load_alignment,
-    set_pp_slack_angle,
-    bypass_lossy_trafo_conversion,
     get_ls_v_init,
     get_pp_init_kwarg,
     scenario_arrays,
-    _scenario_chunks,
+    set_pp_slack_angle,
 )
-
+from scenario_utils import PATH_RESULTS, REF_PATH, TOL_PF, get_final_name
+from tqdm import tqdm
 
 PF_ALGO = "NR_KLU"
 

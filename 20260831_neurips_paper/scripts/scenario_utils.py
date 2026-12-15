@@ -4,14 +4,9 @@
 
 import argparse
 import os
+
 import numpy as np
-
-from generate_data_from_matpower import (
-    get_loads_gens_pfdelta_n,
-    get_loads_gens,
-    get_loads_gens_sable
-)
-
+from generate_data_from_matpower import get_loads_gens, get_loads_gens_pfdelta_n, get_loads_gens_sable
 from get_init_method import get_ratio_base
 
 SEED = 0

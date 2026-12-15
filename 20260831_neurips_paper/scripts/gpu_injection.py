@@ -3,33 +3,32 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import json
+import os
+import time
 import warnings
 
-from tqdm import tqdm
-import os
 import numpy as np
-from lightsim2grid.network import init_from_matpower
-from matpowercaseframes import CaseFrames
-import time
-
-from gpusim2grid import InjectionSweepGPU, warmup
-
+from get_init_method import get_init_method
 from kcl_checker import (
     KCLChecker,
+    kcl_mismatch_per_scenario,
     summarize_kcl_mismatch,
     summarize_kcl_mismatch_checkpoints,
-    kcl_mismatch_per_scenario,
 )
+from lightsim2grid.network import init_from_matpower
+from matpowercaseframes import CaseFrames
 from scenario_utils import (
-    all_file_names, 
-    REF_PATH,
-    get_injection_from_base,
-    get_default_args,
     PATH_RESULTS,
+    REF_PATH,
+    TOL_PF,
+    all_file_names,
+    get_default_args,
     get_final_name,
-    TOL_PF
+    get_injection_from_base,
 )
-from get_init_method import get_init_method
+from tqdm import tqdm
+
+from gpusim2grid import InjectionSweepGPU, warmup
 
 PF_ALGO_LS = "NR_KLU"
 BASE_EXPE_NAME = "gpu_injection_{}_{}_{}_{}"

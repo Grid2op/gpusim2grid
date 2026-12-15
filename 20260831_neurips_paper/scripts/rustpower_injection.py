@@ -103,28 +103,26 @@ import time
 import warnings
 
 import numpy as np
-from matpowercaseframes import CaseFrames
-from tqdm import tqdm
-
-from lightsim2grid.network import init_from_matpower
 import rustpower
-from rustpower.solver import NewtonSolver
-
 from kcl_checker import (
     KCLChecker,
+    kcl_mismatch_per_scenario,
     summarize_kcl_mismatch,
     summarize_kcl_mismatch_checkpoints,
-    kcl_mismatch_per_scenario,
 )
+from lightsim2grid.network import init_from_matpower
+from matpowercaseframes import CaseFrames
+from rustpower.solver import NewtonSolver
 from scenario_utils import (
-    all_file_names,
+    PATH_RESULTS,
     REF_PATH,
     TOL_PF,
-    get_injection_from_base,
+    all_file_names,
     get_default_args,
-    PATH_RESULTS,
     get_final_name,
+    get_injection_from_base,
 )
+from tqdm import tqdm
 
 BASE_EXPE_NAME = "rustpower_injection_{}_{}"
 
