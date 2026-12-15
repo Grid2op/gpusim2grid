@@ -30,17 +30,26 @@ instead of ``NROuter_KLU``, the slack shared inside each inner Newton (gpusim2gr
 inner system from the grid's algorithm) rather than by the DistributedSlack outer loop alone.
 """
 
+from __future__ import annotations
+
 import argparse
 import time
 import warnings
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from gpusim2grid import ContingencyAnalysisGPU, warmup
 
+if TYPE_CHECKING:
+    from pypowsybl.loadflow.impl.parameters import Parameters
 
-def get_parser():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    from gpusim2grid._gpusim2grid import BatchTimings
+    from gpusim2grid._typing import LSGrid, NDArray
+
+
+def get_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--network", default="ieee300",
                         help="pypowsybl network name (ieee14, ieee118, ieee300, ...) or an IIDM file")
     parser.add_argument("--n_ctg", type=int, default=1000, help="contingencies (lines closed at both ends, at random)")
@@ -99,24 +108,25 @@ OLF_KEYS = ("maxOuterLoopIterations", "maxNewtonRaphsonIterations", "newtonRaphs
             "slackBusPMaxMismatch")
 
 
-def convergence(mode):
+def convergence(mode: str) -> tuple[Parameters, int, float, dict[str, Any]]:
     """OpenLoadFlow parameters of the criteria (``loose`` or ``tight``), as bench_n1.sh builds
     them, and what lightsim2grid / gpusim2grid get from them: (parameters, Newton budget,
     tolerance in MVA, the criteria for printing)."""
     import pypowsybl as pp
-    default = pp.loadflow.get_provider_parameters("OpenLoadFlow")["default"]
+    # pypowsybl does not list its documented API in __all__
+    default = pp.loadflow.get_provider_parameters("OpenLoadFlow")["default"]  # pyright: ignore[reportPrivateImportUsage]
     prov = {k: str(default[k]) for k in OLF_KEYS}
     if mode == "tight":
         prov.update(TIGHT)
     elif mode != "loose":
         raise ValueError(f"criteria {mode}: loose or tight")
     prov["newtonRaphsonStoppingCriteriaType"] = "UNIFORM_CRITERIA"
-    params = pp.loadflow.Parameters(provider_parameters=prov)
+    params = pp.loadflow.Parameters(provider_parameters=prov)  # pyright: ignore[reportPrivateImportUsage]
     tol_mva = float(prov["newtonRaphsonConvEpsPerEq"]) * 100.   # per unit on OLF's 100 MVA -> MVA
     return params, int(prov["maxNewtonRaphsonIterations"]), tol_mva, {"mode": mode} | prov
 
 
-def load(network, params, algo="NROuter_KLU"):
+def load(network: str, params: Parameters, algo: str = "NROuter_KLU") -> tuple[LSGrid, NDArray[np.complex128]]:
     """The grid as lightsim2grid's own outer-loop comparison builds it
     (utils/olf_outer_compare.py): its default slack generator, half-open lines kept,
     zero-impedance branches fused, OpenLoadFlow's loading rules, its max-voltage-change
@@ -124,20 +134,20 @@ def load(network, params, algo="NROuter_KLU"):
     parameters ``params`` (set_olf_outer_loops, as bench_n1.sh). Returns the grid and its start
     (OpenLoadFlow's DC_VALUES: the angles of a DC load flow, 1 pu)."""
     import pypowsybl as pp
-    from lightsim2grid.network.from_pypowsybl import (init as init_from_pypowsybl, OlfLoadingParameters,
-                                                      set_olf_outer_loops)
-    from lightsim2grid.network.from_pypowsybl._aux_add_slack import _default_distributed_slack
     from lightsim2grid.lightsim2grid_cpp import ScalingPolicyType
+    from lightsim2grid.network.from_pypowsybl import OlfLoadingParameters, set_olf_outer_loops
+    from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl
+    from lightsim2grid.network.from_pypowsybl._aux_add_slack import _default_distributed_slack
     if network.endswith((".xiidm", ".iidm", ".xz", ".zip")):
-        net = pp.network.load(network, {"iidm.die.with-extensions": "all"})
+        net = pp.network.load(network, {"iidm.die.with-extensions": "all"})  # pyright: ignore[reportPrivateImportUsage]
     else:
         net = getattr(pp.network, f"create_{network}")()
-    gen_slack_id = next(iter(_default_distributed_slack(net, net.get_generators())))
+    gen_slack_id = next(iter(_default_distributed_slack(net, net.get_generators())))  # pyright: ignore[reportCallIssue, reportArgumentType]  # never None here (untyped in lightsim2grid)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id=gen_slack_id, sort_index=False, buses_for_sub=False,
                                    keep_half_open_lines=True, fuse_zero_impedance_branches=True, init_vm_pu=1.,
-                                   olf_rules=OlfLoadingParameters(reactive_limits=True, svc_voltage_monitoring=True))
+                                   olf_rules=OlfLoadingParameters(reactive_limits=True, svc_voltage_monitoring=True))  # pyright: ignore[reportArgumentType]  # bool or OlfLoadingParameters (its docstring)
     grid.change_algorithm(algo)
     set_olf_outer_loops(grid, params)   # after the algorithm: changing it resets its loops
     grid.set_keep_vinit_at_group_controlled_buses(True)
@@ -154,14 +164,16 @@ def load(network, params, algo="NROuter_KLU"):
     return grid, v0
 
 
-def print_breakdown(t, compute_ms):
+def print_breakdown(t: BatchTimings, compute_ms: float) -> None:
     """Where compute() went (wall ms): the Newton rounds on the GPU, the slot loads and
     evictions, and the scheduler's per-round host work split into the residual sync, the
     outer-loop gather, the host model's decisions and the rest; the controls upload and the
     model's slot loads apart; then what no phase covers, from the driver's and the session's
     whole-call wall clocks. Every GPU phase is timed with a sync, so the parts add up to wall
     time."""
-    w = lambda *names: sum(getattr(t, n).wall_ms for n in names)
+    def w(*names: str) -> float:
+        return sum(getattr(t, n).wall_ms for n in names)
+
     newton = w("t_spmv", "t_fill_F", "t_fill_J", "t_first_factorize", "t_refactorize",
                "t_solve", "t_update_V")
     load = w("t_tile_V", "t_tile_Ybus", "t_patch_Ybus", "t_tile_Sbus")
@@ -187,7 +199,7 @@ def print_breakdown(t, compute_ms):
         print(f"       {name:<38}{v:9.1f} ms {100 * v / compute_ms:5.1f} %  {1e3 * v / n:8.1f} us/round")
 
 
-def main(args):
+def main(args: argparse.Namespace) -> None:
     params, nb_iter, tol_mva, crit = convergence(args.conv)
     args.nb_iter = nb_iter if args.nb_iter is None else args.nb_iter
     args.tol_mva = tol_mva if args.tol_mva is None else args.tol_mva
@@ -232,7 +244,8 @@ def main(args):
     ca.compute(batch_size=args.batch_size)
     t_gpu = time.perf_counter() - t0
     status = np.asarray(ca.get_row_status())
-    res = ca.get_outer_results()
+    # no strategy rows: every contingency has its outer result
+    res = [r for r in ca.get_outer_results() if r is not None]
     nb_outer = np.array([r.nb_outer_iterations for r in res])
     t = ca.timings
     print(f"GPU: build {1e3 * t_build:.0f} ms, compute {1e3 * t_gpu:.0f} ms "

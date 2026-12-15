@@ -15,29 +15,39 @@ with ``redistribute_slack`` (what a trip takes out of the balance) and with
 Oracles: lightsim2grid's own batch classes on the same trips, and a one-off
 ``ac_pf`` on a fresh grid with the elements really deactivated.
 """
+from __future__ import annotations
+
 import warnings
+from collections.abc import Sequence
+from typing import Any, TypedDict
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
-from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
 import gpusim2grid._gpusim2grid as _cpp
+from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
+from gpusim2grid._typing import ComplexArray, IntArray, LSGrid
+
+from conftest import requires_gpu
 
 pytestmark = [requires_gpu,
               pytest.mark.skipif(not have_ls2g_bridge,
                                  reason="element trips need the lightsim2grid C++ bridge")]
 
-MAX_IT, TOL = 20, 1e-10
+MAX_IT: int = 20
+TOL: float = 1e-10
 # the GPU base case's tolerance: 1e-10 cannot be reached in FP32, which keeps the default
-GPU_TOL = {} if is_fp32 else {"tol_base": TOL}
+GPU_TOL: dict[str, Any] = {} if is_fp32 else {"tol_base": TOL}
 
 needs_outer = pytest.mark.skipif(not getattr(_cpp, "have_ls2g_outer_loops", False),
                                  reason="lightsim2grid without its outer loops")
 
 # (branches, shunts, loads, generators) per contingency, on pandapower's case14:
 # its shunt (bus 9), loads, and generators 1 and 2, each the only one regulating its bus
-TRIPS = [
+#: (branches, shunts, loads, generators[, branches opened at side 1, at side 2])
+Trip = tuple[tuple[int, ...], ...]
+
+TRIPS: list[Trip] = [
     ((), (0,), (), ()),
     ((), (), (3,), ()),
     ((), (), (), (1,)),
@@ -46,13 +56,13 @@ TRIPS = [
 ]
 
 
-def _make_grid(algo="NR_KLU"):
+def _make_grid(algo: str = "NR_KLU") -> tuple[LSGrid, ComplexArray]:
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        grid = init_from_pandapower(pn.case14())
+        grid: LSGrid = init_from_pandapower(pn.case14())
     grid.change_algorithm(algo)
     n_bus = grid.get_bus_vn_kv().shape[0]
     v0 = grid.dc_pf(np.ones(n_bus, dtype=complex), 1, 1e-6)
@@ -61,7 +71,7 @@ def _make_grid(algo="NR_KLU"):
     return grid, v_ref
 
 
-def _reference_V(trip):
+def _reference_V(trip: Trip) -> ComplexArray:
     grid, v_ref = _make_grid()
     branches, shunts, loads, gens = trip
     n_line = len(grid.get_lines())
@@ -82,8 +92,15 @@ def _reference_V(trip):
     return V
 
 
+class Case(TypedDict):
+    grid: LSGrid
+    v_ref: ComplexArray
+    n_bus: int
+    buses: IntArray
+
+
 @pytest.fixture(scope="module")
-def case():
+def case() -> Case:
     grid, v_ref = _make_grid()
     assert len(grid.get_shunts()) > 0
     return {"grid": grid, "v_ref": v_ref,
@@ -91,7 +108,7 @@ def case():
             "buses": np.asarray(grid.id_ac_solver_to_me(), dtype=int)}
 
 
-def _ls_rows(ls, trips):
+def _ls_rows(ls: Any, trips: Sequence[Sequence[Sequence[int]]]) -> ComplexArray:
     """lightsim2grid's voltages of `trips`, in their order (its rows follow
     my_contingencies())"""
     conts = ls.my_contingencies()
@@ -110,8 +127,9 @@ def test_ca_matches_one_off_powerflows_and_lightsim2grid(case, solver_atol, resi
     """Every trip of TRIPS converges, equals a one-off ac_pf on a grid with those elements
     deactivated and lightsim2grid's ContingencyAnalysisCPP, and moves the state by more
     than that tolerance (the comparison could not pass with the trip ignored)."""
-    from gpusim2grid import ContingencyAnalysisGPU
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
+    from gpusim2grid import ContingencyAnalysisGPU
 
     ca = ContingencyAnalysisGPU(case["grid"], nb_iter=10, **GPU_TOL)
     ca.add_contingencies(TRIPS)
@@ -167,13 +185,14 @@ def test_ca_redistribute_slack_matches_lightsim2grid(solver_atol):
     leaves that row's slack), which moves that row away from the analysis without the
     pre-pass; the second one (a shunt and a generator at 0 MW) loses nothing and stays put."""
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+    from lightsim2grid.network import init_from_pandapower
+
     from gpusim2grid import ContingencyAnalysisGPU
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net: Any = pn.case14()   # pandapowerNet: its tables read as attributes
         net.gen["slack"] = False
         net.gen.loc[[0, 1], "slack"] = True
         net.gen["slack_weight"] = 1.
@@ -218,6 +237,7 @@ def test_ca_outer_loops_match_lightsim2grid(solver_atol):
     """outer_loops=True: the rows run the grid's own loops on the edited system and match
     lightsim2grid's batch -- voltages, row statuses and outer iteration counts."""
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
 
     grid, v_ref = _make_grid("NROuter_KLU")
@@ -241,10 +261,11 @@ def test_ca_outer_loops_match_lightsim2grid(solver_atol):
     np.testing.assert_allclose(V, _ls_rows(ls, trips)[:, buses], rtol=0., atol=solver_atol)
     assert np.all(np.asarray(ca.get_row_status()) == 0)   # CONVERGED
     res, res_ls = ca.get_outer_results(), _ls_outer_rows(ls, trips)
-    assert [r.nb_outer_iterations for r in res] == [r.nb_outer_iterations for r in res_ls]
+    assert [r.nb_outer_iterations if r is not None else None for r in res] == \
+        [r.nb_outer_iterations for r in res_ls]
 
 
-def _ls_outer_rows(ls, trips):
+def _ls_outer_rows(ls: Any, trips: Sequence[Sequence[Sequence[int]]]) -> list[Any]:
     """lightsim2grid's outer results of `trips`, in their order (as _ls_rows)"""
     conts = ls.my_contingencies()
     row = {tuple(tuple(el) for el in c): k for k, c in enumerate(conts)}
@@ -256,11 +277,11 @@ def _ls_outer_rows(ls, trips):
 # branches opened at one end only (branch_ids_side1 / _side2): case14's line 3 at side 1 (it
 # has charging, which shows there), line 5 at side 2, a transformer at side 1 (no shunt
 # admittance: half-open or tripped is the same), and line 4 at both ends (a trip)
-ONE_SIDE_TRIPS = [((), (), (), (), (3,), ()), ((), (), (), (), (), (5,)),
+ONE_SIDE_TRIPS: list[Trip] = [((), (), (), (), (3,), ()), ((), (), (), (), (), (5,)),
                   ((), (), (), (), (15,), ()), ((), (), (), (), (4,), (4,))]
 
 
-def _reference_one_side(trip):
+def _reference_one_side(trip: Trip) -> ComplexArray:
     grid, v_ref = _make_grid()
     grid.set_synch_status_both_side(False)
     n_line = len(grid.get_lines())
@@ -283,6 +304,7 @@ def test_ca_one_side_trips_match_lightsim2grid(outer_loops, solver_atol):
     of the grid in a one-off ac_pf: line 3 differs from its trip, the transformer (no shunt
     admittance) is its trip. No current is reported at either end of an opened branch."""
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
 
     grid, v_ref = _make_grid("NROuter_KLU" if outer_loops else "NR_KLU")
@@ -335,8 +357,9 @@ def test_sweep_shunt_and_load_masks(case, solver_atol):
     """ScenarioSweepGPU's shunt and load masks (the load mask set before the injections, the
     shunt mask after a topology), one row each plus one combining both with a line trip:
     lightsim2grid's ScenarioSweepCPP on the same masks, and a one-off ac_pf for the shunt."""
-    from gpusim2grid import ScenarioSweepGPU
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
+    from gpusim2grid import ScenarioSweepGPU
 
     grid = case["grid"]
     n_rows, n_shunt, n_load = 3, len(grid.get_shunts()), len(grid.get_loads())
@@ -372,7 +395,7 @@ def test_sweep_shunt_and_load_masks(case, solver_atol):
     np.testing.assert_allclose(V[0], _reference_V(((), (0,), (), ()))[case["buses"]], atol=10 * solver_atol)
 
 
-def _grid_resistive_shunt(algo):
+def _grid_resistive_shunt(algo: str) -> tuple[LSGrid, ComplexArray]:
     """case14 with two slack participants (the external grid and generator 0) and its shunt
     given an active part: tripping it changes the active balance the pre-pass shares."""
     import pandapower.networks as pn
@@ -380,11 +403,11 @@ def _grid_resistive_shunt(algo):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net: Any = pn.case14()   # pandapowerNet: its tables read as attributes
         net.gen["slack"] = False
         net.gen.loc[0, "slack"] = True
         net.shunt["p_mw"] = 8.
-        grid = init_from_pandapower(net)
+        grid: LSGrid = init_from_pandapower(net)
     grid.change_algorithm(algo)
     v_ref = grid.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, TOL)
     assert v_ref.shape[0] > 0
@@ -396,8 +419,9 @@ def test_sweep_redistribute_slack_counts_a_tripped_shunt(outer_loops, solver_ato
     """ScenarioSweepGPU's redistribute_slack counts the active power of a shunt its row
     trips (lightsim2grid's term (e), not in the AC Sbus), as ContingencyAnalysisGPU does and
     as lightsim2grid's ScenarioSweep has it."""
-    from gpusim2grid import ScenarioSweepGPU, ContingencyAnalysisGPU
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
+    from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
 
     algo = "NROuter_KLU" if outer_loops else "NR_KLU"
     grid, v_ref = _grid_resistive_shunt(algo)
@@ -407,7 +431,7 @@ def test_sweep_redistribute_slack_counts_a_tripped_shunt(outer_loops, solver_ato
     load_p, load_q = grid.get_loads_res_full()[:2]
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=np.float64)
     rep = lambda a: np.repeat(np.asarray(a, dtype=np.float64)[None, :], n_rows, axis=0)   # noqa: E731
-    kw = dict(outer_loops=True, scheduling="continuous", nb_iter=30, init_from_n_powerflow=False,
+    kw: dict[str, Any] = dict(outer_loops=True, scheduling="continuous", nb_iter=30, init_from_n_powerflow=False,
               tol=TOL / grid.get_sn_mva(), ir_n_steps=1) if outer_loops else dict(nb_iter=10, **GPU_TOL)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -447,8 +471,9 @@ def test_batch_power_flow_statuses(case, solver_atol):
     ScenarioSweepCPP with the complementary masks; a tripped load's load_p gets no gradient,
     a connected one's gradient matches a central difference."""
     torch = pytest.importorskip("torch")
-    from gpusim2grid.differentiable import BatchPowerFlow
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
+    from gpusim2grid.differentiable import BatchPowerFlow
 
     grid = case["grid"]
     n_rows, n_shunt, n_load = 3, len(grid.get_shunts()), len(grid.get_loads())
@@ -483,7 +508,7 @@ def test_batch_power_flow_statuses(case, solver_atol):
                     load_status=torch.as_tensor(load_status, device="cuda"))
     h = 1e-2 if is_fp32 else 1e-4   # MW
 
-    def f(lp):
+    def f(lp: Any) -> float:
         with torch.no_grad():
             Vh = pf(load_p=lp, **statuses)
             return float((Vh.real.sum() + Vh.imag.sum()).item())

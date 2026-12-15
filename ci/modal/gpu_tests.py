@@ -112,7 +112,7 @@ def run_tests(pytest_args: str, tests: str = "tests/python") -> int:
 
 
 @app.local_entrypoint()
-def main(pytest_args: str = "", tests: str = "tests/python"):
+def main(pytest_args: str = "", tests: str = "tests/python") -> None:
     rc = run_tests.remote(pytest_args, tests)
     if rc != 0:
         sys.exit(rc)

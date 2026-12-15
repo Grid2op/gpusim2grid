@@ -13,14 +13,18 @@ Usage (from gpusim2grid/benchmarks/):
     python run_refactor_every_n_sweep.py --output results_refactor_n.csv
 """
 
+from __future__ import annotations
+
 import argparse
 import csv
 import re
 import subprocess
 import sys
-from pathlib import Path
 import time
+from pathlib import Path
+
 import gpusim2grid
+
 from _aux_sweep import DO_SLEEP_BETWEEN
 
 # ---------------------------------------------------------------------------
@@ -195,7 +199,7 @@ def extend_batch_sizes_for_gpu(base_sizes: list[int]) -> list[int]:
     return sizes
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Sweep runner for the direct_refactor_every_n strategy"
     )

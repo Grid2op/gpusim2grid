@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 __all__ = [
     "ViolationElementType",
     "LimitViolationType",
@@ -15,28 +17,61 @@ __all__ = [
 ]
 
 import operator
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .._gpusim2grid import (
     ContingencyAnalysisSession as _ContingencyAnalysisSession,
+)
+from .._gpusim2grid import (
     ContingencySolverType as _ContingencySolverType,
-    ReorderingAlg as _ReorderingAlg,
+)
+from .._gpusim2grid import (
     MatchingAlg as _MatchingAlg,
+)
+from .._gpusim2grid import (
     PivotEpsilonAlg as _PivotEpsilonAlg,
 )
+from .._gpusim2grid import (
+    ReorderingAlg as _ReorderingAlg,
+)
 
-from ._limit_violations import (ViolationElementType, LimitViolationType, ViolationCategory,
-                                violation_category, LimitViolation,
-                                LimitViolationsEngineMixin, LimitViolationsFacadeMixin)
-from ._physical_checks import PhysicalChecksEngineMixin, PhysicalChecksFacadeMixin
-from ._slack_redistribution import SlackRedistributionEngineMixin, SlackRedistributionFacadeMixin
+# the facade mixins are re-exported for gpu_facade (``X as X``: an explicit re-export)
+from ._limit_violations import (
+    LimitViolation,
+    LimitViolationsEngineMixin,
+    LimitViolationType,
+    ViolationCategory,
+    ViolationElementType,
+    violation_category,
+)
+from ._limit_violations import LimitViolationsFacadeMixin as LimitViolationsFacadeMixin
+from ._physical_checks import PhysicalChecksEngineMixin
+from ._physical_checks import PhysicalChecksFacadeMixin as PhysicalChecksFacadeMixin
 from ._reactive_limits import ReactiveLimitsStatus
-from ._scheduling import (RowStatus, OUTER_FAILURE_STATUSES, SchedulingEngineMixin, SchedulingFacadeMixin,
-                          outer_failure_rows)
+from ._scheduling import OUTER_FAILURE_STATUSES, RowStatus, SchedulingEngineMixin, outer_failure_rows
+from ._scheduling import SchedulingFacadeMixin as SchedulingFacadeMixin
+from ._slack_redistribution import SlackRedistributionEngineMixin
+from ._slack_redistribution import SlackRedistributionFacadeMixin as SlackRedistributionFacadeMixin
 
-def _normalize_device(device):
-    """Normalize a device specifier to an int for the C++ ctor.
+if TYPE_CHECKING:
+    from scipy.sparse import spmatrix
+    from typing_extensions import CapsuleType
+
+    from .._gpusim2grid import BatchTimings
+    from .._typing import BoolArray, ComplexArray, FloatArray, IntArray, NDArray
+    from ..enums import (
+        MatchingAlgorithmLike,
+        PivotEpsilonAlgorithmLike,
+        ReorderingAlgorithmLike,
+        SchedulingLike,
+        StrategyLike,
+    )
+
+def _normalize_device(device: object) -> int:
+    """Normalize a device specifier (``int | str | None``) to an int for the C++ ctor.
 
     None  → -1  (use current device)
     int   → itself
@@ -56,7 +91,7 @@ def _normalize_device(device):
         "Expected None, int, 'cuda', or 'cuda:N'.")
 
 
-_STRATEGY_MAP = {
+_STRATEGY_MAP: dict[str, _ContingencySolverType] = {
     'direct_refactor_every':    _ContingencySolverType.DirectRefactorEvery,
     'direct_base_case_factors': _ContingencySolverType.DirectBaseCaseFactors,
     'direct_iter0_only':        _ContingencySolverType.DirectIter0Only,
@@ -68,7 +103,7 @@ _STRATEGY_MAP = {
 # from here, same as _normalize_device) rather than duplicated per-module like
 # _STRATEGY_MAP above: CUDSS_CONFIG_REORDERING_ALG is a solver-wide concept,
 # not specific to the batch/contingency workload.
-_REORDERING_ALG_MAP = {
+_REORDERING_ALG_MAP: dict[str, _ReorderingAlg] = {
     'default':           _ReorderingAlg.Default,
     'btf_colamd':        _ReorderingAlg.BtfColamd,
     'colamd':            _ReorderingAlg.Colamd,
@@ -82,7 +117,7 @@ _REORDERING_ALG_MAP = {
 }
 
 
-def _resolve_reordering_alg(value):
+def _resolve_reordering_alg(value: object) -> _ReorderingAlg:
     """Accept either a string (mapped via _REORDERING_ALG_MAP) or a raw
     ReorderingAlg value."""
     if isinstance(value, _ReorderingAlg):
@@ -101,7 +136,7 @@ def _resolve_reordering_alg(value):
 # Shared with injection_sweep/__init__.py and acpf_nr/gpu_facade.py, same
 # rationale as _REORDERING_ALG_MAP above: CUDSS_CONFIG_MATCHING_ALG is also a
 # solver-wide concept, not specific to the batch/contingency workload.
-_MATCHING_ALG_MAP = {
+_MATCHING_ALG_MAP: dict[str, _MatchingAlg] = {
     'none':              _MatchingAlg.NoMatching,
     'max_diag_count':    _MatchingAlg.MaxDiagCount,
     'max_min_diag':      _MatchingAlg.MaxMinDiag,
@@ -112,7 +147,7 @@ _MATCHING_ALG_MAP = {
 }
 
 
-def _resolve_matching_alg(value):
+def _resolve_matching_alg(value: object) -> _MatchingAlg:
     """Accept either a string (mapped via _MATCHING_ALG_MAP) or a raw
     MatchingAlg value."""
     if isinstance(value, _MatchingAlg):
@@ -132,14 +167,14 @@ def _resolve_matching_alg(value):
 # rationale as _REORDERING_ALG_MAP/_MATCHING_ALG_MAP above:
 # CUDSS_CONFIG_PIVOT_EPSILON_ALG is also a solver-wide concept, not specific
 # to the batch/contingency workload.
-_PIVOT_EPSILON_ALG_MAP = {
+_PIVOT_EPSILON_ALG_MAP: dict[str, _PivotEpsilonAlg] = {
     'default': _PivotEpsilonAlg.Default,
     'scaled':  _PivotEpsilonAlg.Scaled,
     'static':  _PivotEpsilonAlg.Static,
 }
 
 
-def _resolve_pivot_epsilon_alg(value):
+def _resolve_pivot_epsilon_alg(value: object) -> _PivotEpsilonAlg:
     """Accept either a string (mapped via _PIVOT_EPSILON_ALG_MAP) or a raw
     PivotEpsilonAlg value."""
     if isinstance(value, _PivotEpsilonAlg):
@@ -156,7 +191,7 @@ def _resolve_pivot_epsilon_alg(value):
         f"{type(value).__name__}")
 
 
-def _check_ir_n_steps(value):
+def _check_ir_n_steps(value: int) -> int:
     """cuDSS ``CUDSS_CONFIG_IR_N_STEPS``: a non-negative int (0 = no refinement)."""
     if isinstance(value, bool):
         raise TypeError("ir_n_steps must be an int, got bool")
@@ -172,29 +207,32 @@ def _check_ir_n_steps(value):
 class DeviceBuffer:
     """Handle to GPU-resident data; transfers to host on demand via to_numpy()."""
 
-    def __init__(self, fetch_fn, shape, dtype):
-        self._fetch = fetch_fn
-        self._shape = shape
-        self._dtype = dtype
+    def __init__(self, fetch_fn: Callable[[], NDArray[Any]], shape: tuple[int, ...], dtype: str) -> None:
+        self._fetch: Callable[[], NDArray[Any]] = fetch_fn
+        self._shape: tuple[int, ...] = shape
+        self._dtype: str = dtype
 
-    def to_numpy(self):
+    def to_numpy(self) -> NDArray[Any]:
         """Copy data from device to host and return a numpy array."""
         return self._fetch()
 
     @property
-    def shape(self):
+    def shape(self) -> tuple[int, ...]:
         return self._shape
 
     @property
-    def dtype(self):
+    def dtype(self) -> str:
         return self._dtype
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"DeviceBuffer(shape={self._shape}, dtype={self._dtype!r})"
 
 
-class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionEngineMixin,
-                                 SchedulingEngineMixin, LimitViolationsEngineMixin):
+# imported by gpu_facade and the tests, never used here
+class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin[_ContingencyAnalysisSession],  # pyright: ignore[reportUnusedClass]
+                                 SlackRedistributionEngineMixin[_ContingencyAnalysisSession],
+                                 SchedulingEngineMixin[_ContingencyAnalysisSession],
+                                 LimitViolationsEngineMixin[_ContingencyAnalysisSession]):
     """Stateful GPU N-k contingency analysis solver.
 
     Parameters
@@ -314,13 +352,26 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         timings2 = solver.timings
     """
 
-    def __init__(self, Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq,
-                 batch_size=100, nb_iter=4, max_iter_base=10, tol_base=1e-6,
-                 device=None, handle_disconnected_grid=False, presolved_v=False,
-                 reordering_alg='default', matching_alg='none',
-                 pivot_epsilon_alg='default', ir_n_steps=0, debug_base_case=False,
-                 scaling_max_voltage_change=False, max_dVa=0.5, max_dVm=0.1,
-                 scheduling='chunked', nb_iter_per_round=1, tol=None):
+    _s: _ContingencyAnalysisSession
+    _max_iter_base: int
+    _tol_base: float
+    _strategy: StrategyLike
+    _reordering_alg: ReorderingAlgorithmLike | _ReorderingAlg
+    _matching_alg: MatchingAlgorithmLike | _MatchingAlg
+    _pivot_epsilon_alg: PivotEpsilonAlgorithmLike | _PivotEpsilonAlg
+
+    def __init__(self, Ybus: spmatrix, Vinit: ComplexArray, Sbus: ComplexArray,
+                 slack_ids: IntArray, slack_weights: FloatArray, pv: IntArray, pq: IntArray,
+                 batch_size: int = 100, nb_iter: int = 4, max_iter_base: int = 10, tol_base: float = 1e-6,
+                 device: int | str | None = None, handle_disconnected_grid: bool = False,
+                 presolved_v: bool = False,
+                 reordering_alg: ReorderingAlgorithmLike | _ReorderingAlg = 'default',
+                 matching_alg: MatchingAlgorithmLike | _MatchingAlg = 'none',
+                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | _PivotEpsilonAlg = 'default', ir_n_steps: int = 0,
+                 debug_base_case: bool = False,
+                 scaling_max_voltage_change: bool = False, max_dVa: float = 0.5, max_dVm: float = 0.1,
+                 scheduling: SchedulingLike = 'chunked', nb_iter_per_round: int = 1,
+                 tol: float | None = None) -> None:
         self._max_iter_base = int(max_iter_base)
         self._tol_base = float(tol_base)
         self._strategy = 'direct_refactor_every'
@@ -332,7 +383,9 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         # (consumed by run() -- see the reordering_alg/matching_alg/
         # pivot_epsilon_alg property setters below, which only ever affect
         # the latter, going forward).
-        self._s = _ContingencyAnalysisSession(
+        # the binding converts any numeric arrays (pybind11), its stub names the dtypes it converts to
+        session_cls: Any = _ContingencyAnalysisSession
+        self._s = session_cls(
             Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq,
             int(batch_size), int(nb_iter), self._max_iter_base, self._tol_base,
             _normalize_device(device), presolved_v=bool(presolved_v),
@@ -347,9 +400,12 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         self._init_scheduling(scheduling, nb_iter_per_round, tol)
 
     @classmethod
-    def _wrap_session(cls, session, max_iter_base=1, tol_base=1e-6,
-                      strategy='direct_refactor_every', reordering_alg='default',
-                      matching_alg='none', pivot_epsilon_alg='default'):
+    def _wrap_session(cls, session: _ContingencyAnalysisSession, max_iter_base: int = 1,
+                      tol_base: float = 1e-6, strategy: StrategyLike = 'direct_refactor_every',
+                      reordering_alg: ReorderingAlgorithmLike | _ReorderingAlg = 'default',
+                      matching_alg: MatchingAlgorithmLike | _MatchingAlg = 'none',
+                      pivot_epsilon_alg: PivotEpsilonAlgorithmLike | _PivotEpsilonAlg = 'default',
+                      ) -> _ContingencyAnalysisSolver:
         """Wrap an already-constructed C++ ContingencyAnalysisSession.
 
         Used by the zero-copy lightsim2grid bridge, which builds the session in
@@ -373,23 +429,23 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         return self
 
     @property
-    def batch_size(self):
+    def batch_size(self) -> int:
         return self._s.batch_size
 
     @batch_size.setter
-    def batch_size(self, value):
+    def batch_size(self, value: int) -> None:
         self._s.batch_size = int(value)
 
     @property
-    def nb_iter(self):
+    def nb_iter(self) -> int:
         return self._s.nb_iter
 
     @nb_iter.setter
-    def nb_iter(self, value):
+    def nb_iter(self, value: int) -> None:
         self._s.nb_iter = int(value)
 
     @property
-    def scaling_max_voltage_change(self):
+    def scaling_max_voltage_change(self) -> bool:
         """NR step-scaling (mirrors lightsim2grid's own
         MaxVoltageChangeScalingPolicy); bool, takes effect on the next run().
         Each batch slot gets its own alpha from its own max|dtheta|/max|dvm|.
@@ -397,36 +453,36 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         return self._s.scaling_max_voltage_change
 
     @scaling_max_voltage_change.setter
-    def scaling_max_voltage_change(self, value):
+    def scaling_max_voltage_change(self, value: bool) -> None:
         self._s.scaling_max_voltage_change = bool(value)
 
     @property
-    def max_dVa(self):
+    def max_dVa(self) -> float:
         """MaxVoltageChangeScalingPolicy max angle step (rad); only
         meaningful with scaling_max_voltage_change=True."""
         return self._s.max_dVa
 
     @max_dVa.setter
-    def max_dVa(self, value):
+    def max_dVa(self, value: float) -> None:
         self._s.max_dVa = float(value)
 
     @property
-    def max_dVm(self):
+    def max_dVm(self) -> float:
         """MaxVoltageChangeScalingPolicy max voltage-magnitude step (pu);
         only meaningful with scaling_max_voltage_change=True."""
         return self._s.max_dVm
 
     @max_dVm.setter
-    def max_dVm(self, value):
+    def max_dVm(self, value: float) -> None:
         self._s.max_dVm = float(value)
 
     @property
-    def strategy(self):
+    def strategy(self) -> StrategyLike:
         """Linear-solve strategy (str). Takes effect on the next run()."""
         return self._strategy
 
     @strategy.setter
-    def strategy(self, value):
+    def strategy(self, value: StrategyLike) -> None:
         if value not in _STRATEGY_MAP:
             raise ValueError(
                 f"Unknown strategy {value!r}. "
@@ -435,7 +491,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         self._s.strategy_type = _STRATEGY_MAP[value]
 
     @property
-    def reordering_alg(self):
+    def reordering_alg(self) -> ReorderingAlgorithmLike | _ReorderingAlg:
         """CUDSS_CONFIG_REORDERING_ALG choice (str or ReorderingAlg). Takes
         effect on the next run() (which always reruns cuDSS ANALYSIS).
         One of 'default' (default), 'btf_colamd', 'colamd', 'amd',
@@ -448,13 +504,13 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         return self._reordering_alg
 
     @reordering_alg.setter
-    def reordering_alg(self, value):
+    def reordering_alg(self, value: ReorderingAlgorithmLike | _ReorderingAlg) -> None:
         self._check_own_lu(reordering_alg=_resolve_reordering_alg(value))
         self._reordering_alg = value
         self._s.reordering_alg = _resolve_reordering_alg(value)
 
     @property
-    def matching_alg(self):
+    def matching_alg(self) -> MatchingAlgorithmLike | _MatchingAlg:
         """CUDSS_CONFIG_MATCHING_ALG choice (str or MatchingAlg). Takes effect
         on the next run() (which always reruns cuDSS ANALYSIS).
 
@@ -466,36 +522,36 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         return self._matching_alg
 
     @matching_alg.setter
-    def matching_alg(self, value):
+    def matching_alg(self, value: MatchingAlgorithmLike | _MatchingAlg) -> None:
         self._check_own_lu(matching_alg=_resolve_matching_alg(value))
         self._matching_alg = value
         self._s.matching_alg = _resolve_matching_alg(value)
 
     @property
-    def pivot_epsilon_alg(self):
+    def pivot_epsilon_alg(self) -> PivotEpsilonAlgorithmLike | _PivotEpsilonAlg:
         """CUDSS_CONFIG_PIVOT_EPSILON_ALG choice (str or PivotEpsilonAlg).
         Takes effect on the next run() (which always reruns cuDSS ANALYSIS).
         One of 'default' (default), 'scaled', 'static'."""
         return self._pivot_epsilon_alg
 
     @pivot_epsilon_alg.setter
-    def pivot_epsilon_alg(self, value):
+    def pivot_epsilon_alg(self, value: PivotEpsilonAlgorithmLike | _PivotEpsilonAlg) -> None:
         self._pivot_epsilon_alg = value
         self._s.pivot_epsilon_alg = _resolve_pivot_epsilon_alg(value)
 
     @property
-    def ir_n_steps(self):
+    def ir_n_steps(self) -> int:
         """cuDSS CUDSS_CONFIG_IR_N_STEPS: steps of iterative refinement per batch
         solve (int >= 0, 0 = none). Takes effect on the next run(); the base case
         keeps the construction value."""
         return self._s.ir_n_steps
 
     @ir_n_steps.setter
-    def ir_n_steps(self, value):
+    def ir_n_steps(self, value: int) -> None:
         self._s.ir_n_steps = _check_ir_n_steps(value)
 
     @property
-    def handle_disconnected_grid(self):
+    def handle_disconnected_grid(self) -> bool:
         """bool: solve the largest connected component of a split grid (masking the
         rest as NaN) instead of skipping the contingency. A voltage-control group
         whose controllers are all stranded releases the bus it regulates (their
@@ -506,46 +562,49 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         return self._s.handle_disconnected_grid
 
     @handle_disconnected_grid.setter
-    def handle_disconnected_grid(self, value):
+    def handle_disconnected_grid(self, value: bool) -> None:
         self._s.handle_disconnected_grid = bool(value)
 
     @property
-    def refactor_period(self):
+    def refactor_period(self) -> int:
         """Refactor period N for 'direct_refactor_every_n'. Takes effect on the next run()."""
         return self._s.refactor_period
 
     @refactor_period.setter
-    def refactor_period(self, value):
+    def refactor_period(self, value: int) -> None:
         self._s.refactor_period = int(value)
 
     @property
-    def max_iter_base(self):
+    def max_iter_base(self) -> int:
         return self._max_iter_base
 
     @max_iter_base.setter
-    def max_iter_base(self, value):
+    def max_iter_base(self, value: int) -> None:
         self._max_iter_base = int(value)
 
     @property
-    def tol_base(self):
+    def tol_base(self) -> float:
         return self._tol_base
 
     @tol_base.setter
-    def tol_base(self, value):
+    def tol_base(self, value: float) -> None:
         self._tol_base = float(value)
 
     @property
-    def used_batch_size(self):
+    def used_batch_size(self) -> int:
         return self._s.used_batch_size
     
-    def set_branch_data(self, branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
-                        bus_vn_kv, sn_mva):
+    def set_branch_data(self, branch_from: IntArray, branch_to: IntArray,
+                        yff_eff: ComplexArray, yft_eff: ComplexArray,
+                        ytf_eff: ComplexArray, ytt_eff: ComplexArray,
+                        bus_vn_kv: FloatArray, sn_mva: float) -> None:
         """Store π-model branch admittances.  Required before build_contingencies
         and compute_flows."""
-        self._s.set_branch_data(branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
+        session: Any = self._s   # converts any numeric arrays (pybind11)
+        session.set_branch_data(branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
                                 bus_vn_kv, sn_mva)
 
-    def build_contingencies(self, branch_ids_per_ctg):
+    def build_contingencies(self, branch_ids_per_ctg: Sequence[Sequence[int]]) -> None:
         """Build contingencies from a list-of-lists of branch indices.
 
         Each inner list is the set of branch IDs to trip in that contingency.
@@ -553,11 +612,16 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         """
         self._s.build_contingencies(branch_ids_per_ctg)
 
-    def build_contingencies_full(self, branch_ids_per_ctg, shunt_ids_per_ctg,
-                                 load_ids_per_ctg, gen_ids_per_ctg,
-                                 branch_ids_side1_per_ctg=(), branch_ids_side2_per_ctg=(),
-                                 sgen_ids_per_ctg=(), storage_ids_per_ctg=(),
-                                 svc_ids_per_ctg=(), hvdc_ids_per_ctg=()):
+    def build_contingencies_full(self, branch_ids_per_ctg: Sequence[Sequence[int]],
+                                 shunt_ids_per_ctg: Sequence[Sequence[int]],
+                                 load_ids_per_ctg: Sequence[Sequence[int]],
+                                 gen_ids_per_ctg: Sequence[Sequence[int]],
+                                 branch_ids_side1_per_ctg: Sequence[Sequence[int]] = (),
+                                 branch_ids_side2_per_ctg: Sequence[Sequence[int]] = (),
+                                 sgen_ids_per_ctg: Sequence[Sequence[int]] = (),
+                                 storage_ids_per_ctg: Sequence[Sequence[int]] = (),
+                                 svc_ids_per_ctg: Sequence[Sequence[int]] = (),
+                                 hvdc_ids_per_ctg: Sequence[Sequence[int]] = ()) -> None:
         """Build contingencies tripping branches, shunts, loads and generators
         together: aligned list-of-lists, one entry per contingency (see
         ContingencyAnalysisSession.build_contingencies_full). The last two (empty,
@@ -568,12 +632,12 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
                                          list(sgen_ids_per_ctg), list(storage_ids_per_ctg),
                                          list(svc_ids_per_ctg), list(hvdc_ids_per_ctg))
 
-    def get_batch_unsupported_reasons(self):
+    def get_batch_unsupported_reasons(self) -> list[str]:
         """list[str], per contingency: why the batch left it out (``""``: it did not).
         Such a row has NaN voltages and a ``BATCH_UNSUPPORTED`` violation."""
         return list(self._s.get_batch_unsupported_reasons())
 
-    def run(self):
+    def run(self) -> None:
         """Run all contingencies.  Fills V_results and residuals on device.
 
         Does not return timings — call solver.timings after compute_flows()
@@ -584,7 +648,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         self._s.run()
         self._record_run_options()
 
-    def compute_flows(self):
+    def compute_flows(self) -> None:
         """Compute branch flows for all contingencies from stored V_results.
 
         Tripped branches are zeroed device-side.
@@ -593,7 +657,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         self._s.compute_flows()
 
     @property
-    def compute_limit_violations(self):
+    def compute_limit_violations(self) -> bool:
         """bool: fused per-chunk voltage/current/divergence check (see
         set_limits()). Mirrors lightsim2grid's ContingencyAnalysis flag of the
         same name. Writes only a bounded compact buffer -- never the full
@@ -603,10 +667,12 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         return self._s.compute_limit_violations
 
     @compute_limit_violations.setter
-    def compute_limit_violations(self, value):
+    def compute_limit_violations(self, value: bool) -> None:
         self._s.compute_limit_violations = bool(value)   # C++ setter handles the clear-on-change
 
-    def set_limits(self, bus_vmin_kv, bus_vmax_kv, branch_limit_a1_ka, branch_limit_a2_ka, n_lines):
+    def set_limits(self, bus_vmin_kv: FloatArray, bus_vmax_kv: FloatArray,
+                   branch_limit_a1_ka: FloatArray, branch_limit_a2_ka: FloatArray,
+                   n_lines: int) -> None:
         """Configure per-bus voltage (kV) / per-branch current (kA) limits.
 
         NaN = not configured for that element (matches lightsim2grid's
@@ -614,10 +680,11 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         True. n_lines splits the lines-then-trafos branch ordering for
         LimitViolation.element_type/element_id de-concatenation.
         """
-        self._s.set_limits(bus_vmin_kv, bus_vmax_kv, branch_limit_a1_ka,
+        session: Any = self._s   # converts any numeric arrays (pybind11)
+        session.set_limits(bus_vmin_kv, bus_vmax_kv, branch_limit_a1_ka,
                            branch_limit_a2_ka, int(n_lines))
 
-    def get_violations(self, rows=None):
+    def get_violations(self, rows: Sequence[int] | IntArray | None = None) -> list[list[LimitViolation]]:
         """list[list[LimitViolation]]: one entry per contingency (row order
         matches build_contingencies()'s input list); with ``rows`` (row
         indices), one entry per listed row, in that order (only those built). A not-simulated
@@ -650,7 +717,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         stride = len(etype) // max(len(counts), 1)
         status = self._s.get_row_status()
         unsupported = self._s.get_batch_unsupported_reasons()
-        out = []
+        out: list[list[LimitViolation]] = []
         for c in (range(len(counts)) if rows is None else rows):
             c = int(c)
             cnt = int(counts[c])
@@ -679,7 +746,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
             ])
         return out
 
-    def get_violations_truncated(self):
+    def get_violations_truncated(self) -> BoolArray:
         """(n_contingencies,) bool ndarray: True where more than
         violation_capacity violations of one type were found for that
         contingency (only the most severe were kept -- raise violation_capacity
@@ -689,7 +756,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         out[outer_failure_rows(self._s, out.shape[0])] = False
         return out
 
-    def get_violation_counts(self):
+    def get_violation_counts(self) -> dict[str, IntArray]:
         """dict of (n_contingencies,) int ndarrays with keys 'low_voltage',
         'high_voltage', 'current': the TRUE, uncapped count of violations of
         each type per contingency, -1 for a not-simulated (disconnected /
@@ -704,7 +771,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
             raise RuntimeError(
                 "get_violation_counts() requires compute_limit_violations=True "
                 "(set solver.compute_limit_violations = True before run()).")
-        out = {
+        out: dict[str, IntArray] = {
             "low_voltage":  np.array(self._s.get_violation_count_low_voltage()),
             "high_voltage": np.array(self._s.get_violation_count_high_voltage()),
             "current":      np.array(self._s.get_violation_count_current()),
@@ -716,7 +783,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
             v[failed] = 0
         return out
 
-    def converged(self, tol=None):
+    def converged(self, tol: float | None = None) -> BoolArray:
         """(n_contingencies,) bool ndarray: residual <= tol (defaults to
         violation_tol), False on a row the outer loops gave up on
         (``OUTER_FAILURE_STATUSES``). Independent of compute_limit_violations -- residuals
@@ -729,37 +796,37 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         return out
 
     @property
-    def V_results(self):
+    def V_results(self) -> DeviceBuffer:
         """DeviceBuffer: (n_contingencies * n_bus,) complex voltages."""
         n_ctg = self._s.n_contingencies
         n_bus = self._s.n_bus
         return DeviceBuffer(self._s.get_V_results, (n_ctg * n_bus,), 'complex128')
 
     @property
-    def residuals(self):
+    def residuals(self) -> DeviceBuffer:
         """DeviceBuffer: (n_contingencies,) ‖F‖∞ residuals."""
         return DeviceBuffer(self._s.get_residuals, (self._s.n_contingencies,), 'float64')
 
     @property
-    def or_amps(self):
+    def or_amps(self) -> DeviceBuffer:
         """DeviceBuffer: (n_contingencies * n_branches,) origin terminal amps."""
         n_ctg = self._s.n_contingencies
         n_bra = self._s.n_branches
         return DeviceBuffer(self._s.get_or_amps, (n_ctg * n_bra,), 'float64')
 
     @property
-    def ex_amps(self):
+    def ex_amps(self) -> DeviceBuffer:
         """DeviceBuffer: (n_contingencies * n_branches,) extremity terminal amps."""
         n_ctg = self._s.n_contingencies
         n_bra = self._s.n_branches
         return DeviceBuffer(self._s.get_ex_amps, (n_ctg * n_bra,), 'float64')
 
     @property
-    def timings(self):
+    def timings(self) -> BatchTimings:
         """ContingencyTimings from the most recent run()."""
         return self._s.get_timings()
 
-    def v_base_dlpack(self):
+    def v_base_dlpack(self) -> CapsuleType:
         """Zero-copy DLPack capsule of base-case voltages, shape [n_bus].
 
         Pass to ``torch.from_dlpack()`` or ``jax.dlpack.from_dlpack()`` for a
@@ -770,7 +837,7 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         """
         return self._s.v_base_dlpack()
 
-    def v_results_dlpack(self):
+    def v_results_dlpack(self) -> CapsuleType:
         """Zero-copy DLPack capsule of batch voltages, shape [n_contingencies, n_bus].
 
         Requires ``run()`` to have been called.  The capsule aliases live GPU
@@ -783,5 +850,6 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
 # Not in __all__: documented separately as gpusim2grid.ContingencyAnalysisGPU /
 # gpusim2grid.optimize_reference_slack (see docs/api.rst) to avoid duplicate
 # autodoc entries for the same classes/functions.
-from .gpu_facade import ContingencyAnalysisGPU, optimize_reference_slack
 from ._strategies import ResultRows, StrategyCondition
+from .gpu_facade import ContingencyAnalysisGPU as ContingencyAnalysisGPU
+from .gpu_facade import optimize_reference_slack as optimize_reference_slack

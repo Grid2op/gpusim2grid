@@ -238,3 +238,4 @@ docs/lightsim2grid_requirements.md
 
 # type stubs of the compiled modules (tools/generate_stubs.sh)
 typings/
+src/gpusim2grid/_gpusim2grid.pyi

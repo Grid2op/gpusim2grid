@@ -14,17 +14,21 @@ Run:
     python examples/injection_sweep_scan.py case6515rte     # any pandapower case
     python examples/injection_sweep_scan.py case14 64 0.5 1.5  # + batch_size, scale range
 """
+from __future__ import annotations
+
 import sys
 
 import numpy as np
 
-from _common import load_case, print_batch_timings
 from gpusim2grid import InjectionSweepGPU
+
+from _common import load_case, print_batch_timings
 
 _RESIDUAL_CONVERGED = 1e-4
 
 
-def main(case="case14", batch_size=64, scale_lo=0.5, scale_hi=1.5, n_scenarios=200):
+def main(case: str = "case14", batch_size: int = 64, scale_lo: float = 0.5, scale_hi: float = 1.5,
+         n_scenarios: int = 200) -> None:
     print(f"Loading {case} and solving the base case on the CPU ...")
     d = load_case(case)
     grid = d["grid"]

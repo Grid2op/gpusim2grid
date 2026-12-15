@@ -40,17 +40,31 @@ import math
 import numbers
 import os
 import threading
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-ORIGINS = ("argument", "process_default", "env_var", "default")
+if TYPE_CHECKING:
+    from ._gpusim2grid import (
+        BatchTimings,
+        DiagnosticEntry,
+        DiagnosticsConfig,
+        LinearSolverApplied,
+        OptionRecord,
+        OwnLuConfig,
+        TailApplied,
+        TailConfig,
+    )
+    from .enums import LinearSolverKindLike, LinearSolverKindName
+
+ORIGINS: tuple[str, ...] = ("argument", "process_default", "env_var", "default")
 
 # Groups: what an option is for (docs/dev_notes/run_options.md, "Who needs which variable").
 # The report always lists the "solver", "tail" and "timing" options; it lists a "diagnostic"
 # or "check" option only when something set it. "build" variables are known (no "unknown
 # variable" warning) but never reported: they act at pip install / import time. The "tail"
 # options (the continuous tail, CudssTailOptions / OwnLuTailOptions) have no variable.
-GROUPS = ("solver", "tail", "timing", "diagnostic", "check", "build")
+GROUPS: tuple[str, ...] = ("solver", "tail", "timing", "diagnostic", "check", "build")
 
 
 # ------------------------------------------------- parsers of the check modes (the C++ rules)
@@ -64,8 +78,8 @@ def _cudss_flag(s: str) -> bool:
     return s not in ("", "0", "false", "False", "FALSE")
 
 
-_TRUE = ("1", "true", "yes", "on")
-_FALSE = ("0", "false", "no", "off")
+_TRUE: tuple[str, ...] = ("1", "true", "yes", "on")
+_FALSE: tuple[str, ...] = ("0", "false", "no", "off")
 
 
 def _strict_bool(s: str) -> bool:
@@ -81,9 +95,10 @@ def _strict_bool(s: str) -> bool:
 def _own_lu_env(field_name: str) -> Callable[[str], Any]:
     """The strict parser of an ``own_lu.<field>`` variable: its OwnLuOptions field's type,
     then the same range check as the argument (:func:`check_own_lu_options`)."""
-    def parse(s: str):
+    def parse(s: str) -> Any:
         kind = _OWN_LU_CHECKS[field_name][0]
         v = s.strip()
+        value: Any
         if kind == "bool":
             value = _strict_bool(v)
         elif kind == "choice":
@@ -99,7 +114,8 @@ def _own_lu_env(field_name: str) -> Callable[[str], Any]:
             except ValueError:
                 raise ValueError("expected a number") from None
         try:
-            check_own_lu_options(OwnLuOptions(**{field_name: value}))
+            given: dict[str, Any] = {field_name: value}
+            check_own_lu_options(OwnLuOptions(**given))
         except (TypeError, ValueError) as e:
             msg = str(e)   # "linear_solver_options.<field> must ...": keep what follows the field
             raise ValueError("must " + msg.split(" must ", 1)[1] if " must " in msg else msg) from None
@@ -114,7 +130,7 @@ def _pivot_eps_default() -> float:
 
 def _diag_env(field_name: str) -> Callable[[str], Any]:
     """The strict parser of a ``diag.<field>`` variable (its Diagnostics field's type)."""
-    def parse(s: str):
+    def parse(s: str) -> Any:
         kind = _DIAG_CHECKS[field_name][0]
         v = s.strip()
         if kind == "bool":
@@ -137,17 +153,18 @@ class OptionSpec:
     """One runtime option. ``default`` may be a callable (evaluated when a report is
     built: the pivot clamp depends on the build's precision)."""
     name: str
-    env: Optional[str]
+    env: str | None
     group: str
     default: Any
-    parse: Optional[Callable[[str], Any]] = None
+    parse: Callable[[str], Any] | None = None
     doc: str = ""
 
-    def default_value(self):
+    def default_value(self) -> Any:
         return self.default() if callable(self.default) else self.default
 
 
-def _spec(name, env, group, default, parse=None, doc=""):
+def _spec(name: str, env: str | None, group: str, default: Any,
+          parse: Callable[[str], Any] | None = None, doc: str = "") -> OptionSpec:
     return OptionSpec(name, env, group, default, parse, doc)
 
 
@@ -230,12 +247,12 @@ REGISTRY: tuple[OptionSpec, ...] = (
     _spec("build.skip_build_checks", "GPUSIM2GRID_SKIP_BUILD_CHECKS", "build", None),
 )
 
-_BY_NAME = {s.name: s for s in REGISTRY}
-_BY_ENV = {s.env: s for s in REGISTRY if s.env}
+_BY_NAME: dict[str, OptionSpec] = {s.name: s for s in REGISTRY}
+_BY_ENV: dict[str, OptionSpec] = {s.env: s for s in REGISTRY if s.env}
 
 # Variables that no longer do anything: what they printed is always in the diagnostics now.
 # Known (no "unknown variable" warning); the report says what replaced them.
-RETIRED_ENV = {
+RETIRED_ENV: dict[str, str] = {
     "GPUSIM2GRID_OWN_LU_STATS": "BatchedLu's launch widths are always in diagnostic_data() ('*/own_lu')",
     "GPUSIM2GRID_TOP_LU_STATS": "own LU top's launches are always in diagnostic_data() ('*/top_lu')",
     "GPUSIM2GRID_OWN_LU_LOWRANK_STATS": ("the low-rank counts are always in diagnostic_data() ('*/low_rank'); "
@@ -248,7 +265,7 @@ def spec(name: str) -> OptionSpec:
     return _BY_NAME[name]
 
 
-def known_env_names() -> set:
+def known_env_names() -> set[str]:
     """Every ``GPUSIM2GRID_*`` variable gpusim2grid knows (retired ones included)."""
     return set(_BY_ENV) | set(RETIRED_ENV)
 
@@ -294,30 +311,30 @@ class OwnLuOptions:
     - ``plan_cache`` (bool) [True]: the symbolic plans kept process-wide per pattern.
       ``GPUSIM2GRID_OWN_LU_PLAN_CACHE``.
     """
-    top: Optional[bool] = None
-    top_block: Optional[int] = None
-    top_block_large: Optional[int] = None
-    top_large_until: Optional[int] = None
-    top_fuse_until: Optional[int] = None
-    pdl: Optional[bool] = None
-    low_rank: Optional[bool] = None
-    low_rank_max_rows: Optional[int] = None
-    low_rank_max_rhs_rows: Optional[int] = None
-    low_rank_min_matrices: Optional[int] = None
-    low_rank_max_mb: Optional[float] = None
-    pivot_eps: Optional[float] = None
-    refine: Optional[str] = None
-    fuse: Optional[bool] = None
-    plan_cache: Optional[bool] = None
+    top: bool | None = None
+    top_block: int | None = None
+    top_block_large: int | None = None
+    top_large_until: int | None = None
+    top_fuse_until: int | None = None
+    pdl: bool | None = None
+    low_rank: bool | None = None
+    low_rank_max_rows: int | None = None
+    low_rank_max_rhs_rows: int | None = None
+    low_rank_min_matrices: int | None = None
+    low_rank_max_mb: float | None = None
+    pivot_eps: float | None = None
+    refine: str | None = None
+    fuse: bool | None = None
+    plan_cache: bool | None = None
 
-    def given(self) -> dict:
+    def given(self) -> dict[str, Any]:
         """The fields set here (not None)."""
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
                 if getattr(self, f.name) is not None}
 
 
 # field -> (kind, lower bound, upper bound); every field's registry name is "own_lu.<field>"
-_OWN_LU_CHECKS = {
+_OWN_LU_CHECKS: dict[str, tuple[Any, ...]] = {
     "top": ("bool",), "pdl": ("bool",), "low_rank": ("bool",), "fuse": ("bool",), "plan_cache": ("bool",),
     "top_block": ("int", 0, None), "top_block_large": ("int", 0, None), "top_large_until": ("int", 0, None),
     "top_fuse_until": ("int", 0, None), "low_rank_max_rows": ("int", 1, 16),
@@ -326,7 +343,7 @@ _OWN_LU_CHECKS = {
 }
 
 
-def coerce_own_lu_options(value) -> OwnLuOptions:
+def coerce_own_lu_options(value: OwnLuOptionsArg) -> OwnLuOptions:
     """None -> an empty OwnLuOptions; a dict -> OwnLuOptions(**dict); an OwnLuOptions is
     kept as it is (the same object: changing a field later takes effect). Checked."""
     if value is None:
@@ -337,7 +354,7 @@ def coerce_own_lu_options(value) -> OwnLuOptions:
             raise ValueError(f"unknown linear_solver_options {sorted(unknown)}; "
                              f"OwnLuOptions takes {[f.name for f in dataclasses.fields(OwnLuOptions)]}")
         value = OwnLuOptions(**value)
-    elif not isinstance(value, OwnLuOptions):
+    elif not isinstance(value, OwnLuOptions):  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped callers
         raise TypeError(f"linear_solver_options must be an OwnLuOptions, a dict or None, not {type(value).__name__}")
     check_own_lu_options(value)
     return value
@@ -355,8 +372,11 @@ def check_own_lu_options(opts: OwnLuOptions) -> None:
             if value not in ("clamped", "all"):
                 raise ValueError(f"{where} must be 'clamped' or 'all', not {value!r}")
         else:
-            ok = (isinstance(value, numbers.Integral) and not isinstance(value, bool)) if kind[0] == "int" \
-                else (isinstance(value, numbers.Real) and not isinstance(value, bool) and math.isfinite(value))
+            # (pyright: bool is a registered Integral at run time, not in typeshed)
+            ok = ((isinstance(value, numbers.Integral) and not isinstance(value, bool))  # pyright: ignore[reportUnnecessaryIsInstance]
+                  if kind[0] == "int"
+                  else (isinstance(value, numbers.Real) and not isinstance(value, bool)  # pyright: ignore[reportUnnecessaryIsInstance]
+                        and math.isfinite(value)))
             if not ok:
                 raise TypeError(f"{where} must be {'an int' if kind[0] == 'int' else 'a finite number'}, not {value!r}")
             lo, hi = kind[1], kind[2]
@@ -365,7 +385,7 @@ def check_own_lu_options(opts: OwnLuOptions) -> None:
                 raise ValueError(f"{where} must be {rng}, not {value!r}")
 
 
-def own_lu_arguments(opts: Optional[OwnLuOptions]) -> dict:
+def own_lu_arguments(opts: OwnLuOptions | None) -> dict[str, Any]:
     """{registry name: value} of the given fields: the report's "argument" origins."""
     if opts is None:
         return {}
@@ -396,20 +416,20 @@ class Diagnostics:
     - ``dump_j_max`` (int >= 0) [8]: J values dumped per solver (0: skeletons only).
       ``GPUSIM2GRID_DUMP_J_MAX``.
     """
-    count_pivots: Optional[bool] = None
-    profile: Optional[bool] = None
-    low_rank_check: Optional[bool] = None
-    dump_j: Optional[str] = None
-    dump_j_max: Optional[int] = None
+    count_pivots: bool | None = None
+    profile: bool | None = None
+    low_rank_check: bool | None = None
+    dump_j: str | None = None
+    dump_j_max: int | None = None
 
-    def given(self) -> dict:
+    def given(self) -> dict[str, Any]:
         """The fields set here (not None)."""
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
                 if getattr(self, f.name) is not None}
 
 
 # field -> (kind, lower bound); every field's registry name is "diag.<field>"
-_DIAG_CHECKS = {"count_pivots": ("bool",), "profile": ("bool",), "low_rank_check": ("bool",),
+_DIAG_CHECKS: dict[str, tuple[Any, ...]] = {"count_pivots": ("bool",), "profile": ("bool",), "low_rank_check": ("bool",),
                 "dump_j": ("path",), "dump_j_max": ("int", 0)}
 
 
@@ -425,13 +445,13 @@ def check_diagnostics(diag: Diagnostics) -> None:
             if not isinstance(value, (str, os.PathLike)):
                 raise TypeError(f"{where} must be a directory (str or path), not {value!r}")
         else:
-            if not isinstance(value, numbers.Integral) or isinstance(value, bool):
+            if not isinstance(value, numbers.Integral) or isinstance(value, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # bool is a registered Integral
                 raise TypeError(f"{where} must be an int, not {value!r}")
             if value < 0:
                 raise ValueError(f"{where} must be >= 0, not {value!r}")
 
 
-def coerce_diagnostics(value) -> Diagnostics:
+def coerce_diagnostics(value: DiagnosticsArg) -> Diagnostics:
     """None -> an empty Diagnostics; a dict -> Diagnostics(**dict); a Diagnostics is kept as
     it is (the same object: changing a field later takes effect). Checked."""
     if value is None:
@@ -442,25 +462,25 @@ def coerce_diagnostics(value) -> Diagnostics:
         if unknown:
             raise ValueError(f"unknown diagnostics {sorted(unknown)}; Diagnostics takes {names}")
         value = Diagnostics(**value)
-    elif not isinstance(value, Diagnostics):
+    elif not isinstance(value, Diagnostics):  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped callers
         raise TypeError(f"diagnostics must be a Diagnostics, a dict or None, not {type(value).__name__}")
     check_diagnostics(value)
     return value
 
 
-def diagnostics_arguments(diag: Optional[Diagnostics]) -> dict:
+def diagnostics_arguments(diag: Diagnostics | None) -> dict[str, Any]:
     """{registry name: value} of the given fields: the report's "argument" origins."""
     if diag is None:
         return {}
-    out = {}
+    out: dict[str, Any] = {}
     for k, v in diag.given().items():
         kind = _DIAG_CHECKS[k][0]
         out[f"diag.{k}"] = bool(v) if kind == "bool" else (os.fspath(v) if kind == "path" else int(v))
     return out
 
 
-def resolve_diagnostics_config(diag: Optional[Diagnostics], environ: Optional[Mapping[str, str]] = None,
-                               process_defaults: Optional[Mapping[str, Any]] = None):
+def resolve_diagnostics_config(diag: Diagnostics | None, environ: Mapping[str, str] | None = None,
+                               process_defaults: Mapping[str, Any] | None = None) -> DiagnosticsConfig:
     """The complete ``_gpusim2grid.DiagnosticsConfig`` a run hands its session: every field
     resolved, argument > process default > variable > default. ValueError on a malformed
     variable (naming it)."""
@@ -505,11 +525,11 @@ class CudssTailOptions:
 
     Only with ``strategy='direct_refactor_every'``. A moved row's result is its own up to
     rounding. :meth:`effective_options` shows what a run did (``applied``)."""
-    enabled: Optional[bool] = None
-    group_size: Optional[int] = None
-    nb_groups: Optional[int] = None
+    enabled: bool | None = None
+    group_size: int | None = None
+    nb_groups: int | None = None
 
-    def given(self) -> dict:
+    def given(self) -> dict[str, Any]:
         """The fields set here (not None)."""
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
                 if getattr(self, f.name) is not None}
@@ -538,25 +558,34 @@ class OwnLuTailOptions:
 
     Only with ``strategy='direct_refactor_every'``. A moved row's result is its own up to
     rounding. :meth:`effective_options` shows what a run did (``applied``)."""
-    enabled: Optional[bool] = None
-    decrease_start_free_slots: Optional[int] = None
-    decrease_step_size: Optional[int] = None
+    enabled: bool | None = None
+    decrease_start_free_slots: int | None = None
+    decrease_step_size: int | None = None
 
-    def given(self) -> dict:
+    def given(self) -> dict[str, Any]:
         """The fields set here (not None)."""
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
                 if getattr(self, f.name) is not None}
 
 
+_TailOptions = CudssTailOptions | OwnLuTailOptions
+
+#: what an argument taking each options class accepts: the class, a dict of its fields, None
+OwnLuOptionsArg = OwnLuOptions | Mapping[str, Any] | None
+DiagnosticsArg = Diagnostics | Mapping[str, Any] | None
+CudssTailArg = CudssTailOptions | Mapping[str, Any] | None
+OwnLuTailArg = OwnLuTailOptions | Mapping[str, Any] | None
+_TailT = TypeVar("_TailT", CudssTailOptions, OwnLuTailOptions)
+
 # class -> (argument name, registry prefix, {field: (kind, lower bound)})
-_TAIL_KINDS = {
+_TAIL_KINDS: dict[type[_TailOptions], tuple[str, dict[str, tuple[Any, ...]]]] = {
     CudssTailOptions: ("cudss_tail", {"enabled": ("bool",), "group_size": ("int", 1), "nb_groups": ("int", 0)}),
     OwnLuTailOptions: ("own_lu_tail", {"enabled": ("bool",), "decrease_start_free_slots": ("int", 1),
                                        "decrease_step_size": ("int", 1)}),
 }
 
 
-def check_tail_options(opts) -> None:
+def check_tail_options(opts: _TailOptions) -> None:
     """ValueError / TypeError naming the field when a given value is out of its range."""
     prefix, checks = _TAIL_KINDS[type(opts)]
     for name, value in opts.given().items():
@@ -566,13 +595,13 @@ def check_tail_options(opts) -> None:
             if not isinstance(value, (bool, numbers.Integral)) or value not in (0, 1):
                 raise TypeError(f"{where} must be a bool, not {value!r}")
         else:
-            if not isinstance(value, numbers.Integral) or isinstance(value, bool):
+            if not isinstance(value, numbers.Integral) or isinstance(value, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # bool is a registered Integral
                 raise TypeError(f"{where} must be an int, not {value!r}")
             if value < kind[1]:
                 raise ValueError(f"{where} must be >= {kind[1]}, not {value!r}")
 
 
-def _coerce_tail(cls, value):
+def _coerce_tail(cls: type[_TailT], value: _TailT | Mapping[str, Any] | None) -> _TailT:
     prefix, _ = _TAIL_KINDS[cls]
     if value is None:
         value = cls()
@@ -582,29 +611,29 @@ def _coerce_tail(cls, value):
         if unknown:
             raise ValueError(f"unknown {prefix} options {sorted(unknown)}; {cls.__name__} takes {names}")
         value = cls(**value)
-    elif not isinstance(value, cls):
+    elif not isinstance(value, cls):  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped callers
         raise TypeError(f"{prefix} must be a {cls.__name__}, a dict or None, not {type(value).__name__}")
     check_tail_options(value)
     return value
 
 
-def coerce_cudss_tail(value) -> CudssTailOptions:
+def coerce_cudss_tail(value: CudssTailArg) -> CudssTailOptions:
     """None -> an empty CudssTailOptions (every default); a dict -> CudssTailOptions(**dict);
     a CudssTailOptions is kept as it is (the same object: changing a field later takes
     effect). Checked."""
     return _coerce_tail(CudssTailOptions, value)
 
 
-def coerce_own_lu_tail(value) -> OwnLuTailOptions:
+def coerce_own_lu_tail(value: OwnLuTailArg) -> OwnLuTailOptions:
     """None -> an empty OwnLuTailOptions (every default); a dict -> OwnLuTailOptions(**dict);
     an OwnLuTailOptions is kept as it is. Checked."""
     return _coerce_tail(OwnLuTailOptions, value)
 
 
-def tail_arguments(*opts) -> dict:
+def tail_arguments(*opts: _TailOptions | None) -> dict[str, Any]:
     """{registry name: value} of the given fields of CudssTailOptions / OwnLuTailOptions
     (None skipped): the report's "argument" origins."""
-    out = {}
+    out: dict[str, Any] = {}
     for o in opts:
         if o is None:
             continue
@@ -614,8 +643,8 @@ def tail_arguments(*opts) -> dict:
     return out
 
 
-def resolve_tail_config(cudss_tail: Optional[CudssTailOptions], own_lu_tail: Optional[OwnLuTailOptions],
-                        process_defaults: Optional[Mapping[str, Any]] = None):
+def resolve_tail_config(cudss_tail: CudssTailOptions | None, own_lu_tail: OwnLuTailOptions | None,
+                        process_defaults: Mapping[str, Any] | None = None) -> TailConfig:
     """The complete ``_gpusim2grid.TailConfig`` a run hands its session: both solvers'
     settings, every field resolved (argument > process default > default; nb_groups None
     -> -1, the C++'s "floor((slots / 2) / group_size)")."""
@@ -623,7 +652,9 @@ def resolve_tail_config(cudss_tail: Optional[CudssTailOptions], own_lu_tail: Opt
     process_defaults = process_defaults or {}
     args = tail_arguments(cudss_tail, own_lu_tail)
     cfg = TailConfig()
-    for cls, part in ((CudssTailOptions, cfg.cudss), (OwnLuTailOptions, cfg.own_lu)):
+    parts: tuple[tuple[type[_TailOptions], Any], ...] = ((CudssTailOptions, cfg.cudss),
+                                                          (OwnLuTailOptions, cfg.own_lu))
+    for cls, part in parts:
         prefix, checks = _TAIL_KINDS[cls]
         for name, kind in checks.items():
             key = f"{prefix}.{name}"
@@ -637,21 +668,24 @@ def resolve_tail_config(cudss_tail: Optional[CudssTailOptions], own_lu_tail: Opt
 
 # ---------------------------------------------------------------------- process defaults
 _PD_LOCK = threading.Lock()
-_PD: dict = {}            # "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool,
+_PD: dict[str, Any] = {}          # "linear_solver" -> str, "linear_solver_options" -> OwnLuOptions, "async_timers" -> bool,
                           # "diagnostics" -> Diagnostics, "cudss_tail" -> CudssTailOptions,
                           # "own_lu_tail" -> OwnLuTailOptions
-_PD_KEYS = ("linear_solver", "linear_solver_options", "async_timers", "diagnostics", "cudss_tail", "own_lu_tail")
-_PD_DATACLASSES = (OwnLuOptions, Diagnostics, CudssTailOptions, OwnLuTailOptions)
-_LINEAR_SOLVERS = ("cudss", "own_lu")
+_PD_KEYS: tuple[str, ...] = ("linear_solver", "linear_solver_options", "async_timers", "diagnostics", "cudss_tail", "own_lu_tail")
+_PD_DATACLASSES: tuple[type, ...] = (OwnLuOptions, Diagnostics, CudssTailOptions, OwnLuTailOptions)
+_LINEAR_SOLVERS: tuple[LinearSolverKindName, ...] = ("cudss", "own_lu")
 
 
-def _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics=None, cudss_tail=None,
-              own_lu_tail=None):
+def _check_pd(linear_solver: LinearSolverKindLike | None, linear_solver_options: OwnLuOptionsArg,
+              async_timers: bool | None, diagnostics: DiagnosticsArg = None,
+              cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
+              ) -> tuple[OwnLuOptions | None, Diagnostics | None, CudssTailOptions | None,
+                         OwnLuTailOptions | None]:
     """The checked copies (OwnLuOptions, Diagnostics, CudssTailOptions, OwnLuTailOptions) of
     what set_default_options was given."""
     if linear_solver is not None and linear_solver not in _LINEAR_SOLVERS:
         raise ValueError(f"linear_solver must be one of {list(_LINEAR_SOLVERS)}, not {linear_solver!r}")
-    if async_timers is not None and not (isinstance(async_timers, (bool, numbers.Integral))
+    if async_timers is not None and not (isinstance(async_timers, (bool, numbers.Integral))  # pyright: ignore[reportUnnecessaryIsInstance]  # untyped callers
                                          and async_timers in (0, 1)):
         raise TypeError(f"async_timers must be a bool, not {async_timers!r}")
     own = None if linear_solver_options is None else dataclasses.replace(coerce_own_lu_options(linear_solver_options))
@@ -661,8 +695,9 @@ def _check_pd(linear_solver, linear_solver_options, async_timers, diagnostics=No
     return own, diag, ct, ot
 
 
-def set_default_options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None,
-                        cudss_tail=None, own_lu_tail=None):
+def set_default_options(*, linear_solver: LinearSolverKindLike | None = None, linear_solver_options: OwnLuOptionsArg = None,
+                        async_timers: bool | None = None, diagnostics: DiagnosticsArg = None,
+                        cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None) -> None:
     """Process-wide defaults of the run options, for every batch facade of this process
     (``ContingencyAnalysisGPU``, ``InjectionSweepGPU``, ``ScenarioSweepGPU``,
     ``BatchPowerFlow``) whose own argument leaves the option unset. They win over the
@@ -703,7 +738,7 @@ def set_default_options(*, linear_solver=None, linear_solver_options=None, async
             _PD["own_lu_tail"] = dataclasses.replace(_PD.get("own_lu_tail") or OwnLuTailOptions(), **ot.given())
 
 
-def get_default_options() -> dict:
+def get_default_options() -> dict[str, Any]:
     """The process defaults that are set (and nothing else), as given to
     :func:`set_default_options` (``linear_solver_options``, ``diagnostics`` and the tails
     copies)."""
@@ -715,7 +750,7 @@ def get_default_options() -> dict:
     return out
 
 
-def reset_default_options(*names):
+def reset_default_options(*names: str) -> None:
     """Remove the named process defaults (``'linear_solver'``, ``'linear_solver_options'``,
     ``'async_timers'``, ``'diagnostics'``, ``'cudss_tail'``, ``'own_lu_tail'``), or all of
     them when none is named."""
@@ -728,8 +763,9 @@ def reset_default_options(*names):
 
 
 @contextlib.contextmanager
-def options(*, linear_solver=None, linear_solver_options=None, async_timers=None, diagnostics=None,
-            cudss_tail=None, own_lu_tail=None):
+def options(*, linear_solver: LinearSolverKindLike | None = None, linear_solver_options: OwnLuOptionsArg = None,
+            async_timers: bool | None = None, diagnostics: DiagnosticsArg = None,
+            cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None) -> Generator[None, None, None]:
     """``with gpusim2grid.options(...):`` -- :func:`set_default_options` for the block only:
     the defaults as they were are restored on exit, an exception included. Process-wide
     (not per thread)."""
@@ -748,10 +784,10 @@ def options(*, linear_solver=None, linear_solver_options=None, async_timers=None
             _PD.update(saved)
 
 
-def process_default_values() -> dict:
+def process_default_values() -> dict[str, Any]:
     """The process defaults as {registry name: value} (what :func:`resolve` takes)."""
     with _PD_LOCK:
-        out = {}
+        out: dict[str, Any] = {}
         if "linear_solver" in _PD:
             out["linear_solver"] = _PD["linear_solver"]
         if "async_timers" in _PD:
@@ -770,7 +806,7 @@ def process_default_values() -> dict:
 class Resolved:
     value: Any
     origin: str
-    overridden: list = field(default_factory=list)
+    overridden: list[str] = field(default_factory=list[str])
 
 
 def resolve(name: str, environ: Mapping[str, str], argument: Any = None,
@@ -779,7 +815,7 @@ def resolve(name: str, environ: Mapping[str, str], argument: Any = None,
     environment variable and built-in default that is set (None = not set). The lower
     origins that were set too are listed in ``overridden``."""
     s = _BY_NAME[name]
-    candidates = []
+    candidates: list[tuple[str, Any, str | None]] = []
     if argument is not None:
         candidates.append(("argument", argument, None))
     if process_default is not None:
@@ -805,8 +841,8 @@ def resolve(name: str, environ: Mapping[str, str], argument: Any = None,
     return Resolved(value, origin, overridden)
 
 
-def resolve_own_lu_config(opts: Optional[OwnLuOptions], environ: Optional[Mapping[str, str]] = None,
-                          process_defaults: Optional[Mapping[str, Any]] = None):
+def resolve_own_lu_config(opts: OwnLuOptions | None, environ: Mapping[str, str] | None = None,
+                          process_defaults: Mapping[str, Any] | None = None) -> OwnLuConfig:
     """The complete ``_gpusim2grid.OwnLuConfig`` a run hands its session: every field
     resolved, argument > process default > variable > default. ValueError on a malformed
     variable (naming it) or an out-of-range value."""
@@ -831,7 +867,7 @@ def resolve_own_lu_config(opts: Optional[OwnLuOptions], environ: Optional[Mappin
 
 
 # ------------------------------------------------------------------------------- report
-def _fmt(v) -> str:
+def _fmt(v: Any) -> str:
     if isinstance(v, bool):
         return str(v)
     if isinstance(v, float):
@@ -852,9 +888,9 @@ class OptionEntry:
     env_name: str = ""
     applied: str = "-"
     note: str = ""
-    overridden: list = field(default_factory=list)
+    overridden: list[str] = field(default_factory=list[str])
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {"name": self.name, "value": self.value, "origin": self.origin,
                 "env_name": self.env_name, "applied": self.applied, "note": self.note,
                 "overridden": list(self.overridden)}
@@ -868,9 +904,9 @@ class OptionsReport:
     table; ``report["own_lu.top"]`` an entry; :meth:`to_list` plain dicts (what
     ``timings.to_dict()["options"]`` holds)."""
 
-    def __init__(self, entries, warnings=()):
-        self.entries = list(entries)
-        self.warnings = list(warnings)
+    def __init__(self, entries: Iterable[OptionEntry], warnings: Iterable[str] = ()) -> None:
+        self.entries: list[OptionEntry] = list(entries)
+        self.warnings: list[str] = list(warnings)
 
     def __getitem__(self, name: str) -> OptionEntry:
         for e in self.entries:
@@ -881,20 +917,20 @@ class OptionsReport:
     def __contains__(self, name: str) -> bool:
         return any(e.name == name for e in self.entries)
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[OptionEntry]:
         return iter(self.entries)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.entries)
 
-    def to_list(self) -> list:
+    def to_list(self) -> list[dict[str, Any]]:
         return [e.to_dict() for e in self.entries]
 
-    def to_records(self):
+    def to_records(self) -> list[OptionRecord]:
         """The entries as ``_gpusim2grid.OptionRecord`` (what the session stores in its
         timings)."""
         from ._gpusim2grid import OptionRecord
-        out = []
+        out: list[OptionRecord] = []
         for e in self.entries:
             r = OptionRecord()
             r.name, r.value, r.origin, r.env_name = e.name, e.value, e.origin, e.env_name
@@ -903,7 +939,7 @@ class OptionsReport:
         return out
 
     @classmethod
-    def from_timings(cls, timings) -> "OptionsReport":
+    def from_timings(cls, timings: BatchTimings) -> OptionsReport:
         """The report a run stored in its ``BatchTimings``."""
         entries = [OptionEntry(r.name, r.value, r.origin, r.env_name, r.applied, r.note,
                                list(r.overridden)) for r in timings.options]
@@ -911,7 +947,7 @@ class OptionsReport:
 
     def __str__(self) -> str:
         head = ("option", "value", "origin", "applied", "note")
-        rows = []
+        rows: list[tuple[str, str, str, str, str]] = []
         for e in self.entries:
             note = e.note
             if e.overridden:
@@ -919,7 +955,9 @@ class OptionsReport:
             rows.append((e.name, e.value, e.origin, e.applied, note))
         widths = [max(len(head[i]), *(len(r[i]) for r in rows)) if rows else len(head[i])
                   for i in range(4)]
-        fmt = lambda r: "  ".join(c.ljust(w) for c, w in zip(r[:4], widths)) + "  " + r[4]
+        def fmt(r: tuple[str, ...]) -> str:
+            return "  ".join(c.ljust(w) for c, w in zip(r[:4], widths)) + "  " + r[4]
+
         lines = [fmt(head).rstrip()] + [fmt(r).rstrip() for r in rows]
         if self.warnings:
             lines.append("warnings:")
@@ -944,67 +982,67 @@ class DiagnosticsReport:
     :meth:`to_dict` ``{source: {name: value}}``; :meth:`to_list` plain dicts (what
     ``timings.to_dict()["diagnostics"]`` holds); ``str()`` a table."""
 
-    def __init__(self, entries=()):
-        self.entries = [e if isinstance(e, dict) else
+    def __init__(self, entries: Iterable[dict[str, Any] | DiagnosticEntry] = ()) -> None:
+        self.entries: list[dict[str, Any]] = [e if isinstance(e, dict) else
                         {"source": e.source, "name": e.name, "value": e.value, "count": e.count, "unit": e.unit}
                         for e in entries]
 
     @classmethod
-    def from_timings(cls, timings) -> "DiagnosticsReport":
+    def from_timings(cls, timings: BatchTimings) -> DiagnosticsReport:
         """The diagnostics a run stored in its ``BatchTimings``."""
         return cls(timings.diagnostics)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: tuple[str, str]) -> Any:
         source, name = key
         for e in self.entries:
             if e["source"] == source and e["name"] == name:
                 return e["value"]
         raise KeyError(key)
 
-    def get(self, source: str, name: str, default=None):
+    def get(self, source: str, name: str, default: Any = None) -> Any:
         try:
             return self[source, name]
         except KeyError:
             return default
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: tuple[str, str]) -> bool:
         return self.get(*key, default=None) is not None
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[dict[str, Any]]:
         return iter(self.entries)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.entries)
 
-    def sources(self) -> list:
+    def sources(self) -> list[str]:
         """The sources present, in order."""
-        out = []
+        out: list[str] = []
         for e in self.entries:
             if e["source"] not in out:
                 out.append(e["source"])
         return out
 
-    def select(self, source: str) -> "DiagnosticsReport":
+    def select(self, source: str) -> DiagnosticsReport:
         """The entries of one source, or of every source under it (``'forward'``)."""
         return DiagnosticsReport([e for e in self.entries
                                   if e["source"] == source or e["source"].startswith(source + "/")])
 
-    def to_dict(self) -> dict:
-        out: dict = {}
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
         for e in self.entries:
             out.setdefault(e["source"], {})[e["name"]] = e["value"]
         return out
 
-    def to_list(self) -> list:
+    def to_list(self) -> list[dict[str, Any]]:
         return [dict(e) for e in self.entries]
 
     def __str__(self) -> str:
         if not self.entries:
             return "(no diagnostics)"
-        lines = []
+        lines: list[str] = []
         for src in self.sources():
             lines.append(src)
-            rows = []
+            rows: list[tuple[str, str, str]] = []
             for e in self.entries:
                 if e["source"] != src:
                     continue
@@ -1030,15 +1068,15 @@ class DiagnosticsReport:
 class RunContext:
     """What a report needs to know of the session besides the options themselves."""
     linear_solver: Resolved
-    applied: Any = None             # _gpusim2grid.LinearSolverApplied, or None
-    reordering_alg: Optional[str] = None   # the ReorderingAlg enum's name
-    arguments: Mapping[str, Any] = field(default_factory=dict)
-    process_defaults: Mapping[str, Any] = field(default_factory=dict)
-    async_timers: Optional[bool] = None    # what the timers run with (get_async_timers), None: unknown
-    tail_applied: Any = None        # _gpusim2grid.TailApplied, or None
+    applied: LinearSolverApplied | None = None
+    reordering_alg: str | None = None   # the ReorderingAlg enum's name
+    arguments: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    process_defaults: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    async_timers: bool | None = None    # what the timers run with (get_async_timers), None: unknown
+    tail_applied: TailApplied | None = None
 
 
-def _applied_text(name: str, ap) -> tuple[str, str]:
+def _applied_text(name: str, ap: LinearSolverApplied) -> tuple[str, str]:
     """(applied, note) of one solver option, from LinearSolverApplied."""
     if name == "linear_solver":
         return ap.solver, ""
@@ -1083,7 +1121,7 @@ def _applied_text(name: str, ap) -> tuple[str, str]:
     return "-", ""
 
 
-def _tail_applied_text(name: str, ta) -> tuple[str, str]:
+def _tail_applied_text(name: str, ta: TailApplied) -> tuple[str, str]:
     """(applied, note) of one tail option, from TailApplied (valid)."""
     prefix = name.split(".", 1)[0]
     mine = "cudss" if prefix == "cudss_tail" else "own_lu"
@@ -1102,7 +1140,7 @@ def _tail_applied_text(name: str, ta) -> tuple[str, str]:
     return _fmt(int(getattr(ta, field_name))), ""
 
 
-def _no_effect(name: str, values: Mapping[str, Any], ctx: RunContext) -> Optional[str]:
+def _no_effect(name: str, values: Mapping[str, Any], ctx: RunContext) -> str | None:
     """Why a set option has no effect on this run (None: it may have one). Only for the
     dependencies the report can see."""
     own = values.get("linear_solver") == "own_lu"
@@ -1132,7 +1170,7 @@ def _no_effect(name: str, values: Mapping[str, Any], ctx: RunContext) -> Optiona
     return None
 
 
-def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -> OptionsReport:
+def build_report(ctx: RunContext, environ: Mapping[str, str] | None = None) -> OptionsReport:
     """The report of a run (or of the next one, ``ctx.applied`` None or not valid)."""
     environ = os.environ if environ is None else environ
     resolved: dict[str, Resolved] = {"linear_solver": ctx.linear_solver}
@@ -1150,7 +1188,8 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
     ap = ctx.applied if (ctx.applied is not None and getattr(ctx.applied, "valid", False)) else None
     ta = ctx.tail_applied if (ctx.tail_applied is not None and getattr(ctx.tail_applied, "valid", False)) else None
 
-    entries, warnings = [], []
+    entries: list[OptionEntry] = []
+    warnings: list[str] = []
     for s in REGISTRY:
         if s.group == "build":
             continue
@@ -1199,7 +1238,7 @@ def build_report(ctx: RunContext, environ: Optional[Mapping[str, str]] = None) -
                 elif r.origin == "argument" and s.group == "tail":
                     warnings.append(f"{s.name} is given but has no effect: {why}")
         if r.origin == "env_var" and not e.note:
-            e.note = f"{s.env}={environ[s.env]}"
+            e.note = f"{s.env}={environ[cast(str, s.env)]}"   # origin env_var: s.env is set
         for o in r.overridden:
             if o.startswith("env_var ") and "(malformed, ignored" in o:
                 warnings.append(f"{o[len('env_var '):]}: overridden by the {r.origin.replace('_', ' ')}")

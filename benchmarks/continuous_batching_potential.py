@@ -18,6 +18,8 @@ the queue) and compares the batch iterations it would run with chunk mode's
 scheduling overhead: an upper bound of the gain.
 """
 
+from __future__ import annotations
+
 import argparse
 import math
 import time
@@ -25,12 +27,14 @@ import time
 import numpy as np
 
 from gpusim2grid import ContingencyAnalysisGPU, warmup
+from gpusim2grid._typing import BoolArray, IntArray
 from gpusim2grid.compilation_options import is_fp32
+
 from _grid_setup import load_grid
 
 
-def get_parser():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def get_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--grid_name", default="case300",
                         help="grid2op env name or pandapower network name (default: case300)")
     parser.add_argument("--batch_size", type=int, default=512,
@@ -50,12 +54,14 @@ def get_parser():
     return parser
 
 
-def needed_iterations(ca, batch_size, nb_iter_max, tol):
+def needed_iterations(ca: ContingencyAnalysisGPU, batch_size: int, nb_iter_max: int,
+                      tol: float) -> tuple[IntArray, dict[int, float], int]:
     """(n_rows,) first nb_iter with residual < tol; nb_iter_max + 1 if none,
     -1 for a row the pre-check dropped (never simulated). Also the wall time
     of each chunk-mode run."""
-    need = None
-    wall = {}
+    need: IntArray | None = None
+    not_sim: BoolArray | None = None
+    wall: dict[int, float] = {}
     for nb in range(1, nb_iter_max + 1):
         ca.solver.nb_iter = nb
         t0 = time.perf_counter()
@@ -68,18 +74,20 @@ def needed_iterations(ca, batch_size, nb_iter_max, tol):
             not_sim = ~np.isfinite(res)
         hit = (need == nb_iter_max + 1) & np.isfinite(res) & (res < tol)
         need[hit] = nb
+    if need is None or not_sim is None:
+        raise ValueError(f"nb_iter_max must be >= 1, got {nb_iter_max}")
     need[not_sim] = -1
     return need, wall, ca.solver.used_batch_size
 
 
-def replay_continuous(need, S, k, budget):
+def replay_continuous(need: IntArray, S: int, k: int, budget: int) -> tuple[int, float]:
     """Rounds the continuous scheduler would run on the measured needs."""
     queue = [int(n) for n in need if n >= 0]
     n_rows = len(queue)
     if n_rows == 0:
         return 0, 0.0
     S = max(1, min(S, n_rows))
-    slots = [None] * S          # [needed, iterations done]
+    slots: list[list[int] | None] = [None] * S          # [needed, iterations done]
     q = 0
     rounds = useful = 0
     for s in range(S):
@@ -102,7 +110,7 @@ def replay_continuous(need, S, k, budget):
     return rounds, occupancy
 
 
-def main(args):
+def main(args: argparse.Namespace) -> None:
     tol = args.tol if args.tol is not None else (1e-4 if is_fp32 else 1e-8)
     grid, _, _, n_sub, _, _ = load_grid(args.grid_name)
     n_lines = len(grid.get_lines())

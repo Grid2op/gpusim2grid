@@ -16,15 +16,22 @@ opened at one end only (complements test_contingency_injections.py):
 Oracles: lightsim2grid's ContingencyAnalysisCPP / ScenarioSweepCPP on the same
 trips, and one-off ``ac_pf`` on a grid with the elements really deactivated.
 """
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+from gpusim2grid._typing import ComplexArray, IntArray, LSGrid
 
-from test_contingency_injections import GPU_TOL, MAX_IT, TOL, _make_grid, _ls_rows
+from conftest import requires_gpu
+from test_contingency_injections import GPU_TOL, MAX_IT, TOL, Trip, _ls_rows, _make_grid
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU
 
 pytestmark = [requires_gpu,
               pytest.mark.skipif(not have_ls2g_bridge,
@@ -32,17 +39,20 @@ pytestmark = [requires_gpu,
 
 # case14 (pandapower, 0-based buses): bus 7 is fed by transformer 3 (branch 18) only and
 # carries generator 3; bus 11 is fed by line 8 (5-11) and line 13 (11-12) and carries load 8
-N_LINE = 15
-LEAF_TRAFO, LEAF_TRAFO_BUS = N_LINE + 3, 7
-BUS11_LINES, BUS11, BUS11_LOAD = (8, 13), 11, 8
+N_LINE: int = 15
+LEAF_TRAFO: int = N_LINE + 3
+LEAF_TRAFO_BUS: int = 7
+BUS11_LINES: tuple[int, int] = (8, 13)
+BUS11: int = 11
+BUS11_LOAD: int = 8
 
 
-def _solver_pos(buses, grid_bus):
+def _solver_pos(buses: IntArray, grid_bus: int) -> int:
     """position, in solver order, of grid bus `grid_bus`"""
     return int(np.flatnonzero(buses == grid_bus)[0])
 
 
-def _reference_full(trip):
+def _reference_full(trip: Trip) -> ComplexArray:
     """one-off ac_pf of case14 with (branches, shunts, loads, gens, side1, side2)
     really deactivated (every bus stays connected)"""
     grid, v_ref = _make_grid()
@@ -72,7 +82,7 @@ def _reference_full(trip):
 
 
 # ------------------------------------------------------------------- 1. regulating shunt
-def _regulating_shunt_grid():
+def _regulating_shunt_grid() -> tuple[LSGrid, list[int], list[str]]:
     """lightsim2grid's own ShuntVoltageControl test grid: pypowsybl's IEEE 14 with two
     linear shunts regulating bus B9 (as test_outer_model_cpu's _shunt_grid), solved
     with NROuter_KLU"""
@@ -80,11 +90,11 @@ def _regulating_shunt_grid():
     from test_outer_model_cpu import _ls2g_tests_dir
     _ls2g_tests_dir()
     try:
-        import test_shunt_voltage_control as S
+        import test_shunt_voltage_control as S  # pyright: ignore[reportMissingImports]  # lightsim2grid's tests, when shipped
     except ImportError:
         pytest.skip("lightsim2grid's test_shunt_voltage_control is not shipped")
     from lightsim2grid.algorithm import ShuntVoltageControl
-    grid = S._grid(S._net("B9", 12.8, (3, 1)))
+    grid: LSGrid = S._grid(S._net("B9", 12.8, (3, 1)))
     grid.clear_outer_loops()
     grid.add_outer_loop(ShuntVoltageControl())
     grid.change_algorithm("NROuter_KLU")
@@ -94,7 +104,7 @@ def _regulating_shunt_grid():
     return grid, [names.index(n) for n in S.SHUNTS], names
 
 
-def _outer_ca(grid):
+def _outer_ca(grid: LSGrid) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -135,8 +145,9 @@ def test_batch_power_flow_load_shunt_gen_status_together(solver_atol):
     of a weighted |V|^2 loss equals central differences on three entries (rows with a
     generator trip included); a tripped load gets a zero gradient."""
     torch = pytest.importorskip("torch")
-    from gpusim2grid.differentiable import BatchPowerFlow
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
+    from gpusim2grid.differentiable import BatchPowerFlow
 
     grid, v_ref = _make_grid()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -166,7 +177,7 @@ def test_batch_power_flow_load_shunt_gen_status_together(solver_atol):
     load_p0 = np.asarray(grid.get_loads_res_full()[0], dtype=np.float64)
     w = torch.linspace(0.5, 1.5, pf.n_bus, dtype=torch.float64, device="cuda")
 
-    def loss(lp):
+    def loss(lp: Any) -> tuple[Any, Any]:
         V = pf(load_p=lp, **st)
         return V, ((V.abs() ** 2) * w).sum()
 
@@ -195,8 +206,9 @@ def test_sweep_load_shunt_trips_on_islanding_rows_match_lightsim2grid(solver_ato
     also tripping the islanded bus' own load: the islanded bus (and only it) is NaN on our
     side, every row's residual is finite, and the other entries equal lightsim2grid's
     ScenarioSweepCPP with handle_disconnected_grid=True on the same masks."""
-    from gpusim2grid import ScenarioSweepGPU
     from lightsim2grid.scenarioSweep import ScenarioSweepCPP
+
+    from gpusim2grid import ScenarioSweepGPU
 
     grid, v_ref = _make_grid()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -266,8 +278,9 @@ def test_ca_one_side_opening_islanding_a_bus_matches_lightsim2grid(solver_atol):
     islanded bus (and only it) is NaN, every residual is finite, and the other entries
     equal lightsim2grid's ContingencyAnalysisCPP(handle_disconnected_grid=True) given the
     same add_contingency(..., branch_ids_side1/side2)."""
-    from gpusim2grid import ContingencyAnalysisGPU
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
+    from gpusim2grid import ContingencyAnalysisGPU
 
     grid, v_ref = _make_grid()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -300,9 +313,10 @@ def test_ca_current_limits_skip_branch_opened_at_one_end():
     (line 7) have no CURRENT record at either side in their row, every other branch has
     both, and the set of CURRENT records (type, id, side) equals lightsim2grid's
     ContingencyAnalysisCPP.get_violations() on the same contingencies and limits."""
+    from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
-    from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
 
     grid, v_ref = _make_grid()
     n_trafo = len(grid.get_trafos())
@@ -322,7 +336,7 @@ def test_ca_current_limits_skip_branch_opened_at_one_end():
     ca.compute(batch_size=4)
     assert not np.any(ca.get_violations_truncated())
 
-    def key(etype, eid):
+    def key(etype: int, eid: int) -> int:
         return eid if int(etype) == int(ViolationElementType.LINE) else N_LINE + eid
 
     ours = []
@@ -369,8 +383,9 @@ def test_ca_mixed_repeated_trip_kinds_match_lightsim2grid(solver_atol):
     named twice once), every residual is below 100 * solver_atol, every row equals
     lightsim2grid's ContingencyAnalysisCPP row of the same contingency and a one-off
     ac_pf with the elements deactivated, and the repeated row equals its first copy."""
-    from gpusim2grid import ContingencyAnalysisGPU
     from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
+    from gpusim2grid import ContingencyAnalysisGPU
 
     grid, v_ref = _make_grid()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)

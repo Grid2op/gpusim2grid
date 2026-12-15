@@ -6,12 +6,22 @@
 ``NROuterDist_*`` outer loops run per row (docs/dev_notes/continuous_batching.md, Part B; the
 C++ side is ``outer/``). What the three facades check alike."""
 
+from __future__ import annotations
+
 from enum import Enum
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _gpusim2grid as _cpp
+from ._typing import LSGrid
+
+if TYPE_CHECKING:
+    from ._gpusim2grid import BatchScheduling
+    from .enums import SchedulingLike
 
 
-def _check_outer_loops_args(grid, use_bridge, scheduling, nb_iter_per_round, **unsupported):
+def _check_outer_loops_args(  # pyright: ignore[reportUnusedFunction]  # used by the facades
+        grid: LSGrid | tuple[Any, ...] | list[Any], use_bridge: bool | None,
+        scheduling: SchedulingLike | BatchScheduling, nb_iter_per_round: int, **unsupported: object) -> None:
     """Raise ValueError when the outer loops cannot run with these arguments.
     ``unsupported``: name -> value of each option they do not support yet (a
     truthy value raises).
@@ -45,7 +55,7 @@ def _check_outer_loops_args(grid, use_bridge, scheduling, nb_iter_per_round, **u
         raise ValueError(f"outer_loops=True does not support {', '.join(bad)} yet")
 
 
-class OuterLoopsBackend(str, Enum):
+class OuterLoopsBackend(str, Enum):  # noqa: UP042  # enum.StrEnum is 3.11+, the package supports 3.10
     """``outer_loops_backend``: where the outer loops run (docs/outer_loops_on_device.md). A str
     enum (``enum.StrEnum`` needs Python 3.11): a member equals its string, which the facades
     accept too."""
@@ -53,28 +63,29 @@ class OuterLoopsBackend(str, Enum):
     HOST = "host"      #: lightsim2grid's loops ported on the host (the default, today's behaviour)
     DEVICE = "device"  #: the loops' decisions in CUDA kernels (``outer_loops=True`` only)
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.value
 
 
-def _resolve_outer_loops_backend(backend, outer_loops):
+def _resolve_outer_loops_backend(  # pyright: ignore[reportUnusedFunction]  # used by the facades
+        backend: OuterLoopsBackend | Literal["host", "device"], outer_loops: bool) -> OuterLoopsBackend:
     """``outer_loops_backend`` (a member or its string) checked against ``outer_loops`` and the
     build, as the member. A grid the device does not run yet is refused by the session itself
     (``NotImplementedError``, the census of the model it builds, whole batch)."""
     try:
-        backend = OuterLoopsBackend(backend)
+        member = OuterLoopsBackend(backend)
     except ValueError:
         raise ValueError(f"outer_loops_backend must be one of {[b.value for b in OuterLoopsBackend]}, "
                          f"got {backend!r}") from None
-    if backend is OuterLoopsBackend.DEVICE and not outer_loops:
+    if member is OuterLoopsBackend.DEVICE and not outer_loops:
         raise ValueError("outer_loops_backend='device' needs outer_loops=True")
-    if backend is OuterLoopsBackend.DEVICE and _cpp.is_fp32:
+    if member is OuterLoopsBackend.DEVICE and _cpp.is_fp32:
         raise ValueError("outer_loops_backend='device' needs an FP64 build (the device model works in "
                          "double); this one is FP32. Use outer_loops_backend='host'.")
-    return backend
+    return member
 
 
-def outer_device_census(grid, init_from_n_powerflow=True):
+def outer_device_census(grid: LSGrid, init_from_n_powerflow: bool = True) -> list[tuple[str, int, bool]]:
     """The features of a solved ``NROuter_*`` grid's outer loops, as ``(name, count,
     supported)``: how many of each the grid has (0: none) and whether
     ``outer_loops_backend='device'`` implements it.
@@ -82,4 +93,5 @@ def outer_device_census(grid, init_from_n_powerflow=True):
     ``init_from_n_powerflow`` is the facades' argument, with the same default: the rows resume
     from where the grid's own solve left its loops (the ``resumed ...`` features); ``False``
     gives the census of rows started from the grid's default controls."""
-    return [tuple(f) for f in _cpp._outer_device_census(grid, bool(init_from_n_powerflow))]
+    return [cast("tuple[str, int, bool]", tuple(f))
+            for f in _cpp._outer_device_census(grid, bool(init_from_n_powerflow))]

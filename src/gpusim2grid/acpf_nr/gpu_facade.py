@@ -4,27 +4,44 @@
 
 """Single AC power flow on the GPU, driven from a lightsim2grid grid."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 
 from .. import _gpusim2grid as _cpp
 from .._gpusim2grid import AcPfNrSession as _AcPfNrSession
 from .._ls2g_utils import (
+    _validate_precision,
     extract_grid_arrays,
     grid_from_pandapower,
-    _validate_precision,
 )
+from .._typing import ArrayLike, BoolArray, ComplexArray, FloatArray, LSGrid, NDArray
 from ..contingency_analysis import (
+    _check_ir_n_steps,
     _normalize_device,
-    _resolve_reordering_alg,
     _resolve_matching_alg,
     _resolve_pivot_epsilon_alg,
-    _check_ir_n_steps,
+    _resolve_reordering_alg,
 )
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+    from typing_extensions import CapsuleType
+
+    from .._gpusim2grid import AcPfTimings, MatchingAlg, PivotEpsilonAlg, ReorderingAlg
+    from ..enums import (
+        MatchingAlgorithmLike,
+        PivotEpsilonAlgorithmLike,
+        PrecisionLike,
+        ReorderingAlgorithmLike,
+    )
 
 __all__ = ["AcPfGPU"]
 
 
-def _have_bridge():
+def _have_bridge() -> bool:
     return getattr(_cpp, "have_ls2g_bridge", False)
 
 
@@ -162,12 +179,19 @@ class AcPfGPU:
     >>> V = ac.solve() if t.converged else None
     """
 
-    def __init__(self, grid, *, precision="fp64", max_iter=10, tol=1e-8,
-                 device=None, init_from_n_powerflow=True, use_bridge=None,
-                 reordering_alg="default", matching_alg="none",
-                 pivot_epsilon_alg="default", ir_n_steps=0, debug_base_case=False,
-                 scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
-                 use_distributed_slack=True):
+    _s: _AcPfNrSession
+    _vm_fixed: tuple[BoolArray, FloatArray] | None
+
+    def __init__(self, grid: LSGrid | tuple[Any, ...] | list[Any], *,
+                 precision: PrecisionLike | None = "fp64", max_iter: int = 10, tol: float = 1e-8,
+                 device: int | str | None = None, init_from_n_powerflow: bool = True,
+                 use_bridge: bool | None = None,
+                 reordering_alg: ReorderingAlgorithmLike | ReorderingAlg = "default",
+                 matching_alg: MatchingAlgorithmLike | MatchingAlg = "none",
+                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg = "default",
+                 ir_n_steps: int = 0, debug_base_case: bool = False,
+                 scaling_max_voltage_change: bool | None = None, max_dVa: float | None = None,
+                 max_dVm: float | None = None, use_distributed_slack: bool = True) -> None:
         _validate_precision(precision)
         reordering_alg_enum = _resolve_reordering_alg(reordering_alg)
         matching_alg_enum = _resolve_matching_alg(matching_alg)
@@ -242,11 +266,12 @@ class AcPfGPU:
                 max_dVa=0.5 if max_dVa is None else float(max_dVa),
                 max_dVm=0.1 if max_dVm is None else float(max_dVm))
 
-    def solve(self):
+    def solve(self) -> NDArray[np.complex128]:
         """Return the solved complex voltage vector (host copy)."""
         return self._s.get_v()
 
-    def resolve(self, Vinit, Sbus=None, *, max_iter=None, tol=None):
+    def resolve(self, Vinit: ArrayLike, Sbus: ArrayLike | None = None, *, max_iter: int | None = None,
+                tol: float | None = None) -> AcPfTimings:
         """Solve again from ``Vinit`` on this instance's GPU state.
 
         Reuses everything construction built -- Ybus, the (augmented)
@@ -286,7 +311,7 @@ class AcPfGPU:
             -1 if max_iter is None else int(max_iter),
             -1.0 if tol is None else float(tol))
 
-    def ac_pf(self, Vinit, max_iter, tol):
+    def ac_pf(self, Vinit: ArrayLike, max_iter: int, tol: float) -> ComplexArray:
         """GPU power flow with the call signature of lightsim2grid's
         ``LSGrid.ac_pf(Vinit, max_iter, tol)``, run by :meth:`resolve` on this
         instance's state (the GPU iterates from ``Vinit``; no CPU solve).
@@ -308,7 +333,7 @@ class AcPfGPU:
         t = self.resolve(V, max_iter=max_iter, tol=tol)
         return self._s.get_v() if t.converged else np.zeros(0, dtype=complex)
 
-    def _vm_setpoints(self):
+    def _vm_setpoints(self) -> tuple[BoolArray, FloatArray]:
         """``(mask, |V|)``: the buses without a Vm unknown and their voltage
         magnitude. NR never moves |V| there, so the construction solve holds
         the set-points (lightsim2grid's own seeding, or the caller's tuple
@@ -318,26 +343,26 @@ class AcPfGPU:
             self._vm_fixed = (mask, np.abs(self._s.get_v()))
         return self._vm_fixed
 
-    def v_dlpack(self):
+    def v_dlpack(self) -> CapsuleType:
         """Zero-copy DLPack capsule of the solved voltage, shape [n_bus]."""
         return self._s.v_dlpack()
 
-    def solve_JT_dlpack(self, rhs):
+    def solve_JT_dlpack(self, rhs: CapsuleType) -> CapsuleType:
         """Solve Jᵀ x = rhs reusing the converged factorization (adjoint)."""
         return self._s.solve_JT_dlpack(rhs)
 
     @property
-    def timings(self):
+    def timings(self) -> AcPfTimings:
         """AcPfTimings of the last solve (construction, or the last
         :meth:`resolve`)."""
         return self._s.timings
 
     @property
-    def session(self):
+    def session(self) -> _AcPfNrSession:
         """The underlying ``AcPfNrSession`` (escape hatch)."""
         return self._s
 
     @classmethod
-    def from_pandapower(cls, net, solver_type="KLU", **kwargs):
+    def from_pandapower(cls, net: pandapowerNet, solver_type: str = "KLU", **kwargs: Any) -> AcPfGPU:
         grid = grid_from_pandapower(net, solver_type=solver_type)
         return cls(grid, **kwargs)

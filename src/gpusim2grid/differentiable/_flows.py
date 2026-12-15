@@ -29,6 +29,8 @@ done on the last axis and the branch arrays broadcast.
 The function body is framework-neutral: a future JAX variant only needs to swap
 the V indexing at the call site.
 """
+from __future__ import annotations
+
 import math
 
 import torch
@@ -45,7 +47,7 @@ def compute_flows(
     branch_to: Tensor,   # int64  [n_branches]
     bus_vn_kv: Tensor,   # float  [n_bus] — nominal voltage kV per bus
     sn_mva: float,
-) -> dict:
+) -> dict[str, Tensor]:
     """
     Compute branch power flows and ampere flows from converged voltages.
 

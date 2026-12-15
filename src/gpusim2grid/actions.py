@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -102,7 +102,7 @@ class FrozenMap(Mapping[int, Any]):
         if isinstance(other, FrozenMap):
             return self._d == other._d
         if isinstance(other, Mapping):
-            return self._d == dict(other)
+            return self._d == dict(cast("Mapping[Any, Any]", other))
         return NotImplemented
 
     def __repr__(self) -> str:

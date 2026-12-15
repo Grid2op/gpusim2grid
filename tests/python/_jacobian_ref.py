@@ -8,11 +8,17 @@ Extracted from the (removed) pure-Python reference solver so that the adjoint
 regression test has a self-contained CPU reference. The production CPU oracle is
 lightsim2grid; this helper exists purely to validate ``AcPfNrSession.solve_JT``.
 """
+from __future__ import annotations
+
+from typing import Any, cast
+
 import numpy as np
-from scipy.sparse import csr_matrix, diags, bmat
+from scipy.sparse import bmat, csc_matrix, csr_matrix, diags
+
+from gpusim2grid._typing import ComplexArray, IntArray
 
 
-def compute_jacobian(V, Ybus, pvpq, pq):
+def compute_jacobian(V: ComplexArray, Ybus: csc_matrix | csr_matrix, pvpq: IntArray, pq: IntArray) -> csr_matrix:
     """Assemble the NR Jacobian using the MATPOWER sparse formulation.
 
     Shape: (|pvpq| + |pq|) x (|pvpq| + |pq|), real CSR.
@@ -33,7 +39,7 @@ def compute_jacobian(V, Ybus, pvpq, pq):
     dS_dVa = 1j * diagV @ (diagIbus - Ybus @ diagV).conj()
     dS_dVm = diagV @ (Ybus @ diagVnorm).conj() + diagIbus.conj() @ diagVnorm
 
-    def _sub(M, rows, cols):
+    def _sub(M: Any, rows: IntArray, cols: IntArray) -> csr_matrix:
         return csr_matrix(M[np.ix_(rows, cols)])
 
     J11 = _sub(dS_dVa, pvpq, pvpq).real   # dP/dtheta  (|pvpq| x |pvpq|)
@@ -41,4 +47,4 @@ def compute_jacobian(V, Ybus, pvpq, pq):
     J21 = _sub(dS_dVa, pq, pvpq).imag     # dQ/dtheta  (|pq|   x |pvpq|)
     J22 = _sub(dS_dVm, pq, pq).imag       # dQ/d|V|    (|pq|   x |pq|  )
 
-    return bmat([[J11, J12], [J21, J22]], format='csr')
+    return cast(csr_matrix, bmat([[J11, J12], [J21, J22]], format="csr"))

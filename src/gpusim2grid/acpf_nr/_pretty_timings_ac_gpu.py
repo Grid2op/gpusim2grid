@@ -2,8 +2,11 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-from .._gpusim2grid import AcPfTimings as AcPfTimings_GPU
+from __future__ import annotations
+
 import numpy as np
+
+from .._gpusim2grid import AcPfTimings as AcPfTimings_GPU
 
 
 def pretty_timings_ac_gpu(timings: AcPfTimings_GPU, nb_solve: int = 1, batch_size : int = 1, detailed:int=0) -> str:

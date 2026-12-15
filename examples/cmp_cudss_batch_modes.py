@@ -16,15 +16,29 @@ wall-clock) side by side, plus a correctness check against the uniform mode.
         --n-ctg 300 --batch-size 300 [--nb-iter 4] [--modes uniform,block_diag] \
         [--out results.json]
 """
-import argparse, json, os, subprocess, sys, tempfile, time, warnings
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import warnings
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 
-MODES = {"uniform": {}, "block_diag": {"GPUSIM2GRID_USE_BLOCKDIAG": "1"},
+if TYPE_CHECKING:
+    from gpusim2grid._typing import LSGrid
+
+MODES: dict[str, dict[str, Any]] = {"uniform": {}, "block_diag": {"GPUSIM2GRID_USE_BLOCKDIAG": "1"},
          "non_uniform": {"GPUSIM2GRID_USE_BATCH_MODE": "1"}}
 KCL_TOL = 1e-4
 
 
-def get_parser():
+def get_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--snapshot", required=True, help="IIDM snapshot loadable by pypowsybl")
     p.add_argument("--n-ctg", type=int, default=300, help="number of N-1 contingencies (first branches)")
@@ -36,7 +50,7 @@ def get_parser():
     return p
 
 
-def enable_max_voltage_change(model, max_dva=1.0, max_dvm=0.4):
+def enable_max_voltage_change(model: LSGrid, max_dva: float = 1.0, max_dvm: float = 0.4) -> None:
     # NR step damping for the lightsim2grid base case (same as test_real_data.py)
     from lightsim2grid.lightsim2grid_cpp import ScalingPolicyType
     cfg = model.get_ac_algo_config()
@@ -49,22 +63,24 @@ def enable_max_voltage_change(model, max_dva=1.0, max_dvm=0.4):
     model.set_ac_algo_config(cfg)
 
 
-def child(args, out):
+def child(args: argparse.Namespace, out: str) -> None:
     import pypowsybl as pp
     import pypowsybl.loadflow as lf
     import torch
-    from lightsim2grid.network.from_pypowsybl import init, bake_outer_loops
+    from lightsim2grid.network.from_pypowsybl import bake_outer_loops, init
     from lightsim2grid.network.from_pypowsybl._olf_compare import iidm_bus_voltages
+
     import gpusim2grid
     from gpusim2grid import ContingencyAnalysisGPU
 
-    net = pp.network.load(args.snapshot, {'iidm.die.with-extensions': "all"})
-    lf.run_ac(net, parameters=None)
+    # pypowsybl does not list its documented API in __all__
+    net = pp.network.load(args.snapshot, {'iidm.die.with-extensions': "all"})  # pyright: ignore[reportPrivateImportUsage]
+    lf.run_ac(net, parameters=None)  # pyright: ignore[reportPrivateImportUsage]
     bake_outer_loops(net)
     v_olf = iidm_bus_voltages(net)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
-        grid = init(net, gen_slack_id=None, sort_index=False, buses_for_sub=False,
+        grid = init(net, gen_slack_id=None, sort_index=False,  # pyright: ignore[reportArgumentType]  # None = its default slack (untyped default) buses_for_sub=False,
                     keep_half_open_lines=True, fuse_zero_impedance_branches=True)
     enable_max_voltage_change(grid)
     v = v_olf["vm_pu"] * np.exp(1j * np.deg2rad(v_olf["va_deg"]))
@@ -90,7 +106,7 @@ def child(args, out):
     json.dump(t, open(out + ".json", "w"), default=str)
 
 
-def main():
+def main() -> None:
     args = get_parser().parse_args()
     if args.batch_size is None:
         args.batch_size = args.n_ctg

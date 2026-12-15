@@ -202,20 +202,73 @@ the injections), so a backward must come before the next forward in both modes (
 several forwards first, cannot be used: check with central differences).
 """
 
+from __future__ import annotations
+
 import weakref
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import numpy as np
 import torch
 from torch import Tensor
 
 from .. import _gpusim2grid as _cpp
-from .._ls2g_utils import extract_branch_data, gen_v_driven_columns, GEN_V_CONFLICT_TOL
+from .._ls2g_utils import GEN_V_CONFLICT_TOL, extract_branch_data, gen_v_driven_columns
 from .._outer_loops import OuterLoopsBackend
+from .._typing import ArrayLike, BoolArray, IntArray, LSGrid, NDArray
 from ..scenario_sweep.gpu_facade import ScenarioSweepGPU
 from ._flows import compute_flows as _compute_flows_torch
 
+if TYPE_CHECKING:
+    from typing_extensions import CapsuleType
 
-def _drop_outer_taps(table, key, ref):
+    from .._gpusim2grid import BatchTimings, MatchingAlg, PivotEpsilonAlg, ReorderingAlg
+    from .._options import (
+        CudssTailArg,
+        DiagnosticsArg,
+        DiagnosticsReport,
+        OptionsReport,
+        OwnLuOptionsArg,
+        OwnLuTailArg,
+    )
+    from ..enums import (
+        LinearSolverKindLike,
+        MatchingAlgorithmLike,
+        OuterLoopsBackendLike,
+        PivotEpsilonAlgorithmLike,
+        PrecisionLike,
+        ReorderingAlgorithmLike,
+        SchedulingLike,
+        StrategyLike,
+    )
+    from ..scenario_sweep import _ScenarioSweepSolver
+
+#: what a forward input may be: a tensor, or anything ``np.asarray`` takes
+_Input = Tensor | ArrayLike
+#: the taps the outer loops settled on in one forward: (n_scen, rows, branch columns,
+#: (k, 4) complex blocks yff / yft / ytf / ytt), see ``compute_flows``
+_MovedTaps = tuple[int, Tensor, Tensor, Tensor]
+_TapsKey = tuple[int, tuple[int, ...]]
+_TapsTable = dict[_TapsKey, "tuple[weakref.ref[Tensor], _MovedTaps | None]"]
+
+
+class _SlackUnits(TypedDict):
+    """The ``redistribute_slack`` participants (lightsim2grid's SlackRedistributionData)."""
+
+    n: int
+    is_gen: Tensor
+    el_id: Tensor
+    bus: Tensor
+    weight: Tensor
+    target: Tensor
+    weight_np: NDArray[np.float64]
+    min_np: NDArray[np.float64]
+    max_np: NDArray[np.float64]
+    gen_in_grid: Tensor
+    shunt: Tensor
+    base_p_mw: float
+
+
+def _drop_outer_taps(table: _TapsTable, key: _TapsKey, ref: weakref.ref[Tensor]) -> None:
     """weakref.finalize of a forward output: forget its taps (unless a newer output took the key)"""
     entry = table.get(key)
     if entry is not None and entry[0] is ref:
@@ -232,8 +285,89 @@ class BatchPowerFlow:
     :meth:`forward`).
     """
 
-    def __init__(self, sweep, *, snapshot_jacobian=False,
-                 gen_v_conflict_tol=GEN_V_CONFLICT_TOL, batch_size=None):
+    _sweep: ScenarioSweepGPU
+    _solver: _ScenarioSweepSolver
+    snapshot_jacobian: bool
+    batch_size: int | None
+    gen_v_conflict_tol: float
+    _dev: torch.device
+    _rdtype: torch.dtype
+    _cdtype: torch.dtype
+    sn_mva: float
+    n_bus: int
+    n_load: int
+    n_gen: int
+    n_line: int
+    n_trafo: int
+    n_branch: int
+    n_shunt: int
+    _const_re: Tensor
+    _const_im: Tensor
+    _gen_sel: Tensor
+    _gen_bus_sel: Tensor
+    _load_sel: Tensor
+    _load_bus_sel: Tensor
+    _gen_bus_all: Tensor
+    _gen_v_bus_all: Tensor
+    _gen_v_bus_np: NDArray[np.int32]
+    _is_vm_fixed: Tensor
+    _vc_group_np: NDArray[np.int64]
+    _vc_group: Tensor
+    _vc_v_row: Tensor
+    _vc_pinned_np: NDArray[np.float64]
+    _vc_pinned: Tensor
+    _gen_q_off: Tensor | None
+    _load_p_base: Tensor
+    _load_q_base: Tensor
+    _gen_p_base: Tensor
+    _branch_from: Tensor
+    _branch_to: Tensor
+    _yff: Tensor
+    _yft: Tensor
+    _ytf: Tensor
+    _ytt: Tensor
+    _bus_vn_kv: Tensor
+    _redistribute_slack: bool
+    _rd: _SlackUnits | None
+    _rd_masks: tuple[Tensor, Tensor, Tensor | None] | None
+    _pending_ext_sat: list[list[int]] | Literal["clear"] | None
+    _ext_sat_in_session: bool
+    _pending_ext_lost: list[float] | Literal["clear"] | None
+    _ext_lost_in_session: bool
+    _last_n_scen: int | None
+    _last_cap: int | None
+    _topology_mask: Tensor | None
+    _topology_in_session: bool
+    _topology_rows: int | None
+    _pending_topology: list[list[int]] | None
+    _pending_topology_mask: Tensor | None
+    _gen_v_in_session: bool
+    _gen_off_mask: Tensor | None
+    _shunt_off_mask: Tensor | None
+    _shunt_off_in_session: bool
+    _shunt_off_rows: int | None
+    _pending_shunt_off: BoolArray | None
+    _pending_shunt_off_mask: Tensor | None
+    _load_off_mask: Tensor | None
+    _load_off_in_session: bool
+    _load_off_rows: int | None
+    _pending_load_off: BoolArray | None
+    _pending_load_off_mask: Tensor | None
+    _gen_off_in_session: bool
+    _gen_off_rows: int | None
+    _pending_gen_off: BoolArray | None
+    _pending_gen_off_mask: Tensor | None
+    _released: Tensor | None
+    _outer_taps: _TapsTable
+    _skip_in_session: bool
+    _pending_skip: BoolArray | Literal["clear"] | None
+    _driven: Tensor
+    _shared_cols: Tensor | None
+    _shared_bus: Tensor        # set when _shared_cols is not None
+    _pinned_ref: Tensor        # set when _shared_cols is not None
+
+    def __init__(self, sweep: ScenarioSweepGPU, *, snapshot_jacobian: bool = False,
+                 gen_v_conflict_tol: float = GEN_V_CONFLICT_TOL, batch_size: int | None = None) -> None:
         if sweep._elements is None:
             raise ValueError(
                 "BatchPowerFlow needs a ScenarioSweepGPU built from a lightsim2grid "
@@ -251,12 +385,15 @@ class BatchPowerFlow:
 
         el = sweep._elements
         dev, rdt = self._dev, self._rdtype
+        # a lightsim2grid snapshot (extract_injection_elements) fills every optional field
+        load_bus = cast("IntArray", el.load_bus)
+        gen_v_bus = cast("IntArray", el.gen_v_bus)
         sn = float(el.sn_mva)
         self.sn_mva = sn
         self.n_bus = int(el.n_bus)
         self.n_load = int(el.n_load)
         self.n_gen = int(el.n_gen)
-        grid = sweep._grid
+        grid = cast("LSGrid", sweep._grid)   # a grid, as the elements are
         self.n_line = len(grid.get_lines())
         self.n_trafo = len(grid.get_trafos())
         self.n_branch = self.n_line + self.n_trafo
@@ -269,11 +406,11 @@ class BatchPowerFlow:
         self._gen_sel = torch.as_tensor(np.asarray(el.gen_sel, dtype=np.int64), device=dev)
         self._gen_bus_sel = torch.as_tensor(np.asarray(el.gen_bus[el.gen_sel], dtype=np.int64), device=dev)
         self._load_sel = torch.as_tensor(np.asarray(el.load_sel, dtype=np.int64), device=dev)
-        self._load_bus_sel = torch.as_tensor(np.asarray(el.load_bus[el.load_sel], dtype=np.int64), device=dev)
+        self._load_bus_sel = torch.as_tensor(np.asarray(load_bus[el.load_sel], dtype=np.int64), device=dev)
         self._gen_bus_all = torch.as_tensor(np.asarray(el.gen_bus, dtype=np.int64), device=dev)
         # bus each gen_v set-point writes (-1: none; see InjectionElements.gen_v_bus)
-        self._gen_v_bus_all = torch.as_tensor(np.asarray(el.gen_v_bus, dtype=np.int64), device=dev)
-        self._gen_v_bus_np = np.ascontiguousarray(el.gen_v_bus, dtype=np.int32)
+        self._gen_v_bus_all = torch.as_tensor(np.asarray(gen_v_bus, dtype=np.int64), device=dev)
+        self._gen_v_bus_np = np.ascontiguousarray(gen_v_bus, dtype=np.int32)
         self._is_vm_fixed = torch.as_tensor(self._solver.is_vm_fixed_bus, device=dev)
         # VoltageControl: group regulating each bus (-1: none), each group's
         # bordered voltage row, and the groups whose v_set is pinned by a member
@@ -358,7 +495,7 @@ class BatchPowerFlow:
         # a VoltageControl group), and among them the ones that can conflict:
         # sharing their regulated bus with another driven column, or regulating
         # a bus whose group set-point is pinned.
-        gb = np.asarray(el.gen_v_bus, dtype=np.int64)
+        gb = np.asarray(gen_v_bus, dtype=np.int64)
         driven = gen_v_driven_columns(gb, self._solver.is_vm_fixed_bus, self._vc_group_np)
         self._driven = torch.as_tensor(driven, device=dev)
         _, inv, cnt = np.unique(gb[driven], return_inverse=True, return_counts=True)
@@ -379,17 +516,23 @@ class BatchPowerFlow:
 
     # ------------------------------------------------------------------ build
     @classmethod
-    def from_lsgrid(cls, grid, *, nb_iter=4, handle_disconnected_grid=False,
-                    strategy="direct_refactor_every", snapshot_jacobian=False,
-                    device=None, reordering_alg=None, matching_alg=None,
-                    pivot_epsilon_alg=None, ir_n_steps=0, linear_solver=None, linear_solver_options=None, diagnostics=None,
-                    cudss_tail=None, own_lu_tail=None,
-                    use_distributed_slack=True, scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
-                    init_from_n_powerflow=True, max_iter_base=10, tol_base=1e-8,
-                    precision=None, gen_v_conflict_tol=GEN_V_CONFLICT_TOL,
-                    redistribute_slack=False, scheduling=None, batch_size=None,
-                    nb_iter_per_round=1, tol=None, outer_loops=False, keep_outer_trace=False,
-                    outer_loops_backend=OuterLoopsBackend.HOST):
+    def from_lsgrid(cls, grid: LSGrid, *, nb_iter: int = 4, handle_disconnected_grid: bool = False,
+                    strategy: StrategyLike = "direct_refactor_every", snapshot_jacobian: bool = False,
+                    device: int | str | None = None,
+                    reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
+                    matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
+                    pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
+                    ir_n_steps: int = 0, linear_solver: LinearSolverKindLike | None = None,
+                    linear_solver_options: OwnLuOptionsArg = None, diagnostics: DiagnosticsArg = None,
+                    cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
+                    use_distributed_slack: bool = True, scaling_max_voltage_change: bool | None = None,
+                    max_dVa: float | None = None, max_dVm: float | None = None,
+                    init_from_n_powerflow: bool = True, max_iter_base: int = 10, tol_base: float = 1e-8,
+                    precision: PrecisionLike | None = None, gen_v_conflict_tol: float = GEN_V_CONFLICT_TOL,
+                    redistribute_slack: bool = False, scheduling: SchedulingLike | None = None,
+                    batch_size: int | None = None, nb_iter_per_round: int = 1, tol: float | None = None,
+                    outer_loops: bool = False, keep_outer_trace: bool = False,
+                    outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST) -> BatchPowerFlow:
         """Build from a *solved* lightsim2grid grid (``grid.ac_pf`` done).
 
         The keyword arguments are :class:`gpusim2grid.ScenarioSweepGPU`'s
@@ -435,7 +578,7 @@ class BatchPowerFlow:
 
     # ------------------------------------------------------ redistribute_slack
     @property
-    def redistribute_slack(self):
+    def redistribute_slack(self) -> bool:
         """bool: run lightsim2grid's ``redistribute_slack`` pre-pass in every
         forward, differentiably (see the module docstring). Needs the
         distributed slack and the grid's ``set_gen_p_limits`` /
@@ -444,7 +587,7 @@ class BatchPowerFlow:
         return self._redistribute_slack
 
     @redistribute_slack.setter
-    def redistribute_slack(self, value):
+    def redistribute_slack(self, value: bool) -> None:
         if bool(value) != value:
             raise ValueError("The `redistribute_slack` attribute must be a boolean.")
         value = bool(value)
@@ -476,12 +619,14 @@ class BatchPowerFlow:
         self._redistribute_slack = value
 
     # --------------------------------------------------------------- forward
-    def __call__(self, *args, **kwargs):
+    def __call__(self, *args: Any, **kwargs: Any) -> Tensor:
         return self.forward(*args, **kwargs)
 
-    def forward(self, load_p=None, load_q=None, gen_p=None, gen_v=None,
-                line_status=None, trafo_status=None, gen_status=None,
-                shunt_status=None, load_status=None):
+    def forward(self, load_p: _Input | None = None, load_q: _Input | None = None,
+                gen_p: _Input | None = None, gen_v: _Input | None = None,
+                line_status: _Input | None = None, trafo_status: _Input | None = None,
+                gen_status: _Input | None = None, shunt_status: _Input | None = None,
+                load_status: _Input | None = None) -> Tensor:
         """Solve one scenario per row; returns complex ``V`` ``(n_scen, n_bus)``
         on the GPU (per-unit, AC-solver bus numbering; NaN rows = scenarios the
         connectivity pre-check dropped).
@@ -507,10 +652,10 @@ class BatchPowerFlow:
         n_scen = self._infer_n_scen(load_p, load_q, gen_p, gen_v,
                                     line_status, trafo_status, gen_status,
                                     shunt_status, load_status)
-        load_p = self._as_input(load_p, self.n_load, self._load_p_base, n_scen, "load_p")
-        load_q = self._as_input(load_q, self.n_load, self._load_q_base, n_scen, "load_q")
-        gen_p = self._as_input(gen_p, self.n_gen, self._gen_p_base, n_scen, "gen_p")
-        gen_v = None if gen_v is None else self._as_input(gen_v, self.n_gen, None, n_scen, "gen_v")
+        load_p_t = self._as_input(load_p, self.n_load, self._load_p_base, n_scen, "load_p")
+        load_q_t = self._as_input(load_q, self.n_load, self._load_q_base, n_scen, "load_q")
+        gen_p_t = self._as_input(gen_p, self.n_gen, self._gen_p_base, n_scen, "gen_p")
+        gen_v_t = None if gen_v is None else self._as_input(gen_v, self.n_gen, None, n_scen, "gen_v")
 
         self._apply_topology(line_status, trafo_status, n_scen)
         self._apply_shunt_status(shunt_status, n_scen)
@@ -518,9 +663,9 @@ class BatchPowerFlow:
         load_off = self._apply_load_status(load_status, n_scen)
         if load_off is not None:
             # a disconnected load draws nothing in its row (and so carries no gradient there)
-            load_p = torch.where(load_off, torch.zeros_like(load_p), load_p)
-            load_q = torch.where(load_off, torch.zeros_like(load_q), load_q)
-        gen_p_in = gen_p   # a disconnected generator's set-point is what the others make up
+            load_p_t = torch.where(load_off, torch.zeros_like(load_p_t), load_p_t)
+            load_q_t = torch.where(load_off, torch.zeros_like(load_q_t), load_q_t)
+        gen_p_in = gen_p_t   # a disconnected generator's set-point is what the others make up
 
         # Chunked: capacity == n_scen, one chunk whatever rows get islanded (the
         # adjoint reads its Jacobians). Continuous: batch_size slots (default
@@ -537,35 +682,37 @@ class BatchPowerFlow:
 
         # Element -> bus, in plain (differentiable) torch.
         inv_sn = 1.0 / self.sn_mva
-        P = self._const_re.unsqueeze(0).expand(n_scen, -1).clone()
-        Q = self._const_im.unsqueeze(0).expand(n_scen, -1).clone()
+        # per-unit bus injections P, Q
+        p_pu = self._const_re.unsqueeze(0).expand(n_scen, -1).clone()
+        q_pu = self._const_im.unsqueeze(0).expand(n_scen, -1).clone()
         if gen_off is not None:
             # Same operands as build_bus_injections(gen_off=...): the P a
             # disconnected generator would have added is not added, the target
             # Q of a non-regulating one is taken back out of the constant term,
             # and its gen_v set-point is dropped (NaN = keep the base voltage).
-            gen_p = torch.where(gen_off, torch.zeros_like(gen_p), gen_p)
+            gen_p_t = torch.where(gen_off, torch.zeros_like(gen_p_t), gen_p_t)
             if self._gen_sel.numel():
-                q_off = torch.where(gen_off, self._gen_q_off.unsqueeze(0).expand(n_scen, -1),
-                                    torch.zeros_like(gen_p))
-                Q = Q.index_add(1, self._gen_bus_sel, -q_off[:, self._gen_sel] * inv_sn)
-            if gen_v is not None:
-                gen_v = torch.where(gen_off, torch.full_like(gen_v, float("nan")), gen_v)
-        self._apply_gen_v_conflicts(gen_v, n_scen)
+                gen_q_off = cast(Tensor, self._gen_q_off)   # set: _apply_gen_status checked it
+                q_off = torch.where(gen_off, gen_q_off.unsqueeze(0).expand(n_scen, -1),
+                                    torch.zeros_like(gen_p_t))
+                q_pu = q_pu.index_add(1, self._gen_bus_sel, -q_off[:, self._gen_sel] * inv_sn)
+            if gen_v_t is not None:
+                gen_v_t = torch.where(gen_off, torch.full_like(gen_v_t, float("nan")), gen_v_t)
+        self._apply_gen_v_conflicts(gen_v_t, n_scen)
         if self._gen_sel.numel():
-            P = P.index_add(1, self._gen_bus_sel, gen_p[:, self._gen_sel] * inv_sn)
+            p_pu = p_pu.index_add(1, self._gen_bus_sel, gen_p_t[:, self._gen_sel] * inv_sn)
         if self._load_sel.numel():
-            P = P.index_add(1, self._load_bus_sel, -load_p[:, self._load_sel] * inv_sn)
-            Q = Q.index_add(1, self._load_bus_sel, -load_q[:, self._load_sel] * inv_sn)
+            p_pu = p_pu.index_add(1, self._load_bus_sel, -load_p_t[:, self._load_sel] * inv_sn)
+            q_pu = q_pu.index_add(1, self._load_bus_sel, -load_q_t[:, self._load_sel] * inv_sn)
         if self._redistribute_slack:
-            P = self._slack_prepass(P, gen_p_in, gen_off, n_scen)
+            p_pu = self._slack_prepass(p_pu, gen_p_in, gen_off, n_scen)
 
         # with the outer loops, gen_p also enters through what they hold (a unit the
         # distributed slack parks, a capability curve a frozen unit follows): the op's
         # backward adds those terms to its gradient
-        return _BatchPowerFlowOp.apply(P, Q, gen_v, gen_p_in if self._sweep.outer_loops else None, self)
+        return _BatchPowerFlowOp.apply(p_pu, q_pu, gen_v_t, gen_p_in if self._sweep.outer_loops else None, self)
 
-    def _row_masks(self, n_scen):
+    def _row_masks(self, n_scen: int) -> tuple[Tensor, Tensor]:
         """(n_scen, n_bus) bool: the buses each row's topology masks (none
         without handle_disconnected_grid), and (n_scen,) bool: the rows it
         drops. Cached until the topology changes.
@@ -584,7 +731,7 @@ class BatchPowerFlow:
         dropped = torch.zeros(n_scen, dtype=torch.bool, device=self._dev)
         if topo is not None:
             nz = topo.nonzero().cpu().numpy()
-            ragged = [[] for _ in range(n_scen)]
+            ragged: list[list[int]] = [[] for _ in range(n_scen)]
             for r, c in nz:
                 ragged[int(r)].append(int(c))
             disc, buses = self._solver._s.preview_row_masks(ragged)
@@ -597,26 +744,28 @@ class BatchPowerFlow:
         self._rd_masks = (masked, dropped, topo)
         return masked, dropped
 
-    def _slack_prepass(self, P, gen_p_in, gen_off, n_scen):
+    def _slack_prepass(self, p_pu: Tensor, gen_p_in: Tensor, gen_off: Tensor | None,
+                       n_scen: int) -> Tensor:
         """lightsim2grid's redistribute_slack pre-pass, differentiable (see the
-        module docstring): returns P with each row's correction added, and
+        module docstring): returns P (``p_pu``) with each row's correction added, and
         queues the units it saturated for the session's row weights."""
-        rd = self._rd
+        rd = cast(_SlackUnits, self._rd)   # read by the redistribute_slack setter
         sn = self.sn_mva
         masked, dropped = self._row_masks(n_scen)
-        Mf = masked.to(P.dtype)
+        Mf = masked.to(p_pu.dtype)
         # what each row loses: its island's net injection (minus the shunts the
         # AC Sbus does not carry), the generators it disconnects and what its
         # injections take out of the balance of the grid's set-points (P left
         # the disconnected generators out: put back, the line above counts them)
-        lost = (P * Mf).sum(1) * sn - Mf @ rd["shunt"]
+        lost = (p_pu * Mf).sum(1) * sn - Mf @ rd["shunt"]
+        off: Tensor | None = None
         if gen_off is not None:
             off = gen_off & rd["gen_in_grid"].unsqueeze(0)
-            lost = lost + (gen_p_in * off.to(P.dtype)).sum(1)
+            lost = lost + (gen_p_in * off.to(p_pu.dtype)).sum(1)
         if np.isfinite(rd["base_p_mw"]):
-            lost = lost + rd["base_p_mw"] - P.sum(1) * sn
-            if gen_off is not None:
-                lost = lost - (gen_p_in * off.to(P.dtype)).sum(1)
+            lost = lost + rd["base_p_mw"] - p_pu.sum(1) * sn
+            if off is not None:
+                lost = lost - (gen_p_in * off.to(p_pu.dtype)).sum(1)
         lost = torch.where(dropped, torch.zeros_like(lost), lost)
         if self._sweep.outer_loops:
             # the rows' DistributedSlack loop shares it before their first solve; for the
@@ -624,10 +773,10 @@ class BatchPowerFlow:
             lost_np = lost.detach().cpu().numpy().astype(np.float64)
             lost_np[~(np.abs(lost_np) > 1e-6)] = np.nan
             self._pending_ext_lost = lost_np.tolist()
-            return P
+            return p_pu
         if rd["n"] == 0:
             self._queue_ext_sat([[] for _ in range(n_scen)])
-            return P
+            return p_pu
 
         # the units that stay, at their row set-point (generator convention)
         is_gen = rd["is_gen"].unsqueeze(0)
@@ -643,7 +792,7 @@ class BatchPowerFlow:
             np.ascontiguousarray(pool.cpu().numpy(), dtype=np.int32),
             rd["weight_np"], rd["min_np"], rd["max_np"],
             np.ascontiguousarray(lost.detach().cpu().numpy(), dtype=np.float64))
-        new = torch.as_tensor(new_np, dtype=P.dtype, device=self._dev)
+        new = torch.as_tensor(new_np, dtype=p_pu.dtype, device=self._dev)
         clamped = torch.as_tensor(clamped_np, device=self._dev).bool() & pool
         # the exact values of the host loop, the derivative of the linear map
         # the loop is for this clamped set
@@ -651,7 +800,7 @@ class BatchPowerFlow:
         dp_clamped = torch.where(clamped & ~kept_old, new - inj, torch.zeros_like(inj))
         free = pool & ~clamped
         w = rd["weight"].unsqueeze(0).expand(n_scen, -1)
-        w_free = (w * free.to(P.dtype)).sum(1, keepdim=True)
+        w_free = (w * free.to(p_pu.dtype)).sum(1, keepdim=True)
         rest = (lost - dp_clamped.sum(1)).unsqueeze(1)
         dp_free = torch.where(free & (w_free > 0), w * rest / torch.where(w_free > 0, w_free, torch.ones_like(w_free)),
                               torch.zeros_like(inj))
@@ -659,60 +808,60 @@ class BatchPowerFlow:
         dp_lin = torch.where(shares & pool, dp_clamped + dp_free, torch.zeros_like(inj))
         dp_host = torch.where(pool, new - inj.detach(), torch.zeros_like(inj))
         dp = dp_host + (dp_lin - dp_lin.detach())
-        P = P.index_add(1, rd["bus"], dp / sn)
+        p_pu = p_pu.index_add(1, rd["bus"], dp / sn)
 
-        sat = [np.flatnonzero(row).tolist() for row in np.asarray(sat_np, dtype=bool)]
+        sat: list[list[int]] = [np.flatnonzero(row).tolist() for row in np.asarray(sat_np, dtype=bool)]
         self._queue_ext_sat(sat)
-        return P
+        return p_pu
 
-    def _queue_ext_sat(self, sat):
+    def _queue_ext_sat(self, sat: list[list[int]]) -> None:
         self._pending_ext_sat = sat
 
     # --------------------------------------------------------------- results
-    def get_disconnected(self):
+    def get_disconnected(self) -> IntArray:
         """(n_scen,) int: 1 where the last call dropped the row (NaN)."""
         return self._sweep.get_disconnected()
 
     @property
-    def reserved_switchable_buses(self):
+    def reserved_switchable_buses(self) -> IntArray:
         """(k,) int ndarray: AC-solver buses currently owning a reserved Vm
         column + Q equation for ``gen_status`` (empty without generator
         contingencies) -- see ``ScenarioSweepGPU.reserved_switchable_buses``."""
         return self._sweep.reserved_switchable_buses
 
-    def last_residuals(self):
+    def last_residuals(self) -> NDArray[np.floating[Any]]:
         """(n_scen,) float: ``‖F‖∞`` of each row after the last call."""
         return self._solver.residuals.to_numpy()
 
-    def converged(self, tol=1e-6):
+    def converged(self, tol: float = 1e-6) -> BoolArray:
         """(n_scen,) bool: residual <= tol after the last call."""
         return self.last_residuals() <= tol
 
     @property
-    def timings(self):
+    def timings(self) -> BatchTimings:
         """:class:`BatchTimings` of the last call (+ cumulative adjoint counters)."""
         return self._solver.timings
 
-    def effective_options(self):
+    def effective_options(self) -> OptionsReport:
         """:class:`gpusim2grid.OptionsReport` of the last forward (see
         :meth:`gpusim2grid.ScenarioSweepGPU.effective_options`)."""
         return self._solver.effective_options()
 
-    def diagnostic_data(self):
+    def diagnostic_data(self) -> DiagnosticsReport:
         """:class:`gpusim2grid.DiagnosticsReport` of the last forward (and of the backward
         passes before it; see :meth:`gpusim2grid.ScenarioSweepGPU.diagnostic_data`)."""
         return self._solver.diagnostic_data()
 
     @property
-    def sweep(self):
+    def sweep(self) -> ScenarioSweepGPU:
         """The underlying :class:`gpusim2grid.ScenarioSweepGPU` (escape hatch)."""
         return self._sweep
 
     @property
-    def device(self):
+    def device(self) -> torch.device:
         return self._dev
 
-    def compute_flows(self, V, taps_from=None):
+    def compute_flows(self, V: Tensor, taps_from: Tensor | None = None) -> dict[str, Tensor]:
         """Branch flows (``p_or_mw``, ``q_or_mvar``, ``p_ex_mw``, ``q_ex_mvar``,
         ``i_or_a``, ``i_ex_a``) of shape ``(n_scen, n_branch)`` from ``V``
         ``(n_scen, n_bus)``; pure torch, differentiable. Branches a row tripped
@@ -726,7 +875,7 @@ class BatchPowerFlow:
         ``taps_from`` (the tensor that forward returned); without it, it is
         refused rather than given another forward's taps."""
         yff, yft, ytf, ytt = self._yff, self._yft, self._ytf, self._ytt
-        moved = None
+        moved: _MovedTaps | None = None
         if self._sweep.outer_loops:
             src = V if taps_from is None else taps_from
             found, moved = self._outer_taps_of(src)
@@ -753,7 +902,7 @@ class BatchPowerFlow:
                                     self._bus_vn_kv, self.sn_mva)
 
     # --------------------------------------------------------------- helpers
-    def _register_outer_taps(self, V, moved):
+    def _register_outer_taps(self, V: Tensor, moved: _MovedTaps | None) -> None:
         """Remember the taps (or None: none moved) the forward returning V settled on, for
         as long as V lives: keyed by V's data pointer and shape, so that a view of V as a
         whole finds them and a slice or another tensor does not"""
@@ -762,7 +911,7 @@ class BatchPowerFlow:
         self._outer_taps[key] = (ref, moved)
         weakref.finalize(V, _drop_outer_taps, self._outer_taps, key, ref)
 
-    def _outer_taps_of(self, V):
+    def _outer_taps_of(self, V: object) -> tuple[bool, _MovedTaps | None]:
         """(found, taps) of the live forward output V is (a view of)"""
         if not isinstance(V, Tensor):
             return False, None
@@ -771,12 +920,12 @@ class BatchPowerFlow:
             return False, None
         return True, entry[1]
 
-    def _infer_n_scen(self, *inputs):
-        n = None
+    def _infer_n_scen(self, *inputs: _Input | None) -> int:
+        n: int | None = None
         for x in inputs:
             if x is None:
                 continue
-            shape = tuple(x.shape) if hasattr(x, "shape") else np.shape(x)
+            shape = tuple(cast(Any, x).shape) if hasattr(x, "shape") else np.shape(x)
             if len(shape) != 2:
                 raise ValueError(
                     f"every input must be 2-D (n_scenarios, n_elements); got shape {shape}")
@@ -794,9 +943,10 @@ class BatchPowerFlow:
             raise ValueError("the number of scenarios must be > 0")
         return n
 
-    def _as_input(self, x, n_cols, base, n_scen, name):
-        if x is None:
-            return base.unsqueeze(0).expand(n_scen, n_cols)
+    def _as_input(self, x: _Input | None, n_cols: int, base: Tensor | None, n_scen: int,
+                  name: str) -> Tensor:
+        if x is None:   # (only called with base None for an input that is given)
+            return cast(Tensor, base).unsqueeze(0).expand(n_scen, n_cols)
         if isinstance(x, Tensor):
             t = x.to(device=self._dev, dtype=self._rdtype)
         else:
@@ -806,7 +956,7 @@ class BatchPowerFlow:
                 f"'{name}' must have shape ({n_scen}, {n_cols}), got {tuple(t.shape)}")
         return t
 
-    def _as_status(self, x, n_cols, n_scen, name):
+    def _as_status(self, x: _Input | None, n_cols: int, n_scen: int, name: str) -> Tensor:
         if x is None:
             return torch.ones(n_scen, n_cols, dtype=torch.bool, device=self._dev)
         if isinstance(x, Tensor):
@@ -818,7 +968,8 @@ class BatchPowerFlow:
                 f"'{name}' must have shape ({n_scen}, {n_cols}), got {tuple(t.shape)}")
         return t
 
-    def _apply_topology(self, line_status, trafo_status, n_scen):
+    def _apply_topology(self, line_status: _Input | None, trafo_status: _Input | None,
+                        n_scen: int) -> None:
         """Decide what the session's topology must be for this call; the
         ragged list (if any) is handed over by the op AFTER the injections
         (the session checks the row counts against them)."""
@@ -846,18 +997,18 @@ class BatchPowerFlow:
             cols = nz[:, 1].cpu().numpy()
             counts = np.bincount(rows, minlength=n_scen)
             splits = np.split(cols, np.cumsum(counts)[:-1])
-            ragged = [c.tolist() for c in splits]
+            ragged: list[list[int]] = [c.tolist() for c in splits]
         else:
             ragged = [[] for _ in range(n_scen)]
         self._pending_topology = ragged
         self._pending_topology_mask = tripped.clone()
 
-    def _apply_gen_v_conflicts(self, gen_v, n_scen):
+    def _apply_gen_v_conflicts(self, gen_v: Tensor | None, n_scen: int) -> None:
         """Rows asking one bus for two different |V| (see the module docstring)
         are handed to the session as skipped rows; the session mask is cleared
         again once no row conflicts. Same pending pattern as the topology."""
         self._pending_skip = None
-        bad = None
+        bad: BoolArray | None = None
         if gen_v is not None and self._shared_cols is not None:
             v = gen_v.detach()[:, self._shared_cols]
             finite = torch.isfinite(v)
@@ -884,7 +1035,7 @@ class BatchPowerFlow:
         elif self._skip_in_session:
             self._pending_skip = "clear"
 
-    def _apply_shunt_status(self, shunt_status, n_scen):
+    def _apply_shunt_status(self, shunt_status: _Input | None, n_scen: int) -> None:
         """Same contract as _apply_gen_status for the shunt mask (an admittance:
         handed to the session, which edits the rows' Ybus)."""
         self._pending_shunt_off = None
@@ -900,7 +1051,7 @@ class BatchPowerFlow:
             self._pending_shunt_off = np.ascontiguousarray(shunt_off.cpu().numpy(), dtype=bool)
             self._pending_shunt_off_mask = shunt_off.clone()
 
-    def _apply_load_status(self, load_status, n_scen):
+    def _apply_load_status(self, load_status: _Input | None, n_scen: int) -> Tensor | None:
         """Returns the (n_scen, n_load) bool "disconnected" mask to apply to the
         injections (None without load_status). With the outer loops the session
         gets it too, same contract as _apply_gen_status: their row view must see
@@ -922,7 +1073,7 @@ class BatchPowerFlow:
                 self._pending_load_off_mask = load_off.clone()
         return load_off
 
-    def _apply_gen_status(self, gen_status, n_scen):
+    def _apply_gen_status(self, gen_status: _Input | None, n_scen: int) -> Tensor | None:
         """Same contract as _apply_topology for the generator mask. Returns the
         (n_scen, n_gen) bool "disconnected" mask to apply to the injections
         (None when no generator is off), and queues the session mask when it
@@ -950,7 +1101,7 @@ class BatchPowerFlow:
         return gen_off if bool(gen_off.any()) else None
 
 
-def _device_index(sweep):
+def _device_index(sweep: ScenarioSweepGPU) -> int:
     """CUDA ordinal the session lives on (the facade normalises ``device``)."""
     try:
         return int(torch.from_dlpack(sweep.solver.v_base_dlpack()).device.index)
@@ -964,13 +1115,15 @@ class _BatchPowerFlowOp(torch.autograd.Function):
     (P, Q) from the element inputs so autograd gets their gradients for free."""
 
     @staticmethod
-    def forward(ctx, P: Tensor, Q: Tensor, gen_v, gen_p, pf: BatchPowerFlow) -> Tensor:
+    def forward(ctx: Any, P: Tensor, Q: Tensor, gen_v: Tensor | None, gen_p: Tensor | None,
+                pf: BatchPowerFlow) -> Tensor:
         solver = pf._solver
         dev = pf._dev
         stream = torch.cuda.current_stream(dev).cuda_stream
 
         S = torch.complex(P, Q).contiguous()
-        solver.set_injections_dlpack(S.__dlpack__(), stream)
+        # torch types __dlpack__ loosely
+        solver.set_injections_dlpack(cast("CapsuleType", S.__dlpack__()), stream)
         if gen_p is not None:
             # the outer loops start each row's units from its own set-points (DistributedSlack,
             # ReactiveLimits' capability curves)
@@ -1020,7 +1173,8 @@ class _BatchPowerFlowOp(torch.autograd.Function):
             pf._pending_gen_off = None
             pf._pending_gen_off_mask = None
         if gen_v is not None:
-            solver.set_gen_v_dlpack(gen_v.detach().contiguous().__dlpack__(), pf._gen_v_bus_np, stream)
+            gen_v_cap = cast("CapsuleType", gen_v.detach().contiguous().__dlpack__())
+            solver.set_gen_v_dlpack(gen_v_cap, pf._gen_v_bus_np, stream)
             pf._gen_v_in_session = True
         elif pf._gen_v_in_session:
             solver.clear_gen_v()
@@ -1078,7 +1232,7 @@ class _BatchPowerFlowOp(torch.autograd.Function):
         # The outer loops: the taps they settled on (compute_flows), and what each row's
         # last inner solve held (lightsim2grid's AdjointSolveInfo), read off the session
         if pf._sweep.outer_loops:
-            moved = None
+            moved: _MovedTaps | None = None
             rows, trafos, blocks = solver._s.get_outer_trafo_blocks()
             if len(rows):
                 moved = (
@@ -1093,8 +1247,16 @@ class _BatchPowerFlowOp(torch.autograd.Function):
             pq = torch.zeros(V.shape, dtype=torch.bool, device=dev)
             lost = torch.zeros(V.shape[0], n_grp, dtype=torch.bool, device=dev)
             # gathered on the host, uploaded once each (not one copy and scatter per row)
-            pq_r, pq_b, lost_r, lost_g, fix_r, fix_g = [], [], [], [], [], []
-            sl_r, sl_g, sl_row, sl_c = [], [], [], []
+            pq_r: list[int] = []
+            pq_b: list[int] = []
+            lost_r: list[int] = []
+            lost_g: list[int] = []
+            fix_r: list[int] = []
+            fix_g: list[int] = []
+            sl_r: list[int] = []
+            sl_g: list[int] = []
+            sl_row: list[int] = []
+            sl_c: list[float] = []
             for r, rr in enumerate(res):
                 b = rr.pq_buses
                 if b:
@@ -1114,7 +1276,7 @@ class _BatchPowerFlowOp(torch.autograd.Function):
                     sl_row.append(row)
                     sl_c.append(c)
 
-            def _idx(x):
+            def _idx(x: list[int]) -> Tensor:
                 return torch.as_tensor(np.asarray(x, dtype=np.int64), device=dev)
             if pq_r:
                 pq[_idx(pq_r), _idx(pq_b)] = True
@@ -1144,7 +1306,8 @@ class _BatchPowerFlowOp(torch.autograd.Function):
         return V
 
     @staticmethod
-    def backward(ctx, grad_V: Tensor):
+    def backward(  # pyright: ignore[reportIncompatibleMethodOverride]  # one output: one gradient
+            ctx: Any, grad_V: Tensor) -> tuple[Tensor | None, ...]:
         pf = ctx.pf
         solver = pf._solver
         V, gen_v = ctx.saved_tensors

@@ -27,17 +27,57 @@ Lives under ``contingency_analysis/`` next to ``_physical_checks`` for the same
 reason: it is shared by the two batch sessions that know contingencies.
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar
+
 import numpy as np
 
-__all__ = ["SlackRedistributionEngineMixin", "SlackRedistributionFacadeMixin"]
+if TYPE_CHECKING:
+    from .._gpusim2grid import ContingencyAnalysisSession, ScenarioSweepSession, SlackRedistributionData
+    from .._typing import ArrayLike, LSGrid, NDArray
+    from ..enums import ReferenceSlackLike, ReferenceSlackName
+
+__all__ = [
+    "SlackRedistributionEngineMixin",
+    "SlackRedistributionFacadeMixin",
+    "SlackRedistributionReportDict",
+]
 
 
-class SlackRedistributionEngineMixin:
+def _i32(a: ArrayLike) -> NDArray[np.int32]:
+    return np.ascontiguousarray(a, dtype=np.int32)
+
+
+def _f64(a: ArrayLike) -> NDArray[np.float64]:
+    return np.ascontiguousarray(a, dtype=np.float64)
+
+
+class SlackRedistributionReportDict(TypedDict):
+    """``get_slack_redistribution_report()``: (n_rows,) arrays, one entry per row."""
+
+    mismatch_mw: NDArray[np.float64]
+    not_distributed_mw: NDArray[np.float64]
+    nb_participants: NDArray[np.int32]
+    nb_saturated: NDArray[np.int32]
+    nb_rounds: NDArray[np.int32]
+    all_saturated: NDArray[np.bool_]
+
+
+#: the compiled session of an engine carrying :class:`SlackRedistributionEngineMixin`
+_SlackSession = TypeVar("_SlackSession", "ContingencyAnalysisSession", "ScenarioSweepSession")
+
+
+class SlackRedistributionEngineMixin(Generic[_SlackSession]):
     """For the engine classes: expects ``self._s`` to be the compiled
-    session."""
+    session. Generic in that session's type
+    (``SlackRedistributionEngineMixin[ScenarioSweepSession]``)."""
+
+    _s: _SlackSession
 
     @property
-    def redistribute_slack(self):
+    def redistribute_slack(self) -> bool:
         """bool: share what each row loses on the remaining slack units BEFORE
         the solve, OpenLoadFlow's ``DistributedSlack`` way (bounded by each
         unit's ``[min_p, max_p]``, a saturated unit leaving that row's slack) --
@@ -47,17 +87,17 @@ class SlackRedistributionEngineMixin:
         return self._s.redistribute_slack
 
     @redistribute_slack.setter
-    def redistribute_slack(self, value):
+    def redistribute_slack(self, value: bool) -> None:
         if bool(value) != value:
             raise ValueError("The `redistribute_slack` attribute must be a boolean.")
         self._s.redistribute_slack = bool(value)
 
     @property
-    def has_slack_redistribution_data(self):
+    def has_slack_redistribution_data(self) -> bool:
         """bool: whether the slack participants of the pre-pass are set."""
         return self._s.has_slack_redistribution_data
 
-    def set_slack_redistribution_data(self, data):
+    def set_slack_redistribution_data(self, data: SlackRedistributionData | Sequence[Any]) -> None:
         """Hand in the slack participants of the pre-pass -- a
         ``SlackRedistributionData`` (``_gpusim2grid._extract_slack_
         redistribution_data_from_lsgrid``; the facades do it from the grid) or,
@@ -84,8 +124,7 @@ class SlackRedistributionEngineMixin:
         if not isinstance(data, SlackRedistributionData):
             (kind, el_id, bus_solver, weight, min_p, max_p, target_p,
              gen_bus, gen_target_p, n_sto, shunt_p, sn_mva, *optional) = data
-            i32 = lambda a: np.ascontiguousarray(a, dtype=np.int32)       # noqa: E731
-            f64 = lambda a: np.ascontiguousarray(a, dtype=np.float64)     # noqa: E731
+            i32, f64 = _i32, _f64
             data = SlackRedistributionData(i32(kind), i32(el_id), i32(bus_solver), f64(weight),
                                            f64(min_p), f64(max_p), f64(target_p), i32(gen_bus),
                                            f64(gen_target_p), int(n_sto), f64(shunt_p),
@@ -95,7 +134,7 @@ class SlackRedistributionEngineMixin:
         self._s.set_slack_redistribution_data(data)
 
     @property
-    def auto_reference_slack(self):
+    def auto_reference_slack(self) -> bool:
         """bool: with ``handle_disconnected_grid`` and the distributed slack,
         make the angle reference the slack participant stranded by the fewest
         rows (lightsim2grid PR #216's batch rule; ties: higher weight, then
@@ -106,16 +145,16 @@ class SlackRedistributionEngineMixin:
         return self._s.auto_reference_slack
 
     @auto_reference_slack.setter
-    def auto_reference_slack(self, value):
+    def auto_reference_slack(self, value: bool) -> None:
         self._s.auto_reference_slack = bool(value)
 
     @property
-    def reference_bus(self):
+    def reference_bus(self) -> int:
         """int: the solver bus the current base state uses as angle reference
         (-1: none, e.g. without the distributed slack)."""
         return self._s.reference_bus
 
-    def get_slack_redistribution_report(self):
+    def get_slack_redistribution_report(self) -> SlackRedistributionReportDict:
         """dict of (n_rows,) arrays, what the pre-pass did on each row of the
         last run() (lightsim2grid's ``SlackRedistributionReport``, one entry
         per row, caller's row order): ``mismatch_mw`` (what had to be shared,
@@ -135,12 +174,22 @@ class SlackRedistributionEngineMixin:
         }
 
 
-class SlackRedistributionFacadeMixin:
+#: the engine of a facade carrying :class:`SlackRedistributionFacadeMixin`
+_SlackEngine = TypeVar("_SlackEngine", bound="SlackRedistributionEngineMixin[Any]")
+
+
+class SlackRedistributionFacadeMixin(Generic[_SlackEngine]):
     """For the ``*GPU`` facades: expects ``self._inner`` (an engine carrying
     :class:`SlackRedistributionEngineMixin`) and ``self._grid`` (the
-    lightsim2grid grid, or None in explicit-array mode)."""
+    lightsim2grid grid, or None in explicit-array mode). Generic in the engine's type
+    (``SlackRedistributionFacadeMixin[_ScenarioSweepSolver]``)."""
 
-    def set_slack_redistribution_data_from_grid(self, grid=None):
+    _inner: _SlackEngine
+    _grid: LSGrid | None
+    #: whether the pre-pass data is the grid's (``set_gen_slack_weights`` reads it again)
+    _slack_rd_from_grid: bool
+
+    def set_slack_redistribution_data_from_grid(self, grid: LSGrid | None = None) -> None:
         """Read the slack participants of the pre-pass off the lightsim2grid
         grid (the one this object was built from, unless ``grid`` is given):
         the generators and storage units of the distributed slack with their
@@ -150,14 +199,17 @@ class SlackRedistributionFacadeMixin:
         turned on (so limits set on the grid after construction are seen)."""
         # the units a scenario sweep's rows give slack weights of their own (set_gen_slack_weights)
         # are listed too (weight 0 where they are not participants: inert unless a row brings them in)
-        gen_rw, sto_rw = getattr(self, "_row_weighted_unit_ids", lambda: ([], []))()
+        row_weighted: Callable[[], tuple[Iterable[int], Iterable[int]]] = getattr(
+            self, "_row_weighted_unit_ids", lambda: ([], []))
+        gen_rw, sto_rw = row_weighted()
         self._inner.set_slack_redistribution_data(
             self._slack_redistribution_data_off_grid(grid, gen_rw, sto_rw))
         # the grid's (as the factory's at construction): a scenario sweep's set_gen_slack_weights
         # reads it again (explicit data it leaves alone)
         self._slack_rd_from_grid = True
 
-    def _slack_redistribution_data_off_grid(self, grid, gen_rw, sto_rw):
+    def _slack_redistribution_data_off_grid(self, grid: LSGrid | None, gen_rw: Iterable[int],
+                                            sto_rw: Iterable[int]) -> SlackRedistributionData:
         """The data :meth:`set_slack_redistribution_data_from_grid` hands the session, with
         `gen_rw` / `sto_rw` the row-weighted units -- built only, nothing set."""
         from .. import _gpusim2grid as _cpp
@@ -175,7 +227,7 @@ class SlackRedistributionFacadeMixin:
         return _cpp._extract_slack_redistribution_data_from_lsgrid(grid, self._inner._s.n_bus,
                                                                    list(gen_rw), list(sto_rw))
 
-    def set_slack_redistribution_data(self, data):
+    def set_slack_redistribution_data(self, data: SlackRedistributionData | Sequence[Any]) -> None:
         """Explicit-array mode counterpart of
         :meth:`set_slack_redistribution_data_from_grid` -- see the engine's
         ``set_slack_redistribution_data`` for the arrays."""
@@ -183,7 +235,7 @@ class SlackRedistributionFacadeMixin:
         self._slack_rd_from_grid = False
 
     @property
-    def redistribute_slack(self):
+    def redistribute_slack(self) -> bool:
         """bool: share what each row loses -- the island a contingency cuts
         off with ``handle_disconnected_grid``, and (scenario sweep) the
         generators a row disconnects and the imbalance its own injections
@@ -206,20 +258,20 @@ class SlackRedistributionFacadeMixin:
         return self._inner.redistribute_slack
 
     @redistribute_slack.setter
-    def redistribute_slack(self, value):
+    def redistribute_slack(self, value: bool) -> None:
         if bool(value) != value:
             raise ValueError("The `redistribute_slack` attribute must be a boolean.")
         if value and self._grid is not None:
             self.set_slack_redistribution_data_from_grid()
         self._inner.redistribute_slack = bool(value)
 
-    def get_slack_redistribution_report(self):
+    def get_slack_redistribution_report(self) -> SlackRedistributionReportDict:
         """dict of (n_rows,) arrays: what the pre-pass did on each row of the
         last ``compute()`` -- see the engine's method of the same name."""
         return self._inner.get_slack_redistribution_report()
 
     @property
-    def reference_slack(self):
+    def reference_slack(self) -> ReferenceSlackName:
         """str: how the angle reference of a ``handle_disconnected_grid``
         batch is chosen -- ``"auto"`` (default): the distributed-slack
         participant stranded by the fewest rows, as lightsim2grid's own batch
@@ -231,12 +283,12 @@ class SlackRedistributionFacadeMixin:
         return "auto" if self._inner.auto_reference_slack else "grid"
 
     @reference_slack.setter
-    def reference_slack(self, value):
+    def reference_slack(self, value: ReferenceSlackLike) -> None:
         if value not in ("auto", "grid"):
             raise ValueError(f"reference_slack must be 'auto' or 'grid', got {value!r}")
         self._inner.auto_reference_slack = (value == "auto")
 
     @property
-    def reference_bus(self):
+    def reference_bus(self) -> int:
         """int: the solver bus the current base state uses as angle reference."""
         return self._inner.reference_bus

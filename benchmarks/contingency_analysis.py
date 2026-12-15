@@ -2,16 +2,21 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import argparse
 import subprocess
+
 import numpy as np
 from lightsim2grid.contingencyAnalysis import ContingencyAnalysisCPP
+
 from gpusim2grid import ContingencyAnalysisGPU, warmup
 from gpusim2grid.compilation_options import is_fp32
+
 from _grid_setup import load_grid
 
 
-def get_parser():
+def get_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="GPU contingency analysis benchmark")
     parser.add_argument("--grid_name", default="l2rpn_idf_2023",
                         help="grid2op env name or pandapower network name (default: l2rpn_idf_2023)")
@@ -40,7 +45,7 @@ def get_parser():
     return parser
 
 
-def main(args):
+def main(args: argparse.Namespace) -> None:
     grid_name = args.grid_name
     grid, v_init, v_res, n_sub, v_init_ca, vn_kv = load_grid(grid_name)
     tol_conv = float(args.tol_conv)
@@ -72,6 +77,7 @@ def main(args):
             max_ = n_branches
     else:
         cont_ids_both = None
+        cont_ids_gpu_only = np.empty(0, dtype=int)
         max_ = None
 
     ca_ref = ContingencyAnalysisCPP(grid)
@@ -105,7 +111,7 @@ def main(args):
     # Each contingency disconnects exactly one branch (N-1).
     # cont_branch_ids[c] = [branch_id] for contingency c.
     cont_branch_ids = [[l] for l in range(n_lines)] + [[n_lines + t] for t in range(n_trafos)]
-    if max_ is not None:
+    if max_ is not None and cont_ids_both is not None:   # set together
         print(f"Simulating {max_} / {n_branches} random contingencies")
         n_conts_id_simul = [cont_branch_ids[i] for i in cont_ids_both]
         n_conts_id_simul += [cont_branch_ids[i] for i in cont_ids_gpu_only]
@@ -262,7 +268,7 @@ def main(args):
     print(f"Full timings repr: {timings}")
 
 
-def get_gpu_mdl():
+def get_gpu_mdl() -> str:
     line_as_bytes = subprocess.check_output("nvidia-smi -L", shell=True)
     line = line_as_bytes.decode("ascii")
     _, line = line.split(":", 1)

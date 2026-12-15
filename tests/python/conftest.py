@@ -8,11 +8,51 @@ Shared fixtures for gpusim2grid pytest suite.
 Grid: IEEE 14-bus (pandapower case14 → lightsim2grid).
 Scope: session — the grid solve is expensive; all tests share the same objects.
 """
+from __future__ import annotations
+
 import os
+from typing import TYPE_CHECKING, TypedDict
 
 import numpy as np
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csc_matrix, csr_matrix
+
+from gpusim2grid._typing import ComplexArray, FloatArray, IntArray, LSGrid
+
+if TYPE_CHECKING:
+    from gpusim2grid._ls2g_utils import BranchDataArgs
+
+#: one Ybus entry of a branch: (row, col, real part, imaginary part)
+Triplet = tuple[int, int, float, float]
+
+
+class BaseCase(TypedDict):
+    """``ieee14_base_case``: the solved IEEE 14 base case."""
+
+    grid: LSGrid
+    n_bus: int
+    Ybus: csc_matrix
+    Sbus: ComplexArray
+    dcYbus: csc_matrix
+    dcSbus: FloatArray
+    pv: IntArray
+    pq: IntArray
+    slack: IntArray
+    slack_weights: FloatArray
+    v_init_dc: ComplexArray
+    v_init: ComplexArray
+    v_ref: ComplexArray
+
+
+class SolverWithFlows(TypedDict):
+    """``ieee14_solver_with_flows``: N-1 branch flows of the GPU solver on IEEE 14."""
+
+    or_amps: FloatArray
+    residuals: FloatArray
+    cont_branch_ids: list[list[int]]
+    n_lines: int
+    n_trafos: int
+    n_branches: int
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +158,7 @@ def parity_tol(kind: str) -> float:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="session")
-def ieee14_grid():
+def ieee14_grid() -> LSGrid:
     """lightsim2grid GridModel for the IEEE 14-bus network.
 
     Solver is set to KLU (same as the production pipeline) so that the
@@ -127,10 +167,10 @@ def ieee14_grid():
     import pandapower.networks as pn
 
     try:
-        from lightsim2grid.network import init_from_pandapower
         from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+        from lightsim2grid.network import init_from_pandapower
 
-        grid = init_from_pandapower(pn.case14())
+        grid: LSGrid = init_from_pandapower(pn.case14())
         grid.change_algorithm(AlgorithmType.NR_KLU)
     except ImportError:
         # Older lightsim2grid API.
@@ -138,12 +178,12 @@ def ieee14_grid():
         from lightsim2grid.solver import SolverType
 
         grid = init_from_pandapower(pn.case14())
-        grid.change_solver(SolverType.KLU)
+        grid.change_solver(SolverType.KLU)  # pyright: ignore[reportCallIssue, reportArgumentType]  # older API
     return grid
 
 
 @pytest.fixture(scope="session")
-def ieee14_base_case(ieee14_grid):
+def ieee14_base_case(ieee14_grid: LSGrid) -> BaseCase:
     """Fully solved base-case for the IEEE 14-bus network.
 
     Returns a dict with:
@@ -165,10 +205,10 @@ def ieee14_base_case(ieee14_grid):
     assert np.all(np.abs(v_ref) > 1e-6), "Reference AC solve produced zero voltages"
 
     # --- Matrices and index arrays ---
-    Ybus: csr_matrix = grid.get_Ybus_solver().copy()
-    Sbus: np.ndarray = grid.get_Sbus_solver().copy()
-    dcYbus: csr_matrix = grid.get_dcYbus_solver().copy()
-    dcSbus: np.ndarray = grid.get_dcSbus_solver().copy()
+    Ybus: csc_matrix = grid.get_Ybus_solver().copy()
+    Sbus: ComplexArray = grid.get_Sbus_solver().copy()
+    dcYbus: csc_matrix = grid.get_dcYbus_solver().copy()
+    dcSbus: FloatArray = grid.get_dcSbus_solver().copy()
 
     pv = grid.get_pv()
     pq = grid.get_pq()
@@ -197,7 +237,7 @@ def ieee14_base_case(ieee14_grid):
 # Contingency helpers
 # ---------------------------------------------------------------------------
 
-def branch_triplets(gridmodel, branch_id: int, *, is_powerline: bool = True):
+def branch_triplets(gridmodel: LSGrid, branch_id: int, *, is_powerline: bool = True) -> list[Triplet]:
     """Return the four (row, col, yr, yi) Ybus entries for a branch.
 
     These entries represent the admittance contribution of the branch.
@@ -213,7 +253,7 @@ def branch_triplets(gridmodel, branch_id: int, *, is_powerline: bool = True):
     ]
 
 
-def branch_data_arrays(grid):
+def branch_data_arrays(grid: LSGrid) -> tuple[BranchDataArgs, int, int]:
     """_ContingencyAnalysisSolver.set_branch_data args (effective π-model
     admittances) plus (n_lines, n_trafos).
 
@@ -231,11 +271,11 @@ def branch_data_arrays(grid):
     ytt_eff = np.concatenate((lines.get_yac_eff_22().copy(), trafos.get_yac_eff_22().copy()))
     vn_kv  = grid.get_bus_vn_kv().copy()
     sn_mva = grid.get_sn_mva()
-    branch_data = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, vn_kv, sn_mva)
+    branch_data: BranchDataArgs = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, vn_kv, sn_mva)
     return branch_data, len(lines), len(trafos)
 
 
-def branch_eff_triplet(branch_data, c):
+def branch_eff_triplet(branch_data: BranchDataArgs, c: int) -> list[Triplet]:
     """The four (row, col, yr, yi) Ybus entries for branch c, built from the
     effective admittances in branch_data.  Subtracting them from Ybus removes
     branch c — matching the patch _ContingencyAnalysisSolver applies internally.
@@ -243,15 +283,15 @@ def branch_eff_triplet(branch_data, c):
     branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff = branch_data[:6]
     i, j = int(branch_from[c]), int(branch_to[c])
     return [
-        (i, i, yff_eff[c].real, yff_eff[c].imag),
-        (j, j, ytt_eff[c].real, ytt_eff[c].imag),
-        (i, j, yft_eff[c].real, yft_eff[c].imag),
-        (j, i, ytf_eff[c].real, ytf_eff[c].imag),
+        (i, i, float(yff_eff[c].real), float(yff_eff[c].imag)),
+        (j, j, float(ytt_eff[c].real), float(ytt_eff[c].imag)),
+        (i, j, float(yft_eff[c].real), float(yft_eff[c].imag)),
+        (j, i, float(ytf_eff[c].real), float(ytf_eff[c].imag)),
     ]
 
 
 @pytest.fixture(scope="session")
-def ieee14_contingencies(ieee14_grid):
+def ieee14_contingencies(ieee14_grid: LSGrid) -> tuple[list[list[Triplet]], int, int]:
     """All N-1 contingencies for IEEE 14: one per line, then one per trafo.
 
     Returns (contingencies, n_lines, n_trafos).
@@ -270,7 +310,7 @@ def ieee14_contingencies(ieee14_grid):
 
 
 @pytest.fixture(scope="session")
-def ieee14_cpu_n1_reference(ieee14_grid, ieee14_base_case):
+def ieee14_cpu_n1_reference(ieee14_grid: LSGrid, ieee14_base_case: BaseCase) -> tuple[ComplexArray, int, int]:
     """Run ContingencyAnalysisCPP (lightsim2grid CPU reference) on IEEE 14.
 
     Returns (V_ref_2d, n_lines, n_trafos) where V_ref_2d has shape
@@ -286,7 +326,7 @@ def ieee14_cpu_n1_reference(ieee14_grid, ieee14_base_case):
     ca = ContingencyAnalysisCPP(grid)
     ca.add_all_n1()
     ca.compute(v_init_ca, 20, 1e-7)
-    V_ref = ca.get_voltages()          # shape: (n_ctg, 2*n_bus)
+    V_ref: ComplexArray = ca.get_voltages()          # shape: (n_ctg, 2*n_bus)
 
     lines = grid.get_lines()
     trafos = grid.get_trafos()
@@ -298,7 +338,7 @@ def ieee14_cpu_n1_reference(ieee14_grid, ieee14_base_case):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="session")
-def ieee14_solver_with_flows(ieee14_grid, ieee14_base_case):
+def ieee14_solver_with_flows(ieee14_grid: LSGrid, ieee14_base_case: BaseCase) -> SolverWithFlows:
     """Run _ContingencyAnalysisSolver on IEEE 14 and compute branch flows.
 
     Returns a dict with:
@@ -328,7 +368,7 @@ def ieee14_solver_with_flows(ieee14_grid, ieee14_base_case):
     vn_kv = grid.get_bus_vn_kv().copy()
     sn_mva = grid.get_sn_mva()
 
-    cont_branch_ids = [[l] for l in range(n_lines)] + [[n_lines + t] for t in range(n_trafos)]
+    cont_branch_ids: list[list[int]] = [[l] for l in range(n_lines)] + [[n_lines + t] for t in range(n_trafos)]
 
     solver = _ContingencyAnalysisSolver(
         d["Ybus"], d["v_init"].copy(), d["Sbus"],
@@ -359,11 +399,11 @@ def ieee14_solver_with_flows(ieee14_grid, ieee14_base_case):
 
 def compute_pq_mismatch(
     Ybus: csr_matrix,
-    V: np.ndarray,
-    Sbus: np.ndarray,
-    pv: np.ndarray,
-    pq: np.ndarray,
-) -> np.ndarray:
+    V: ComplexArray,
+    Sbus: ComplexArray,
+    pv: IntArray,
+    pq: IntArray,
+) -> FloatArray:
     """Return the NR mismatch vector F = [ΔP_pvpq | ΔQ_pq] (pu)."""
     Ibus = Ybus @ V
     Scalc = V * np.conj(Ibus)

@@ -23,7 +23,10 @@ system on the GPU and compare.
 Run:
     python examples/distributed_slack.py
 """
+from __future__ import annotations
+
 import warnings
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -31,17 +34,20 @@ from gpusim2grid import AcPfGPU
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from gpusim2grid.compilation_options import is_fp32
 
+if TYPE_CHECKING:
+    from gpusim2grid._typing import LSGrid
 
-def solved_multislack_grid():
+
+def solved_multislack_grid() -> LSGrid:
     """IEEE 14-bus with a 2nd weighted slack → genuine distributed slack (N=2)."""
     import pandapower as pp
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        net = pn.case14()
+        net: Any = pn.case14()   # a pandapowerNet: its tables are untyped attributes
         # Second slack on bus 3; both slacks absorb the mismatch by weight.
         pp.create_ext_grid(net, bus=3, vm_pu=1.0, va_degree=0.0, slack_weight=1.0)
         net.ext_grid.loc[0, "slack_weight"] = 1.0
@@ -55,7 +61,7 @@ def solved_multislack_grid():
     return grid
 
 
-def main():
+def main() -> None:
     print(f"gpusim2grid precision: {'FP32' if is_fp32 else 'FP64'}")
     if not have_ls2g_bridge:
         print("This build has no lightsim2grid C++ bridge; the augmented "

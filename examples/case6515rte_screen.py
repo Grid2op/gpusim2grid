@@ -14,17 +14,20 @@ Run:
     python examples/case6515rte_screen.py case14          # any pandapower case
     python examples/case6515rte_screen.py case6515rte 256 # case + batch_size
 """
+from __future__ import annotations
+
 import sys
 
 import numpy as np
 
-from _common import load_case, print_batch_timings
 from gpusim2grid import ContingencyAnalysisGPU
+
+from _common import load_case, print_batch_timings
 
 _RESIDUAL_CONVERGED = 1e-4
 
 
-def main(case="case6515rte", batch_size=256, handle_disconnected_grid=True):
+def main(case: str = "case6515rte", batch_size: int = 256, handle_disconnected_grid: bool = True) -> None:
     print(f"Loading {case} and solving the base case on the CPU ...")
     d = load_case(case)
     grid = d["grid"]

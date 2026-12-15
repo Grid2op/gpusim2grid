@@ -12,14 +12,18 @@ Usage (from gpusim2grid/benchmarks/):
     python run_benchmark_sweep.py --nb_iter 4 --output results.csv
 """
 
+from __future__ import annotations
+
 import argparse
 import csv
 import re
 import subprocess
 import sys
-from pathlib import Path
 import time
+from pathlib import Path
+
 import gpusim2grid
+
 from _aux_sweep import DO_SLEEP_BETWEEN
 
 # ---------------------------------------------------------------------------
@@ -199,7 +203,7 @@ def extend_batch_sizes_for_gpu(base_sizes: list[int]) -> list[int]:
     return sizes
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Sweep runner for contingency analysis benchmark")
     parser.add_argument("--nb_iters", nargs="+", type=int, default=NB_ITERS, help="NR iteration counts to sweep (default: 2 3 4 5 6)")
     parser.add_argument("--output", default="sweep_results.csv", help="Output CSV file (default: sweep_results.csv)")

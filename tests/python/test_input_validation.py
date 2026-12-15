@@ -18,60 +18,76 @@
 - a contingency the session refuses (an id out of range): not kept by the facade, nor
   half-built by the session.
 """
+from __future__ import annotations
+
 import subprocess
 import sys
 import textwrap
 import warnings
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge, is_fp32
+from gpusim2grid._typing import ArrayLike, BoolArray, ComplexArray, FloatArray, IntArray, LSGrid
+
+from conftest import requires_gpu
+
+if TYPE_CHECKING:
+    from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
 
 pytestmark = requires_gpu
 needs_bridge = pytest.mark.skipif(not have_ls2g_bridge, reason="needs the lightsim2grid C++ bridge")
 
-MAX_IT, TOL = 20, 1e-10
+MAX_IT: int = 20
+TOL: float = 1e-10
 # the GPU base case's tolerance: 1e-10 cannot be reached in FP32, which keeps the default
-GPU_TOL = {} if is_fp32 else {"tol_base": TOL}
+GPU_TOL: dict[str, Any] = {} if is_fp32 else {"tol_base": TOL}
 
 
-def _make_grid():
+def _make_grid() -> tuple[LSGrid, ComplexArray]:
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        grid = init_from_pandapower(pn.case14())
+        grid: LSGrid = init_from_pandapower(pn.case14())
     grid.change_algorithm("NR_KLU")
     v_ref = grid.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, TOL)
     assert v_ref.shape[0] > 0
     return grid, v_ref
 
 
+class Case(TypedDict):
+    grid: LSGrid
+    v_ref: ComplexArray
+    n_bus: int
+    buses: IntArray
+
+
 @pytest.fixture(scope="module")
-def case():
+def case() -> Case:
     grid, v_ref = _make_grid()
     return {"grid": grid, "v_ref": v_ref, "n_bus": grid.get_Ybus_solver().shape[0],
             "buses": np.asarray(grid.id_ac_solver_to_me(), dtype=int)}
 
 
-def _V(solver, n_rows, n_bus):
+def _V(solver: Any, n_rows: int, n_bus: int) -> ComplexArray:
     return solver.V_results.to_numpy().reshape(n_rows, n_bus)
 
 
-def _rep(a, n):
+def _rep(a: ArrayLike, n: int) -> FloatArray:
     return np.repeat(np.asarray(a, dtype=np.float64)[None, :], n, axis=0)
 
 
-def _elements(grid, n):
+def _elements(grid: LSGrid, n: int) -> tuple[FloatArray, FloatArray, FloatArray]:
     load_p, load_q = grid.get_loads_res_full()[:2]
     return _rep(load_p, n), _rep(load_q, n), _rep(grid.get_gen_target_p(), n)
 
 
 # ---------------------------------------------------------------- violation_capacity
-def _sessions(grid):
+def _sessions(grid: LSGrid) -> dict[str, ContingencyAnalysisGPU | ScenarioSweepGPU]:
     from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
     sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL)
@@ -109,15 +125,15 @@ def test_violation_settings_set_on_the_facade_take_effect(case, kind):
     n_lines = len(grid.get_lines())
     n_br = n_lines + len(grid.get_trafos())
     vn = np.asarray(grid.get_bus_vn_kv(), dtype=float)[case["buses"]]
+    obj: ContingencyAnalysisGPU | ScenarioSweepGPU
     if kind == "ca":
-        obj = ContingencyAnalysisGPU(grid, nb_iter=10, compute_limit_violations=True, **GPU_TOL)
-        obj.add_contingencies_by_branch_id([[0], [1]])
+        obj = ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_limit_violations=True, **GPU_TOL)
+        ca.add_contingencies_by_branch_id([[0], [1]])
+        ca.set_limits(0.1 * vn, 0.5 * vn, np.full(n_br, np.nan), np.full(n_br, np.nan), n_lines)
     else:
-        obj = ScenarioSweepGPU(grid, nb_iter=10, compute_limit_violations=True, **GPU_TOL)
-        obj.set_injections_from_elements(*_elements(grid, n_rows))
-    obj.set_limits(0.1 * vn, 0.5 * vn, np.full(n_br, np.nan), np.full(n_br, np.nan), n_lines) \
-        if kind == "ca" else obj._inner.set_limits(0.1 * vn, 0.5 * vn, np.full(n_br, np.nan),
-                                                   np.full(n_br, np.nan), n_lines)
+        obj = sw = ScenarioSweepGPU(grid, nb_iter=10, compute_limit_violations=True, **GPU_TOL)
+        sw.set_injections_from_elements(*_elements(grid, n_rows))
+        sw._inner.set_limits(0.1 * vn, 0.5 * vn, np.full(n_br, np.nan), np.full(n_br, np.nan), n_lines)
     obj.violation_capacity = 1
     assert obj._inner.violation_capacity == 1
     obj.compute(batch_size=4)
@@ -137,7 +153,7 @@ def test_violation_settings_set_on_the_facade_take_effect(case, kind):
 
 
 # ------------------------------------------------------- benchmark_cudss_batch_raw
-_BAD_CSR = {
+_BAD_CSR: dict[str, tuple[list[int], list[int]]] = {
     # (indptr, indices) of a 3x3 matrix with 5 entries, each broken one way
     "index_past_dim":  ([0, 2, 3, 5], [0, 1, 1, 0, 3]),
     "negative_index":  ([0, 2, 3, 5], [0, 1, 1, -1, 2]),
@@ -214,7 +230,7 @@ def test_engine_normalises_overlapping_lists(case, solver_atol):
 
 
 # ------------------------------------------- ScenarioSweepGPU shunt / load masks
-def _shunt_mask(grid, n):
+def _shunt_mask(grid: LSGrid, n: int) -> BoolArray:
     m = np.zeros((n, len(grid.get_shunts())), dtype=bool)
     m[0, 0] = True
     return m
@@ -310,6 +326,7 @@ def test_load_mask_disconnecting_nothing_clears_it(case, solver_atol):
     mask = np.zeros((2, len(grid.get_loads())), dtype=bool)
     mask[0, 3] = True
     sw.set_contingency_loads(mask)
+    assert sw._elements is not None
     p_mw, q_mvar = build_bus_injections(sw._elements, *_elements(grid, 2))
     sw.set_injections(p_mw, q_mvar, sw._elements.sn_mva)
     with pytest.raises(RuntimeError, match="set_contingency_loads"):

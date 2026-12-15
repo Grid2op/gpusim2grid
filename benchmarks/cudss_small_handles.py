@@ -19,20 +19,24 @@ a lightsim2grid binary (``--binary``, ``LSGrid.save_binary``). ``--out`` writes 
 for the schedule replay.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import time
+from typing import Any, cast
 
 import numpy as np
 import scipy.sparse as sp
 
-from gpusim2grid import _gpusim2grid as _c, warmup
+from gpusim2grid import _gpusim2grid as _c
+from gpusim2grid import warmup
 
 LAUNCHES = ("serial", "streams", "threads")
 
 
-def get_parser():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def get_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--network", default="ieee300",
                         help="pypowsybl network name (ieee14, ieee118, ieee300, ...) or an IIDM file")
     parser.add_argument("--binary", default=None, help="a lightsim2grid binary (.l2gb) instead of --network")
@@ -48,7 +52,7 @@ def get_parser():
     return parser
 
 
-def jacobian(args):
+def jacobian(args: argparse.Namespace) -> tuple[str, sp.csr_matrix]:
     """J of the grid at its solution (lightsim2grid's own ledger, CSR, sorted indices)"""
     if args.binary is not None:
         from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -56,8 +60,9 @@ def jacobian(args):
         v0 = np.full(grid.total_bus(), 1.0 + 0j)
         name = args.binary
     else:
-        from outer_loops import load
-        grid, v0 = load(args.network)
+        from outer_loops import convergence, load
+        params = convergence("loose")[0]   # outer_loops.py's default criteria
+        grid, v0 = load(args.network, params)
         name = args.network
     v = grid.ac_pf(v0, 30, 1e-8)
     if v.shape[0] == 0:
@@ -67,11 +72,15 @@ def jacobian(args):
     return name, J
 
 
-def bench(J, batch_size, args, n_handles=1, launch="serial"):
+def bench(J: sp.csr_matrix, batch_size: int, args: argparse.Namespace, n_handles: int = 1,
+          launch: str = "serial") -> tuple[float, float, int]:
     """(ms per round, setup ms, matrices whose solution is not finite: cuDSS's batch NaN issue,
     timed all the same)"""
     from gpusim2grid.contingency_analysis import _resolve_reordering_alg
-    r = _c.benchmark_cudss_batch_raw(J.shape[0], J.indptr.tolist(), J.indices.tolist(), J.data.tolist(),
+    # scipy's stubs leave a matrix's shape Optional and a 1-d tolist() untyped
+    dim = cast("tuple[int, int]", J.shape)[0]
+    indptr, indices = cast("list[int]", J.indptr.tolist()), cast("list[int]", J.indices.tolist())
+    r = _c.benchmark_cudss_batch_raw(dim, indptr, indices, cast("list[float]", J.data.tolist()),
                                      batch_size, args.rounds, ir_n_steps=args.ir_n_steps,
                                      reordering_alg=_resolve_reordering_alg(args.reordering_alg),
                                      n_handles=n_handles, handle_launch=launch)
@@ -80,17 +89,18 @@ def bench(J, batch_size, args, n_handles=1, launch="serial"):
     return r.handle_round_ms, r.handle_setup_ms, r.n_nonfinite_slots
 
 
-def main():
+def main() -> None:
     args = get_parser().parse_args()
     warmup()
     name, J = jacobian(args)
+    dim = cast("tuple[int, int]", J.shape)[0]   # scipy's stubs leave it Optional
     q = args.queue_size
     nb_th = [int(x) for x in args.nb_th.split(",")]
     sizes = sorted({int(x) for x in args.sizes.split(",")} | {k * q for k in nb_th})
-    print(f"{name}: J {J.shape[0]} x {J.shape[0]}, {J.nnz} non-zeros; {args.rounds} rounds per point")
+    print(f"{name}: J {dim} x {dim}, {J.nnz} non-zeros; {args.rounds} rounds per point")
 
     t0 = time.perf_counter()
-    large = {}
+    large: dict[int, dict[str, Any]] = {}
     print("\none handle of S matrices")
     print(f"{'S':>6} {'ms/round':>9} {'us/matrix':>10} {'NaN':>5}")
     for S in sizes:
@@ -98,7 +108,7 @@ def main():
         large[S] = {"round_ms": ms, "nonfinite": nan}
         print(f"{S:6d} {ms:9.2f} {1e3 * ms / S:10.1f} {nan:5d}")
 
-    small = {launch: {} for launch in LAUNCHES}
+    small: dict[str, dict[int, dict[str, Any]]] = {launch: {} for launch in LAUNCHES}
     print(f"\nnb_th handles of {q} matrices, ms per round (setup ms: creation + analysis + factorization; "
           f"* = some solutions not finite)")
     print(f"{'nb_th':>5} {'S':>6} {'one handle':>10} " + " ".join(f"{l:>18}" for l in LAUNCHES))
@@ -115,7 +125,7 @@ def main():
 
     if args.out:
         with open(args.out, "w") as f:
-            json.dump({"grid": name, "dim": J.shape[0], "nnz": J.nnz, "queue_size": q, "rounds": args.rounds,
+            json.dump({"grid": name, "dim": dim, "nnz": J.nnz, "queue_size": q, "rounds": args.rounds,
                        "ir_n_steps": args.ir_n_steps, "reordering_alg": args.reordering_alg,
                        "large_round": {str(k): v for k, v in large.items()},
                        "small_round": {l: {str(k): v for k, v in d.items()} for l, d in small.items()}},

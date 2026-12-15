@@ -16,13 +16,16 @@ batched / contingency path). Requires PyTorch with CUDA.
 Run:
     python examples/differentiable_pf.py
 """
+from __future__ import annotations
+
 import numpy as np
 
-from _common import load_case
 from gpusim2grid.compilation_options import is_fp32
 
+from _common import load_case
 
-def main():
+
+def main() -> None:
     import torch
 
     if not torch.cuda.is_available():
@@ -52,10 +55,12 @@ def main():
     loss = V.abs().sum()
     loss.backward()
 
+    grad_p, grad_q = Sr.grad, Si.grad
+    assert grad_p is not None and grad_q is not None   # set by backward()
     print(f"loss (sum |V|)        : {loss.item():.6f}")
-    print(f"grad wrt P (||.||2)   : {Sr.grad.norm().item():.6e}")
-    print(f"grad wrt Q (||.||2)   : {Si.grad.norm().item():.6e}")
-    print(f"largest |dLoss/dP|    : {Sr.grad.abs().max().item():.6e}")
+    print(f"grad wrt P (||.||2)   : {grad_p.norm().item():.6e}")
+    print(f"grad wrt Q (||.||2)   : {grad_q.norm().item():.6e}")
+    print(f"largest |dLoss/dP|    : {grad_p.abs().max().item():.6e}")
 
 
 if __name__ == "__main__":

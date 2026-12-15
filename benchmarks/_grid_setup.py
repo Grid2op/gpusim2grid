@@ -4,20 +4,28 @@
 
 """Shared grid setup utilities for benchmark scripts."""
 
-import numpy as np
+from __future__ import annotations
+
 import warnings
-import grid2op
+
+import grid2op  # pyright: ignore[reportMissingImports]  # optional: only the grid2op grids need it
+import numpy as np
 import pandapower.networks as pn
 from lightsim2grid import LightSimBackend
+
 # Handles both the current change_algorithm("NR_KLU") API and the older
 # change_solver(SolverType.KLU) one -- single source of truth for that fallback.
 from gpusim2grid._ls2g_utils import grid_from_pandapower
+from gpusim2grid._typing import ComplexArray, FloatArray, LSGrid
 
-_GRID2OP_TEST_ENVS = set(grid2op.list_available_test_env())
+#: (grid, v_init, v_res, n_sub, v_init_ca, vn_kv), see load_grid
+LoadedGrid = tuple[LSGrid, ComplexArray, ComplexArray, int, ComplexArray, FloatArray]
+
+_GRID2OP_TEST_ENVS: set[str] = set(grid2op.list_available_test_env())
 
 
-def load_grid(grid_name):
-    """Load a grid by name; return (grid, v_init, v_res, n_sub, v_init_ca).
+def load_grid(grid_name: str) -> LoadedGrid:
+    """Load a grid by name; return (grid, v_init, v_res, n_sub, v_init_ca, vn_kv).
 
     Parameters
     ----------
@@ -38,6 +46,8 @@ def load_grid(grid_name):
         Initial voltage vector for contingency analysis.
         For grid2op grids (doubled-bus model) this is ``[v_init, v_init]``;
         for pandapower grids it is a copy of ``v_init``.
+    vn_kv : float ndarray, shape (n_sub,)
+        Nominal voltages (kV) of the n_sub buses.
 
     Raises
     ------
@@ -58,7 +68,7 @@ def load_grid(grid_name):
     )
 
 
-def _load_grid2op(env_name):
+def _load_grid2op(env_name: str) -> LoadedGrid:
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         env = grid2op.make(env_name, backend=LightSimBackend(), test=True)
@@ -72,7 +82,7 @@ def _load_grid2op(env_name):
     return grid, v_init, v_res, n_sub, v_init_ca, vn_kv
 
 
-def _load_pandapower(case_name):
+def _load_pandapower(case_name: str) -> LoadedGrid:
     grid = grid_from_pandapower(getattr(pn, case_name)())
     v_init_dc = np.ones(shape=grid.get_bus_vn_kv().shape[0], dtype=complex)
     v_init = grid.dc_pf(v_init_dc, 1, 1)

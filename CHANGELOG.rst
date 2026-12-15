@@ -1,6 +1,16 @@
 Change Log
 ===========
 
+[Unreleased]
+--------------------
+- [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
+- [ADDED] ``gpusim2grid.enums``: str enums of the string options (``Strategy``, ``Scheduling``, ``LinearSolverKind``...),
+  exported at top level; a member is its string, so the facades take either.
+- [ADDED] The package is typed (``py.typed``): every signature annotated, checked by pyright in CI (strict rules on
+  ``src/``, standard on tests, benchmarks and examples; ``tools/generate_stubs.sh`` then ``pyright``).
+- [FIXED] ``examples/n1_screen.py`` set the read-only ``violation_threshold`` (now a constructor argument there), and
+  ``benchmarks/cudss_small_handles.py`` called ``outer_loops.load`` without its OpenLoadFlow parameters.
+
 [0.4.0] 2026-12-04
 --------------------
 - [ADDED] ``effective_options()`` on the batch facades and ``BatchPowerFlow``, also in ``timings.to_dict()["options"]``:

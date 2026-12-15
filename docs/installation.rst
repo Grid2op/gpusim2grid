@@ -63,7 +63,7 @@ Requirements
 ------------
 
 * A CUDA-capable NVIDIA GPU and its driver.
-* Python >= 3.9 and a C++17 compiler.
+* Python >= 3.10 and a C++17 compiler.
 * From PyPI:
 
   * `lightsim2grid <https://github.com/Grid2op/lightsim2grid>`_ >= 1.3.1 — CPU

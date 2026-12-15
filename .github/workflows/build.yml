@@ -202,6 +202,20 @@ jobs:
           export LD_LIBRARY_PATH="$NVIDIA_LIB:${LD_LIBRARY_PATH:-}"
           pytest tests/python -m "not slow" -q -p no:cacheprovider
 
+      # pyright ([tool.pyright] in pyproject.toml), on one leg: the stubs of the compiled
+      # modules are generated from the wheel this leg just installed, so they match it.
+      # The optional imports of the tests, benchmarks, examples and ci/modal are installed
+      # (torch from its CPU index) so that none of them reads as missing (an absent `modal`
+      # resolves to the ci/modal directory itself).
+      - name: Type check (pyright)
+        if: matrix.cuda == '13' && matrix.precision == 'fp64' && matrix.ls2g == 'latest'
+        run: |
+          export LD_LIBRARY_PATH="$NVIDIA_LIB:${LD_LIBRARY_PATH:-}"
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "pyright==1.1.414" pybind11-stubgen pandas pypowsybl modal
+          tools/generate_stubs.sh python
+          pyright
+
   # ---------------------------------------------------------------------------
   # Run the real GPU test suite on Modal (one leg: CUDA 13, FP64, T4), see
   # ci/modal/gpu_tests.py. Nothing is compiled there: the wheel built above is

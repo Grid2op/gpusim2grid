@@ -19,16 +19,29 @@ source_build_counter) and in the one-time timing fields, which a reused driver
 reports as 0 (t_analysis_ms, t_alloc_ms, t_first_factorize); results must be
 identical to a fresh session's on every path.
 """
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
+from gpusim2grid._typing import ArrayLike, ComplexArray, FloatArray, LSGrid
+
+from conftest import requires_gpu
 from test_handle_disconnected_grid import _solved_spur_grid
 from test_timings_consistency import _check_to_dict
 
+if TYPE_CHECKING:
+    from typing_extensions import CapsuleType
 
-def _check_batch_aggregation(t):
+    from gpusim2grid import ScenarioSweepGPU
+    from gpusim2grid._gpusim2grid import BatchTimings
+
+
+def _check_batch_aggregation(t: BatchTimings) -> None:
     """Like test_timings_consistency's helper, but valid on the bridge path too
     (t_ground_truth_check_ms is part of the CPU preprocessing bucket there)."""
     assert t.t_cpu_preprocess_ms == pytest.approx(
@@ -48,25 +61,26 @@ pytestmark = requires_gpu
 needs_bridge = pytest.mark.skipif(
     not have_ls2g_bridge, reason="needs the lightsim2grid C++ bridge")
 
-NB_ITER = 10
-TOL = 1e-10
+NB_ITER: int = 10
+TOL: float = 1e-10
 
 
-def _elements(grid):
+def _elements(grid: LSGrid) -> tuple[FloatArray, FloatArray, FloatArray]:
     load_p, load_q = (np.asarray(a, dtype=np.float64) for a in grid.get_loads_res_full()[:2])
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=np.float64)
     return load_p, load_q, gen_p
 
 
-def _rows(grid, scales):
+def _rows(grid: LSGrid, scales: ArrayLike) -> tuple[FloatArray, FloatArray, FloatArray]:
     load_p, load_q, gen_p = _elements(grid)
-    scales = np.asarray(scales, dtype=np.float64)[:, None]
-    n = scales.shape[0]
-    return (np.tile(load_p, (n, 1)) * scales, np.tile(load_q, (n, 1)) * scales,
+    col = np.asarray(scales, dtype=np.float64)[:, None]
+    n = col.shape[0]
+    return (np.tile(load_p, (n, 1)) * col, np.tile(load_q, (n, 1)) * col,
             np.tile(gen_p, (n, 1)))
 
 
-def _fresh(grid, scales, topology=None, gen_v=None, **kw):
+def _fresh(grid: LSGrid, scales: Sequence[float] | FloatArray, topology: list[list[int]] | None = None,
+           gen_v: FloatArray | None = None, **kw: Any) -> tuple[ComplexArray, ScenarioSweepGPU]:
     """A brand-new session solving the same rows: the reference for every path."""
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, **kw)
@@ -79,12 +93,12 @@ def _fresh(grid, scales, topology=None, gen_v=None, **kw):
     return V, sw
 
 
-def _np(capsule):
+def _np(capsule: CapsuleType) -> Any:
     torch = pytest.importorskip("torch")
     return torch.from_dlpack(capsule).cpu().numpy().copy()
 
 
-def _one_time_costs_zero(t):
+def _one_time_costs_zero(t: BatchTimings) -> None:
     assert t.t_analysis_ms == 0.0
     assert t.t_alloc_ms == 0.0
     assert t.t_context_init_ms == 0.0
@@ -169,7 +183,7 @@ class TestHotPath:
         grid = ieee14_base_case["grid"]
         n_lines = len(grid.get_lines())
 
-        def _with_limits(sw):
+        def _with_limits(sw: ScenarioSweepGPU) -> ScenarioSweepGPU:
             n_bus, n_bra = sw.n_bus, sw.n_branches
             sw.solver.set_limits(np.full(n_bus, np.nan), np.full(n_bus, np.nan),
                                  np.full(n_bra, 0.05), np.full(n_bra, 0.05), n_lines)
@@ -346,12 +360,12 @@ class TestContinuous:
     def test_hot_and_warm_reuse_the_driver(self, ieee14_base_case, solver_atol, linear_solver):
         from gpusim2grid import ScenarioSweepGPU
         grid = ieee14_base_case["grid"]
-        kw = dict(scheduling="continuous", linear_solver=linear_solver)
+        kw: dict[str, Any] = dict(scheduling="continuous", linear_solver=linear_solver)
         s1, s2 = np.linspace(0.9, 1.1, 7), np.linspace(1.08, 0.92, 7)
         t1 = [[i] for i in range(7)]
         t2 = [[i + 5] for i in range(7)]
 
-        def tail(sw):
+        def tail(sw: ScenarioSweepGPU) -> ScenarioSweepGPU:
             sw.cudss_tail = {"nb_groups": 2, "group_size": 1}
             return sw
 
@@ -407,6 +421,7 @@ class TestDevicePath:
         scales = [1.0, 1.1, 0.9]
         sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
         el = sw._elements
+        assert el is not None
         p_mw, q_mvar = build_bus_injections(el, *_rows(grid, scales))
         S = torch.tensor((p_mw + 1j * q_mvar) / el.sn_mva,
                          dtype=torch.complex64 if is_fp32 else torch.complex128,
@@ -557,7 +572,7 @@ class TestStateKeptAcrossRuns:
         V1 = _np(sw.compute(batch_size=2))
 
         args, _, _ = extract_branch_data(grid)
-        short = tuple(np.asarray(a)[:3] for a in args[:6]) + tuple(args[6:])
+        short: tuple[Any, ...] = tuple(np.asarray(a)[:3] for a in args[:6]) + tuple(args[6:])
         with pytest.raises(RuntimeError, match="out of range"):
             sw.set_branch_data(*short)
 

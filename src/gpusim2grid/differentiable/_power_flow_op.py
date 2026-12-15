@@ -61,27 +61,37 @@ parameters, or controller voltage setpoints — only Sbus (P, Q injections).
 #       the RL topology-switching use case, where topology is discrete).
 """
 
-import numpy as np
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, cast
+
 import torch
 from torch import Tensor
+
+from .._typing import LSGrid, NDArray
+
+if TYPE_CHECKING:
+    import numpy as np
+    from scipy.sparse import csc_matrix
+    from typing_extensions import CapsuleType
 
 
 class PowerFlowFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx,
+        ctx: Any,              # torch's FunctionCtx, carrying the session too
         Sbus_real: Tensor,     # real [n_bus], requires_grad
         Sbus_imag: Tensor,     # real [n_bus], requires_grad
-        Ybus=None,             # scipy sparse (n_bus × n_bus) complex; bare path only
-        Vinit=None,            # numpy complex [n_bus]; bare path only
-        pv=None,               # numpy int [n_pv]; bare path only
-        pq=None,               # numpy int [n_pq]; bare path only
-        slack_ids=None,        # numpy int [n_slack]; bare path only
-        slack_weights=None,    # numpy float [n_slack]; bare path only
+        Ybus: csc_matrix | None = None,                 # (n_bus × n_bus) complex; bare path only
+        Vinit: NDArray[np.complex128] | None = None,    # [n_bus]; bare path only
+        pv: NDArray[np.int32] | None = None,            # [n_pv]; bare path only
+        pq: NDArray[np.int32] | None = None,            # [n_pq]; bare path only
+        slack_ids: NDArray[np.int32] | None = None,     # [n_slack]; bare path only
+        slack_weights: NDArray[np.float64] | None = None,  # [n_slack]; bare path only
         max_iter: int = 10,
         tol: float = 1e-6,
-        grid=None,             # solved lightsim2grid grid; augmented path
+        grid: LSGrid | None = None,  # solved lightsim2grid grid; augmented path
     ) -> Tensor:
         from gpusim2grid._gpusim2grid import AcPfNrSession
 
@@ -98,10 +108,11 @@ class PowerFlowFunction(torch.autograd.Function):
                 grid, Sbus_np, max_iter, tol,
             )
         else:
+            # bare path: the caller gives every array (pybind refuses a None)
             session = AcPfNrSession(
-                Ybus, Vinit, Sbus_np,
-                slack_ids, slack_weights,
-                pv, pq,
+                Ybus, Vinit, Sbus_np,  # pyright: ignore[reportArgumentType]
+                slack_ids, slack_weights,  # pyright: ignore[reportArgumentType]
+                pv, pq,  # pyright: ignore[reportArgumentType]
                 max_iter, tol,
             )
 
@@ -113,7 +124,8 @@ class PowerFlowFunction(torch.autograd.Function):
         return V  # complex [n_bus] on CUDA
 
     @staticmethod
-    def backward(ctx, grad_V: Tensor):
+    def backward(  # pyright: ignore[reportIncompatibleMethodOverride]  # one output: one gradient
+            ctx: Any, grad_V: Tensor) -> tuple[Tensor | None, ...]:
         session = ctx.session
         V, = ctx.saved_tensors
         dev = grad_V.device
@@ -157,7 +169,7 @@ class PowerFlowFunction(torch.autograd.Function):
         # ------------------------------------------------------------------
         xbar_r = xbar.contiguous()
 
-        rhs_cap = xbar_r.__dlpack__()
+        rhs_cap = cast("CapsuleType", xbar_r.__dlpack__())   # torch types __dlpack__ loosely
         sol_cap = session.solve_JT_dlpack(rhs_cap)
         lam = torch.from_dlpack(sol_cap).clone()  # real [dim_J]; clone before reuse
 
@@ -183,15 +195,15 @@ class PowerFlowFunction(torch.autograd.Function):
 def solve_power_flow(
     Sbus_real: Tensor,
     Sbus_imag: Tensor,
-    Ybus=None,
-    Vinit=None,
-    pv=None,
-    pq=None,
-    slack_ids=None,
-    slack_weights=None,
+    Ybus: csc_matrix | None = None,
+    Vinit: NDArray[np.complex128] | None = None,
+    pv: NDArray[np.int32] | None = None,
+    pq: NDArray[np.int32] | None = None,
+    slack_ids: NDArray[np.int32] | None = None,
+    slack_weights: NDArray[np.float64] | None = None,
     max_iter: int = 10,
     tol: float = 1e-6,
-    grid=None,
+    grid: LSGrid | None = None,
 ) -> Tensor:
     """
     Differentiable single AC NR power flow.
