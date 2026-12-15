@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import contextlib
 
-__version__: str = "0.4.0"
+# no annotation: scikit-build-core (pyproject.toml's version regex) and publish.yml read this line
+__version__ = "0.4.0"
 
 # Import lightsim2grid first so liblightsim2grid_core.so is loaded into the
 # process: the compiled _gpusim2grid extension links against it (the zero-copy
