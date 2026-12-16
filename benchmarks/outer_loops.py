@@ -142,7 +142,7 @@ def load(network: str, params: Parameters,
     from lightsim2grid.network.from_pypowsybl import OlfLoadingParameters, set_olf_outer_loops
     from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl
     from lightsim2grid.network.from_pypowsybl._aux_add_slack import _default_distributed_slack
-    if network.endswith((".xiidm", ".iidm", ".xz", ".zip")):
+    if network.endswith((".xiidm", ".iidm", ".xz", ".zip", ".biidm")):
         net = pp.network.load(network, {"iidm.die.with-extensions": "all"})  # pyright: ignore[reportPrivateImportUsage]
     else:
         net = getattr(pp.network, f"create_{network}")()
