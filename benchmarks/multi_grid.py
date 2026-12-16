@@ -1,9 +1,10 @@
 """P snapshots' N-1 in one multi-grid batch vs one ContingencyAnalysisGPU per snapshot.
 
-docs/dev_notes/multi_network_plan.md, step 3 (no outer loops yet: both sides solve the plain
-Newton, each grid re-solved from its outer-loop state with ``--algo``). The same contingencies
-(every closed line, ``--all_branches`` and transformer), the same settings on both sides; the
-rows are checked against each other (statuses, V on every grid's own buses).
+docs/dev_notes/multi_network_plan.md, steps 3-4: both sides solve the plain Newton (each grid
+re-solved from its outer-loop state with ``--algo``) or, ``--outer_loops``, the grids' outer loops
+on the device. The same contingencies (every closed line, ``--all_branches`` and transformer; the
+first ``--n_contingencies`` of each grid), the same settings on both sides; the rows are checked
+against each other (statuses, iterations, V on every grid's own buses).
 
     python benchmarks/multi_grid.py claude_data/multi_grid/ptfige_20240520/*.biidm --all_branches
 """
@@ -16,9 +17,8 @@ from typing import Any
 
 import numpy as np
 
-from gpusim2grid import ContingencyAnalysisGPU, _gpusim2grid, warmup
+from gpusim2grid import ContingencyAnalysisGPU, MultiGridContingencyAnalysisGPU, warmup
 from gpusim2grid._typing import LSGrid
-from gpusim2grid.multi_grid import GridUnion
 
 from outer_loops import convergence, load
 
@@ -55,24 +55,12 @@ def _phases(t: Any) -> dict[str, float]:
     return {k[2:]: float(getattr(t, k).wall_ms) for k in PHASES if hasattr(t, k)}
 
 
-def main(args: argparse.Namespace) -> None:
-    params, nb_iter, tol_mva, _ = convergence(args.conv)
-    t0 = time.perf_counter()
-    algo = None if args.outer_loops else args.algo
-    grids = [_grid(p, params, nb_iter, tol_mva, algo) for p in args.snapshots]
-    how = algo or "outer loops"
-    print(f"{len(grids)} grids loaded and solved ({how}) in {time.perf_counter() - t0:.1f} s")
-    sn = grids[0].get_sn_mva()
-    tol = tol_mva / sn
-    tol_base = max(tol, 1e-8)
-    ctgs = [_closed(g, args.all_branches) for g in grids]
-    n_rows = sum(len(c) for c in ctgs)
-    ls = _gpusim2grid.LinearSolver
-    solver = ls.OwnLu if args.linear_solver == "own_lu" else ls.Cudss
-    warmup()
-
-    # ---- one analysis per grid (today's path)
+def _per_grid(args: argparse.Namespace, grids: list[LSGrid], ctgs: list[list[list[int]]], nb_iter: int,
+              tol: float, tol_base: float) -> list[tuple[Any, Any, Any, Any]]:
+    """One ContingencyAnalysisGPU per grid (today's path): its rows' statuses, iterations, sampled V and
+    outer iterations."""
     seq: list[tuple[Any, Any, Any, Any]] = []
+    n_rows = sum(len(c) for c in ctgs)
     t_build = t_comp = 0.
     rounds = tail = 0
     phases: dict[str, float] = {}
@@ -106,34 +94,54 @@ def main(args: argparse.Namespace) -> None:
           f"compute {1e3 * t_comp:.0f} ms "
           f"({1e6 * t_comp / n_rows:.1f} us / row), rounds {rounds} (tail {tail})")
     print("  phases (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in phases.items()))
+    return seq
 
+
+def main(args: argparse.Namespace) -> None:
+    params, nb_iter, tol_mva, _ = convergence(args.conv)
+    t0 = time.perf_counter()
+    algo = None if args.outer_loops else args.algo
+    grids = [_grid(p, params, nb_iter, tol_mva, algo) for p in args.snapshots]
+    how = algo or "outer loops"
+    print(f"{len(grids)} grids loaded and solved ({how}) in {time.perf_counter() - t0:.1f} s")
+    sn = grids[0].get_sn_mva()
+    tol = tol_mva / sn
+    tol_base = max(tol, 1e-8)
+    ctgs = [_closed(g, args.all_branches)[:args.n_contingencies] for g in grids]
+    n_rows = sum(len(c) for c in ctgs)
+    warmup()
+
+    seq = [] if args.skip_per_grid else _per_grid(args, grids, ctgs, nb_iter, tol, tol_base)
+
+    if args.skip_multi:
+        return
     # ---- one multi-grid batch
     t0 = time.perf_counter()
-    union = GridUnion.build(grids)
-    t_union = time.perf_counter() - t0
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=args.batch_size, nb_iter=nb_iter, tol=tol,
+                                         linear_solver=args.linear_solver, ir_n_steps=args.ir_n_steps,
+                                         max_iter_base=nb_iter, tol_base=tol_base,
+                                         outer_loops=args.outer_loops)
+    t_build_m = time.perf_counter() - t0
     t0 = time.perf_counter()
-    session = _gpusim2grid._multi_grid_session(  # pyright: ignore[reportPrivateUsage]
-        grids, [m.tolist() for m in union.solver_to_union], [m.tolist() for m in union.branch_to_union],
-        union.n_bus, batch_size=args.batch_size, nb_iter=nb_iter, tol=tol, linear_solver=solver,
-        ir_n_steps=args.ir_n_steps, max_iter_base=nb_iter, tol_base=tol_base, outer_loops=args.outer_loops)
-    t_session = time.perf_counter() - t0
-    t0 = time.perf_counter()
-    session.set_contingencies(ctgs)
+    mg.add_contingencies_by_branch_id(ctgs)
     t_rows = time.perf_counter() - t0
     t0 = time.perf_counter()
-    t = session.run()
+    t = mg.compute()
     t_run = time.perf_counter() - t0
-    print(f"multi-grid batch: union {union.n_bus} buses, dim_J {session.dim_J}; keys {1e3 * t_union:.0f} ms, "
-          f"session {1e3 * t_session:.0f} ms (P base states + union), rows {1e3 * t_rows:.0f} ms, "
-          f"run {1e3 * t_run:.0f} ms ({1e6 * t_run / n_rows:.1f} us / row), rounds {t.n_rounds} "
+    union = mg.union
+    print(f"multi-grid batch: union {union.n_bus} buses, dim_J {mg.dim_J}; build {1e3 * t_build_m:.0f} ms "
+          f"(keys, P base states, union), rows {1e3 * t_rows:.0f} ms, "
+          f"compute {1e3 * t_run:.0f} ms ({1e6 * t_run / n_rows:.1f} us / row), rounds {t.n_rounds} "
           f"(tail {t.n_tail_rounds}), occupancy {t.occupancy:.2f}")
     print("  phases (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in _phases(t).items()))
 
+    if args.skip_per_grid:
+        return
     # ---- the same rows?
-    status = np.asarray(session.get_row_status())
-    iters = np.asarray(session.get_row_iterations())
-    snap = np.asarray(session.row_snapshot())
-    n_outer_m = (np.array([r.nb_outer_iterations for r in session.get_outer_results()]) if args.outer_loops
+    status = mg.get_row_status()
+    iters = mg.get_row_iterations()
+    snap = mg.row_snapshot
+    n_outer_m = (np.array([r.nb_outer_iterations for r in mg.get_outer_results()]) if args.outer_loops
                  else np.zeros(n_rows, dtype=int))
     n_status = n_iter = n_out = 0
     dv = 0.
@@ -142,9 +150,7 @@ def main(args: argparse.Namespace) -> None:
         n_status += int((status[rows] != st).sum())
         n_iter += int((iters[rows] != it).sum())
         n_out += int((n_outer_m[rows] != no).sum())
-        picked = rows[np.arange(0, len(rows), args.check_every)].tolist()
-        vp = np.asarray(session.get_V_rows(picked)).reshape(len(picked), union.n_bus)
-        vp = vp[:, union.solver_to_union[p]]
+        vp = mg.get_V(p, rows=np.arange(0, len(rows), args.check_every))
         # a row's angles are known up to the bus its reference pins
         ok = np.isfinite(vp) & np.isfinite(vo)
         rot = np.where(ok, vo * np.conj(np.where(ok, vp, 0)), 0).sum(axis=1)
@@ -167,6 +173,12 @@ if __name__ == "__main__":
     ap.add_argument("--all_branches", action="store_true", help="transformers too, not only lines")
     ap.add_argument("--outer_loops", action="store_true",
                     help="the grids' outer loops on the device on both sides (--algo ignored)")
+    ap.add_argument("--n_contingencies", type=int, default=None,
+                    help="the first n contingencies of each grid (default: all)")
+    ap.add_argument("--skip_per_grid", action="store_true",
+                    help="the multi-grid batch only (no comparison)")
+    ap.add_argument("--skip_multi", action="store_true",
+                    help="the per-grid analyses only (no comparison)")
     ap.add_argument("--batch_size", type=int, default=2048)
     ap.add_argument("--linear_solver", default="own_lu", choices=["own_lu", "cudss"])
     ap.add_argument("--ir_n_steps", type=int, default=1)
