@@ -29,6 +29,55 @@ CplxVect map_bus_values(const CplxVect& v, const std::vector<int>& to_union, int
     return out;
 }
 
+
+// One angle reference for every distributed-slack grid (the union ledger has one): grid 0's when
+// it is a participant of every grid, else the lowest union bus that is; every other grid's moves
+// there (move_reference: the solution is unchanged, only which angle is pinned). A no-op when the
+// grids have no single MultiSlack reference (merge_ledgers then checks them).
+void common_reference(std::vector<LedgerData>& ledgers, const std::vector<YbusRm>& ybus,
+                      const std::vector<Eigen::VectorXi>& pvs, const std::vector<Eigen::VectorXi>& pqs,
+                      const std::vector<std::vector<int>>& solver_to_union, int n_union_bus)
+{
+    const std::size_t P = ledgers.size();
+    std::vector<int> n_part(static_cast<std::size_t>(n_union_bus), 0);
+    int ref0 = -1;
+    bool single = true;   // one participant in every grid
+    for (std::size_t p = 0; p < P; ++p) {
+        const LedgerData& L = ledgers[p];
+        const int r = ledger_reference_bus(L);
+        if (r < 0 || L.slack_col < 0) return;
+        if (p == 0) ref0 = solver_to_union[0][static_cast<std::size_t>(r)];
+        // a participant: a nonzero weight (MultiSlack), a theta unknown but for the reference
+        int n_own = 0;
+        for (int b = 0; b < L.n_bus; ++b)
+            if (static_cast<std::size_t>(b) < L.slack_weights.size() && L.slack_weights[static_cast<std::size_t>(b)] != 0.) {
+                ++n_part[static_cast<std::size_t>(solver_to_union[p][static_cast<std::size_t>(b)])];
+                ++n_own;
+            }
+        single = single && n_own == 1;
+    }
+    int ref = -1;
+    if (n_part[static_cast<std::size_t>(ref0)] == static_cast<int>(P)) ref = ref0;
+    else
+        for (int u = 0; u < n_union_bus && ref < 0; ++u)
+            if (n_part[static_cast<std::size_t>(u)] == static_cast<int>(P)) ref = u;
+    if (ref < 0 && single) {
+        // one slack bus per grid, not the same one (lightsim2grid picks it per snapshot): the
+        // distributed slack is then an exact reformulation of a hard slack, whose bus has neither
+        // P row nor theta column -- on the union, an absent pair of that grid, pinned like any
+        // other. No reference to share.
+        for (std::size_t p = 0; p < P; ++p) ledgers[p] = drop_multislack_augmentation(ledgers[p], pvs[p], pqs[p]);
+        return;
+    }
+    if (ref < 0)
+        throw std::invalid_argument("extract_multi_grid_inputs: no slack bus takes part in every grid's distributed "
+                                    "slack: the grids need a common angle reference");
+    for (std::size_t p = 0; p < P; ++p) {
+        const std::vector<int>& u = solver_to_union[p];
+        const int own = static_cast<int>(std::find(u.begin(), u.end(), ref) - u.begin());
+        move_reference(ledgers[p], own, ybus[p]);
+    }
+}
 }  // namespace
 
 MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>& grids,
@@ -43,6 +92,7 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
     out.n_union_bus = n_union_bus;
     std::vector<LedgerData> ledgers;
     std::vector<YbusRm> ybus;   // own numbering
+    std::vector<Eigen::VectorXi> pvs, pqs;
     for (std::size_t p = 0; p < P; ++p) {
         const ls2g::LSGrid& grid = *grids[p];
         const std::vector<int>& to_union = solver_to_union[p];
@@ -60,9 +110,6 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
             V0 = grid.get_V_solver(); Sbus = grid.get_Sbus_solver();
             slack = grid.get_slack_ids_solver_numpy(); pv = grid.get_pv_solver_numpy(); pq = grid.get_pq_solver_numpy();
             ledgers.push_back(extract_ledger_data(grid, presolved_v, tol));
-            // as the contingency analysis' factory: a slot per lone remote regulator, so a row
-            // stranding its group repurposes its voltage row by value (handle_disconnected_grid)
-            reserve_stranded_controller_slots(ledgers.back());
         }
         const int n = static_cast<int>(ybus.back().rows());
         if (n == 0) throw std::invalid_argument("extract_multi_grid_inputs: grid " + std::to_string(p) + " is not solved");
@@ -74,8 +121,16 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
         s.slack = map_ids(slack, to_union);
         s.pv = map_ids(pv, to_union);
         s.pq = map_ids(pq, to_union);
+        pvs.push_back(pv);
+        pqs.push_back(pq);
         std::tie(s.scaling, s.max_dVa, s.max_dVm) = resolve_scaling_policy(grid, -1, -1., -1.);
         out.snaps.push_back(std::move(s));
+    }
+    if (!outer) {
+        common_reference(ledgers, ybus, pvs, pqs, solver_to_union, n_union_bus);
+        // as the contingency analysis' factory: a slot per lone remote regulator, so a row
+        // stranding its group repurposes its voltage row by value (handle_disconnected_grid)
+        for (LedgerData& L : ledgers) reserve_stranded_controller_slots(L);
     }
     out.U = merge_ledgers(ledgers, solver_to_union, n_union_bus);
 

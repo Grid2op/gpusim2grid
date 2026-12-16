@@ -227,6 +227,15 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   frozen hvdc lines are refused (outer loops, step 4).
 - **Stranded groups**: each grid's ledger gets `reserve_stranded_controller_slots` as in the
   contingency analysis' factory, so a row stranding a group recovers it the same way.
+- **One angle reference** (`common_reference`, `multi_grid_bridge.cpp`): lightsim2grid picks the
+  slack generator per snapshot. With a participant common to every grid's distributed slack, every
+  grid moves its reference there (`move_reference`; grid 0's when it is one): the solution is
+  unchanged, but which rows strand the reference is that bus' (as `reference_slack="auto"` on one
+  grid; a row compares with its grid's analysis on that reference). With one participant per grid
+  and none common (the PtFige day), the MultiSlack augmentation is dropped (exact with one
+  participant): each slack bus is a hard slack, lacking its P row and theta column -- an absent
+  pair of its grid on the union -- and is that grid's reference in its mask config (an own bus
+  whose theta column its grid lacks). Several participants and none common: refused.
 - Pinned: every row = its own grid's `ContingencyAnalysisGPU` (status, iterations, masks, V to
   `parity_tol("state")`) on the IEEE 14 series with and without VoltageControl, and both mixed in one
   batch of 12 grids (`tests/python/multi_grid/test_multi_batch.py`).
