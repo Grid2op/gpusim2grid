@@ -85,12 +85,43 @@ already use. What exists and covers a difference by value:
 | an HVDC line absent / not in droop | `HVDC_STATUS_TRIPPED` per slot |
 | a controller absent | reserved controller slots + `SlotVcHold` (pinned at 0) |
 
-What is **new**: a merge of P keyed ledgers into one (today's extensions only append to one base
-ledger): union of VoltageControl groups and controllers, of HVDC lines, of slack participants, and,
-for the outer loops (§ 3.5), of the BranchControl columns / rows (keyed by transformer name, ratio
-groups by their members) and the ShuntControl ones (keyed by bus and shunts). A controller sitting
-in different groups in two snapshots: refused in v1. Ordering constraints are cleared (as
-`drop_multislack_augmentation` does).
+What is **new** (`multi_grid::merge_ledgers`, `src/_cpp/multi_grid/union_ledger.{hpp,cpp}`, step 1
+done for buses, slack, VoltageControl, HVDC and outer-loop ledgers): a merge of P keyed ledgers into
+one. Decisions the implementation settled:
+
+- **Pairs, not rows and columns apart.** The union is numbered by (row key, column key) pairs, each
+  grid's diagonal pairs first seen, so a grid's own pivots (row i, column i) stay on the union's
+  diagonal: the own LU's static pivots and lightsim2grid's ordering constraints keep naming the
+  grid's own pairs (every grid's constraints are kept, deduplicated). `off_diagonal` counts the
+  pairs that could not stay; 0 on every series tested, IEEE 14 and the 24 real snapshots.
+- **A VoltageControl custom row is keyed by the controller whose Q column is its diagonal** (else by
+  its regulated bus): lightsim2grid pairs a group's voltage and sharing rows with its controllers
+  in an order that differs between grids (a group of one vs the same group with a second
+  controller), and keying by the group's bus put those pairs off the diagonal.
+- **Each grid keeps its own feature data** (`UnionLedger::grids[p]`: groups, controllers, hvdc,
+  weights, switchable buses, in union indices): the union needs consistent keys only for its size;
+  the values come from the slot's own grid (§ 3.3). Group membership may therefore differ freely
+  between snapshots; a controller in two groups is no special case.
+- **Absent rows / columns** are pinned in pairs, on the diagonal when both are absent. A slot of
+  grid p solves J_p (+) I: an absent column's entries in p's own rows multiply a zero step, so no
+  value needs zeroing there, and no dS closure of the pattern is needed either (a missing position
+  only drops a contribution to a row or column the grid does not have).
+- BranchControl / ShuntControl are refused for now (none in the default loops).
+
+Measured on the 24 full hours of 2024-05-20 (outer-loop ledgers, `NROuter_KLU`):
+
+| | per snapshot | union |
+|---|---|---|
+| solver buses | 7333 … 7408 | 7443 |
+| dim J | 14753 … 14918 | 15007 (+0.6 % on 00:00) |
+| nnz J | ~101 k | 102 450 (+0.9 %) |
+| rows / columns a snapshot lacks (pinned) | 74 … 266 (≤ 1.8 %) | |
+| VoltageControl groups | 62 … 80 | |
+| ordering constraints | 62 … 80 | 99 distinct |
+
+Keys + merge: 0.33 s for the 24 (the ledgers' extraction included). The snapshots are read from
+`.biidm` copies (`claude_data/multi_grid/to_biidm.py`, with an interpreter that has
+`pypowsybl_rte` to read the ARC files).
 
 **Angle reference**: v1 requires one reference bus common to every snapshot (a slack participant
 in all of them; each ledger is moved onto it with `move_reference`, which gives exactly
@@ -185,10 +216,9 @@ Each step is a commit (or a few), the suite and pyright stay green.
 - **Union fill.** Every row pays the union pattern: if a day's snapshots differ by many
   substations, the union J may factor slower than each snapshot's own. Step 5 measures it; if it
   shows, banks of snapshots with similar topology (several unions) are the next step, not one union.
-- **Ledger merge** (step 1) is the hard part: VoltageControl groups keyed across snapshots (by
-  their regulated bus and controllers' names) must give lightsim2grid's own equations for each
-  snapshot once the absent parts are masked. Pinned by comparing, per snapshot, the union system
-  restricted to p with p's own J at its N state.
+- **Ledger merge** (step 1, done, § 3.2): pinned without a GPU by placing each grid's own J (its N
+  state's, lightsim2grid's `get_J_solver`) on the union with its absent identity pairs, J_p (+) I
+  inside the union pattern, on IEEE 14 series with splits, outages, remote groups and outer loops.
 - **Outer loops, table translation** (step 4): every index in the device tables (and in the host
   model's exchanges: templates, exports) must be translated; one missed index silently runs a row on
   another bus. The comparison with P separate runs, row by row, pins it. The kernels' change from one

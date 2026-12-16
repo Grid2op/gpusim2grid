@@ -3610,10 +3610,13 @@ PYBIND11_MODULE(_gpusim2grid, m)
     // grid's ledger extracted as a session would; solver_to_union from GridUnion.
     m.def("_merge_ledgers",
         [](const std::vector<pybind11::object>& grids_py,
-           const std::vector<std::vector<int>>& solver_to_union, int n_union_bus, bool presolved_v) {
+           const std::vector<std::vector<int>>& solver_to_union, int n_union_bus, bool presolved_v, bool outer) {
             std::vector<LedgerData> ledgers;
-            for (const pybind11::object& g : grids_py)
-                ledgers.push_back(extract_ledger_data(g.cast<ls2g::LSGrid&>(), presolved_v, 1e-8));
+            for (const pybind11::object& g : grids_py) {
+                ls2g::LSGrid& grid = g.cast<ls2g::LSGrid&>();
+                ledgers.push_back(outer ? extract_outer_inputs(grid).ledger
+                                        : extract_ledger_data(grid, presolved_v, 1e-8));
+            }
             const multi_grid::UnionLedger U = multi_grid::merge_ledgers(ledgers, solver_to_union, n_union_bus);
             const LedgerData& L = U.ledger;
             auto keys = [](const std::vector<multi_grid::EqKey>& ks) {
@@ -3642,10 +3645,27 @@ PYBIND11_MODULE(_gpusim2grid, m)
             d["row_of"] = U.row_of;
             d["col_of"] = U.col_of;
             d["absent"] = U.absent;
+            d["off_diagonal"] = U.off_diagonal;
+            d["outer_loops"] = L.outer_loops;
+            d["ord_constraints_read"] = L.ord_constraints_read;
+            d["ord_n_constraints"] = L.ord_n_constraints();
+            pybind11::list per_grid;
+            for (const LedgerData& G : U.grids) {
+                pybind11::dict g;
+                g["vc_bus"] = G.vc_bus; g["vc_q_col"] = G.vc_q_col; g["vc_reg_bus"] = G.vc_reg_bus;
+                g["vc_v_rows"] = G.vc_v_rows; g["vc_share_rows"] = G.vc_share_rows;
+                g["vc_grp_count"] = G.vc_grp_count; g["hvdc_bus1"] = G.hvdc_bus1; g["hvdc_bus2"] = G.hvdc_bus2;
+                g["switchable_vm_buses"] = G.switchable_vm_buses;
+                g["p_row_of_bus"] = G.p_row_of_bus; g["q_row_of_bus"] = G.q_row_of_bus;
+                g["theta_col_of_bus"] = G.theta_col_of_bus; g["vm_col_of_bus"] = G.vm_col_of_bus;
+                g["ord_n_constraints"] = G.ord_n_constraints();
+                per_grid.append(g);
+            }
+            d["grids"] = per_grid;
             return d;
         },
         pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("n_union_bus"),
-        pybind11::arg("presolved_v") = true);
+        pybind11::arg("presolved_v") = true, pybind11::arg("outer") = false);
 
     m.def("_extract_slack_redistribution_data_from_lsgrid",
         [](pybind11::object grid_py, int n_bus_solver, std::vector<int> extra_gens, std::vector<int> extra_stos) {

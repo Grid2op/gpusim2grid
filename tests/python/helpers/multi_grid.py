@@ -33,12 +33,17 @@ class Snapshot:
     grid: LSGrid
 
 
-def _solved(net: Network) -> LSGrid:
+def _solved(net: Network, grid_edits: list[Callable[[LSGrid], None]] | None = None,
+            algo: str | None = None) -> LSGrid:
     from lightsim2grid.network import init_from_pypowsybl
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         grid = init_from_pypowsybl(net)
+    for edit in grid_edits or []:
+        edit(grid)
+    if algo is not None:
+        grid.change_algorithm(algo)
     v0 = np.full(grid.total_bus(), 1.04, dtype=complex)
     v = grid.ac_pf(v0, SNAPSHOT_MAX_ITER, SNAPSHOT_TOL)
     if v.shape[0] == 0:
@@ -84,6 +89,21 @@ def _gen_v(gen_id: str, factor: float) -> Callable[[Network], None]:
     return edit
 
 
+def _regulate_remotely(gen_names: list[str], vl: str) -> Callable[[LSGrid], None]:
+    """The generators ``gen_names`` regulate the first bus of voltage level ``vl`` at the
+    first one's set-point: a VoltageControl group, its controllers these generators."""
+
+    def edit(grid: LSGrid) -> None:
+        bus = list(grid.get_substation_names()).index(vl)   # local bus 0: grid bus id = substation id
+        gens = {g.name: g for g in grid.get_generators()}
+        target = gens[gen_names[0]].target_vm_pu
+        for name in gen_names:
+            grid.set_gen_regulated_bus(gens[name].id, bus)
+            grid.change_v_gen(gens[name].id, target)
+
+    return edit
+
+
 #: the variants of IEEE 14, in series order (the first is the network as pypowsybl builds it)
 IEEE14_VARIANTS: dict[str, list[Callable[[Network], None]]] = {
     "base": [],
@@ -92,6 +112,15 @@ IEEE14_VARIANTS: dict[str, list[Callable[[Network], None]]] = {
     "bus_split": [_split_vl4],
     "gen_off": [_gen_off("B3-G")],
     "loads_down_gen_v": [_scale_loads(0.9), _gen_v("B2-G", 1.01)],
+}
+
+#: the voltage-control variants: (edits of the network, edits of the lightsim2grid grid). A group
+#: of one remote regulator, the same group with a second controller, and none.
+IEEE14_VC_VARIANTS: dict[str, tuple[list[Callable[[Network], None]], list[Callable[[LSGrid], None]]]] = {
+    "remote": ([], [_regulate_remotely(["B8-G"], "VL7")]),
+    "remote_pair": ([], [_regulate_remotely(["B8-G", "B6-G"], "VL7")]),
+    "no_group": ([_scale_loads(1.02)], []),
+    "remote_gen_off": ([_gen_off("B3-G")], [_regulate_remotely(["B8-G"], "VL7")]),
 }
 
 
@@ -106,4 +135,17 @@ def ieee14_series(names: list[str] | None = None) -> list[Snapshot]:
         for edit in IEEE14_VARIANTS[name]:
             edit(net)
         out.append(Snapshot(name, _solved(net)))
+    return out
+
+
+def ieee14_vc_series(algo: str | None = None) -> list[Snapshot]:
+    """The ``IEEE14_VC_VARIANTS``, solved with lightsim2grid's ``algo`` (None: its default)."""
+    from pypowsybl.network.impl.network_creation_util import create_ieee14
+
+    out: list[Snapshot] = []
+    for name, (net_edits, grid_edits) in IEEE14_VC_VARIANTS.items():
+        net = create_ieee14()
+        for edit in net_edits:
+            edit(net)
+        out.append(Snapshot(name, _solved(net, grid_edits, algo)))
     return out
