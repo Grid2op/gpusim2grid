@@ -189,6 +189,10 @@ Each step is a commit (or a few), the suite and pyright stay green.
 - Bus key (substation, busbar) to confirm on the pypowsybl loader; the new loader may give better keys.
 - Memory: P value sets are small next to the batch (`[P × nnz_Y]`, P = 96 on a 7k-bus grid: a few MB).
 
-## 7. Questions for the review
+## 7. Data for the measurement (step 6)
 
-1. Step 6 data: which day of snapshots (e.g. `/DSIA/ptfiges/PF_STANWAY`, copied into `tests/assets`)?
+PtFige, 2024-05-20 (the day whose 07:00 snapshot `docs/outer_loops_on_device.md` measured), one
+snapshot every 15 minutes: P = 96 (P = 24: the full hours). Source
+`/DIA2/ptfiges/PF_STANWAY/2024/05/20/PtFige-20240520-HHMM-enrichi.arc.xz` (5-minute steps, 288 a
+day); copied into the git-ignored `claude_data/multi_grid/ptfige_20240520/` (234 MB). The benchmark
+takes the directory as an argument; nothing of it is committed.
