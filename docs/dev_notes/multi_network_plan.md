@@ -273,12 +273,36 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   topology variants with tight reactive limits (cuDSS, and own LU whose tail moves rows between
   slots), on the remote-regulator series and on a standby-SVC series (held controllers).
 
-## 4. Out of scope for v1 (refused with a clear error)
+## 4. Known limitations (kept up to date: update with every step)
 
-Physical checks, strategies / actions, gradients, `redistribute_slack`, `outer_loops_backend="host"`,
-`direct_base_case_factors`, `reactive_limits_outer_loop` (deprecated anyway), array (tuple) mode, a
-controller changing group between snapshots, no common angle reference. Each can come later on the
-same structure.
+As of step 4 (2026-12-16). "Refused" = a clear error at construction, never a wrong result.
+
+**Refused, could come on the same structure**
+
+| limitation | where | what it would take |
+|---|---|---|
+| `outer_loops_backend="host"` | binding | the composite hook's per-slot host methods (load / controls / on_solved / move) split by snapshot as its device methods are |
+| `NROuterDist_*` grids (distributed slack inside the inner Newton) | `MultiGridOuterHook` | a union `Layout::slack_bus` (every grid's participants), the models' per-slot slack weights scattered onto it in `write_controls` (0 elsewhere) |
+| BranchControl / ShuntControl (PhaseControl, TransformerVoltageControl, ShuntVoltageControl) | `merge_ledgers`, `adopt_snapshot_features`, the hook | the outer ledgers' merge of their rows / columns, the `bc_*` / `sc_*` tables by snapshot, per-snapshot tap / shunt reset |
+| grids with different unrealistic-voltage bands (loaded with other OLF parameters) | the hook | the band per snapshot in `oc_unrealistic_kernel` |
+| several slack participants per grid, none common to every grid (plain Newton) | `extract_multi_grid_inputs` | dummy rows so each grid keeps its own reference (proposed, also removes the reference move below) |
+| outer-loop and plain grids mixed; distributed and single slack mixed | `merge_ledgers` | probably never needed: one day shares one algorithm |
+| gradients (`keep_final_jacobian`), rows resumed from other rows' points (strategies, actions), per-row targets | the hook | the adjoint store by snapshot; the strategy points by snapshot |
+| physical checks, limit violations, `redistribute_slack`, `direct_base_case_factors`, array (tuple) mode, `keep_outer_trace` | not exposed | step 5 (violations) first; the rest on demand |
+
+**Accepted, worth knowing**
+
+- **Reference move.** With several participants and one common to every grid, every grid's angle
+  reference moves to it: a row's angles then differ from its own grid's reference by that row's
+  constant (|V| and flows unchanged). Dummy rows (above) would remove it.
+- **Bus key** = (voltage level, rank of the bus in it): a split shifts the ranks after it, so the
+  union grows (a cost, never a result). A key by smallest busbar section would keep it minimal;
+  `GridUnion.build(keys=...)` takes one.
+- **No facade, no results in each grid's numbering yet** (step 5): V comes back on the union buses;
+  no flows, no violations. `get_V_results()` downloads every row (~30 GB at 24 snapshots x every
+  branch of a 7k-bus grid): use `get_V_rows(rows)`.
+- **No speed-up on a full N-1 of a 7k-bus grid** (section 7): the tail rounds go, the work stays.
+  The `residual` phase grows by ~1 s, not attributed yet.
 
 ## 5. Steps (tests first: each test file red until its step lands)
 
