@@ -19,6 +19,7 @@
 #ifndef MULTI_GRID_BRIDGE_HPP
 #define MULTI_GRID_BRIDGE_HPP
 
+#include <memory>
 #include <vector>
 
 #include <LSGrid.hpp>
@@ -26,24 +27,11 @@
 #include "Eigen/Core"
 #include "Eigen/SparseCore"
 #include "../dtypes.hpp"
-#include "union_ledger.hpp"
+#include "multi_grid_inputs.hpp"   // SnapshotInputs, MultiGridInputs
+#include "multi_grid_session.hpp"  // MultiGridContingencySession
 
 namespace multi_grid {
 
-struct SnapshotInputs {
-    Eigen::SparseMatrix<eigen_cplx_type> Ybus;   // union Ybus pattern, this grid's values
-    CplxVect        V0, Sbus;                    // union buses
-    Eigen::VectorXi slack, pv, pq;               // union buses
-    bool            scaling = false;             // the grid's own step scaling
-    double          max_dVa = 0.5, max_dVm = 0.1;
-};
-
-struct MultiGridInputs {
-    int n_union_bus = 0;
-    int nnz_Y = 0;                               // the union Ybus pattern's entries
-    UnionLedger U;
-    std::vector<SnapshotInputs> snaps;
-};
 
 // outer: the grids are outer-loop grids (NROuter_*, extract_outer_inputs, resume_from_n);
 // otherwise their ledger is extract_ledger_data(grid, presolved_v, tol).
@@ -51,6 +39,12 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
                                           const std::vector<std::vector<int>>& solver_to_union,
                                           int n_union_bus, bool outer, bool resume_from_n,
                                           bool presolved_v, double tol);
+
+// The contingency analyses of the solved `grids` in one batch (step 3, v1: no outer loops):
+// solver_to_union / branch_to_union per grid (GridUnion's), the union bus count.
+std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
+    const std::vector<const ls2g::LSGrid*>& grids, const std::vector<std::vector<int>>& solver_to_union,
+    const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, const MultiGridOptions& options);
 
 }  // namespace multi_grid
 

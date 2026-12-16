@@ -123,13 +123,7 @@ Eigen::VectorXi concat_busids_to_solver(
     return out;
 }
 
-// Pull the eight set_branch_data() arguments off the grid (lines then trafos).
-struct BranchData {
-    Eigen::VectorXi branch_from, branch_to;
-    CplxVect        yff_eff, yft_eff, ytf_eff, ytt_eff;
-    RealVect        bus_vn_kv;
-    double          sn_mva;
-};
+}  // namespace
 
 BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver)
 {
@@ -171,6 +165,8 @@ BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver)
     bd.sn_mva    = const_cast<ls2g::LSGrid&>(grid).get_sn_mva();
     return bd;
 }
+
+namespace {
 
 // Convert an ls2g IntVect (Eigen) to a std::vector<int>.
 std::vector<int> to_int_vector(const ls2g::IntVect& v)

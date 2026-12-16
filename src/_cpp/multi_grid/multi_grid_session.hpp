@@ -1,0 +1,117 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#ifndef GPUSIM2GRID_MULTI_GRID_SESSION_HPP
+#define GPUSIM2GRID_MULTI_GRID_SESSION_HPP
+
+// =============================================================================
+// multi_grid/multi_grid_session.hpp -- the contingency analyses of P grids in ONE batch
+// (docs/dev_notes/multi_network_plan.md, step 3).
+//
+// Every grid's system is posed on the union system of step 1 (one Ybus pattern, one
+// Jacobian pattern: one analysis, one batch solver), each keeping its own values: its base
+// state (step 2), and for each of its contingencies a row whose slot holds that grid's
+// Ybus (patched by its own pi blocks), Sbus, slack weights and N-state voltages, the
+// union rows / columns it lacks pinned. A row is therefore exactly its grid's own
+// contingency, solved in a slot that any other grid's rows may use before or after.
+//
+// v1 of step 3: grids without VoltageControl or HVDC droop (their per-snapshot tables are
+// step 3b), no outer loops (step 4). Results on the union numbering, rows snapshot by
+// snapshot in the order given.
+// =============================================================================
+
+#include <complex>
+#include <memory>
+#include <vector>
+
+#include "Eigen/Core"
+
+#include "../dtypes.hpp"
+#include "../ledger_data.hpp"
+#include "../contingency_analysis_helper.hpp"   // Contingency
+#include "../timing_utils.hpp"            // BatchTimings
+#include "../contingency/row_status.hpp"  // BatchScheduling
+#include "../linear_solver.hpp"
+#include "../own_lu_config.hpp"
+#include "multi_grid_inputs.hpp"          // MultiGridInputs
+#include "multi_grid_rows.hpp"            // SnapshotGraph
+
+struct AcPfNrSession;
+struct ContingencyBatch;
+template <typename BatchSource> struct BatchPfDriver;
+
+namespace multi_grid {
+
+struct MultiGridOptions {
+    int             max_iter_base = 30;
+    double          tol_base = 1e-8;           // the base states' residual check, pu
+    bool            presolved_v = true;        // the grids are solved: their V is the N state
+    int             batch_size = 2048;
+    int             nb_iter = 30;              // Newton budget of a row
+    double          tol = 1e-8;                // a row's convergence, pu
+    BatchScheduling scheduling = BatchScheduling::Continuous;
+    int             nb_iter_per_round = 1;
+    bool            handle_disconnected_grid = true;
+    LinearSolver    linear_solver = LinearSolver::Cudss;
+    OwnLuConfig     own_lu = OwnLuConfig{};
+    int             ir_n_steps = 0;
+    int             device = -1;
+};
+
+struct MultiGridDeviceData;
+
+class MultiGridContingencySession {
+public:
+    MultiGridContingencySession(MultiGridInputs inputs, std::vector<SnapshotGraph> graphs,
+                                const MultiGridOptions& options);
+    ~MultiGridContingencySession();
+    MultiGridContingencySession(const MultiGridContingencySession&) = delete;
+    MultiGridContingencySession& operator=(const MultiGridContingencySession&) = delete;
+
+    // The contingencies of every grid: branch_ids[p][c] the branches (grid p's own ids,
+    // lines then trafos) contingency c of grid p trips. Rows: grid 0's, then grid 1's ...
+    void set_contingencies(const std::vector<std::vector<std::vector<int>>>& branch_ids);
+
+    BatchTimings run();
+
+    int n_snapshots() const { return static_cast<int>(graphs_.size()); }
+    int n_bus() const { return n_union_bus_; }
+    int dim_J() const;
+    int n_rows() const { return static_cast<int>(rows_.size()); }
+    const std::vector<int>& row_snapshot() const { return snap_of_row_; }
+    std::vector<int> disconnected() const;                     // per row, 0 / 1
+    std::vector<std::vector<int>> masked_buses() const;        // per row, union buses
+
+    CplxVect get_V_results() const;                            // n_rows x n_bus (union), row-major
+    RealVect get_residuals() const;
+    std::vector<int> get_row_iterations() const;
+    std::vector<int> get_row_status() const;
+    // The base state of grid p on the union system: its N state (union numbering).
+    CplxVect get_V_base(int p) const;
+
+private:
+    MultiGridOptions                             opt_;
+    int                                          n_union_bus_ = 0;
+    std::vector<SnapshotGraph>                   graphs_;
+    std::vector<std::shared_ptr<AcPfNrSession>>  bases_;
+    // The driver's base state: grid 0's values on the UNION ledger (every grid's equations
+    // listed, so a slot of any grid gets all of its rows filled), grid 0's absent pairs pinned.
+    LedgerData                                   driver_ledger_;
+    std::shared_ptr<AcPfNrSession>               driver_base_;
+    MultiGridInputs                              in_;
+    std::vector<LedgerData>                      ledgers_;               // the grids' ledgers on the union system
+    std::vector<int>                             Y_outer_, Y_inner_;     // the union Ybus pattern, RowMajor
+    std::vector<std::complex<double>>            h_Ybus_vals_;           // [P x nnz_Y], RowMajor order
+    int                                          nnz_Y_ = 0;
+    std::vector<int>                             pin_row_, pin_diag_;    // the union of the absent pairs
+    std::vector<unsigned char>                   pin_;                   // [P x n_pin] 1: absent in that grid
+    std::vector<int>                             snap_of_row_;
+    std::vector<Contingency>                     rows_;
+    std::unique_ptr<MultiGridDeviceData>         dev_;
+    std::unique_ptr<BatchPfDriver<ContingencyBatch>> solver_;
+};
+
+}  // namespace multi_grid
+
+#endif  // GPUSIM2GRID_MULTI_GRID_SESSION_HPP

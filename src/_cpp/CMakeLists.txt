@@ -49,6 +49,8 @@ add_library(
     contingency_analysis_helper.cpp
     ledger_extend.cpp
     multi_grid/union_ledger.cpp
+    multi_grid/multi_grid_rows.cpp
+    multi_grid/multi_grid_session.cu
     acpf_nr_kernels.cu
     outer/outer_kernels.cu
     outer/branch_control_kernels.cu
