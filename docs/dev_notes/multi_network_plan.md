@@ -293,7 +293,6 @@ contingencies by name and the limit violations the night after). "Refused" = a c
 | branch flows (`compute_flows`) | not exposed | rows x union branches for every row (a full day's N-1: ~40 GB): per grid, for the rows asked only |
 | limit violations: the operational `violation_threshold` scaling, records on BATCH_UNSUPPORTED rows | not exposed | as `ContingencyAnalysisGPU` (`ViolationThresholdFacadeMixin`) |
 | chunked scheduling, `handle_disconnected_grid=False` | not exposed by the facade (the session takes them, untested) | a test each against `ContingencyAnalysisGPU` |
-| `nb_iter_per_round > 1` (plain Newton) | taken by the facade, untested | a test against `ContingencyAnalysisGPU` |
 | `calibrate_tail_cudss` | refused (`NotImplementedError`) | measure on one grid's `ContingencyAnalysisGPU` (the union system is that size) |
 | contingencies tripping elements other than branches (generators, loads, shunts, HVDC...) | not exposed | `ContingencyBatch`'s element trips per snapshot |
 | reruns with the outer loops build a new driver (one ANALYSIS per `compute()`; without them, same settings and rows reuse it) | the session | as `ContingencyAnalysisSession`, which goes cold there too: the outer hook's repeated runs on one driver, tested |
