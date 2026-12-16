@@ -386,7 +386,7 @@ inline void nr_feature_mismatch(const NrIterBuffers& buf,
                 buf.d_vc_vset, buf.vc_vset_stride, buf.d_vc_slope, buf.d_vc_weight,
                 buf.d_vc_reg_bus, buf.d_vc_vrow, buf.d_vch_sh_row,
                 buf.d_vc_grp_start, buf.d_vc_grp_count,
-                buf.n_vc_ctrl, buf.n_vc_grp, n_bus, dim_J, batch);
+                buf.n_vc_ctrl, buf.n_vc_grp, n_bus, dim_J, batch, buf.d_slot_snap);
     }
     // BranchControl: the shift rows, the ratio groups' rows
     if (buf.bc.n_bc > 0)
@@ -437,7 +437,7 @@ inline void nr_feature_fill_J(const NrIterBuffers& buf,
             buf.d_J_values, buf.d_oc_held_q, buf.d_oc_plan_held, buf.d_vc_slope, buf.d_vc_weight,
             buf.d_vch_slope_pos, buf.d_vch_vm_pos, buf.d_vch_rowpos_off, buf.d_vch_rowpos,
             buf.d_vc_grp_start, buf.d_vc_grp_count,
-            buf.n_vc_ctrl, buf.n_vc_grp, nnz_J, batch);
+            buf.n_vc_ctrl, buf.n_vc_grp, nnz_J, batch, buf.d_slot_snap);
     // BranchControl: dS/da, dS/drho on the two buses, the shift rows, the ratio groups' rows
     if (buf.bc.n_bc > 0)
         bc_fill_J_kernel<<<nr_grid_size((long long)batch * buf.bc.n_bc, BS), BS, 0, cs>>>(

@@ -104,6 +104,16 @@ def _regulate_remotely(gen_names: list[str], vl: str) -> Callable[[LSGrid], None
     return edit
 
 
+def _tight_q(limit: float) -> Callable[[Network], None]:
+    """Every generator within +-``limit`` MVAr: ReactiveLimits switches buses PQ."""
+    def edit(net: Network) -> None:
+        gens = net.get_generators()
+        n = len(gens)
+        net.update_generators(id=list(gens.index), min_q=[-limit] * n, max_q=[limit] * n)
+
+    return edit
+
+
 #: the variants of IEEE 14, in series order (the first is the network as pypowsybl builds it)
 IEEE14_VARIANTS: dict[str, list[Callable[[Network], None]]] = {
     "base": [],
@@ -148,4 +158,42 @@ def ieee14_vc_series(algo: str | None = None) -> list[Snapshot]:
         for edit in net_edits:
             edit(net)
         out.append(Snapshot(name, _solved(net, grid_edits, algo)))
+    return out
+
+
+#: the outer-loop variants: the topology variants with reactive limits the loops hit
+IEEE14_OUTER_VARIANTS: list[str] = ["base", "loads_up", "line_out", "bus_split", "gen_off"]
+OUTER_Q_LIMIT_MVAR: float = 15.
+
+
+def ieee14_outer_series(algo: str = "NROuter_KLU") -> list[Snapshot]:
+    """``IEEE14_OUTER_VARIANTS`` with every generator within +-``OUTER_Q_LIMIT_MVAR``, solved by
+    lightsim2grid's outer loops ``algo``: ReactiveLimits acts in the "n" solves and contingencies."""
+    from pypowsybl.network.impl.network_creation_util import create_ieee14
+
+    out: list[Snapshot] = []
+    for name in IEEE14_OUTER_VARIANTS:
+        net = create_ieee14()
+        for edit in [*IEEE14_VARIANTS[name], _tight_q(OUTER_Q_LIMIT_MVAR)]:
+            edit(net)
+        out.append(Snapshot(name, _solved(net, None, algo)))
+    return out
+
+
+#: the standby automaton's (low, high) thresholds of the held-controller series, in pu
+STANDBY_THRESHOLDS: list[tuple[float, float]] = [(0.90, 1.20), (1.03, 1.20), (0.90, 1.00), (1.10, 1.20)]
+
+
+def ieee14_standby_svc_series() -> list[Snapshot]:
+    """pypowsybl's IEEE14 with a standby SVC on B9 (``outer_model_cpu._ieee14_standby_svc``), one
+    snapshot per ``STANDBY_THRESHOLDS``, solved by its outer loops: VoltageMonitoring keeps the SVC
+    a held controller of its group (at Q = 0) until its thresholds switch it on."""
+    from tests.python.helpers.outer_model_cpu import _ieee14_standby_svc
+
+    out: list[Snapshot] = []
+    for low, high in STANDBY_THRESHOLDS:
+        grid = _ieee14_standby_svc(low, high)
+        if grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), SNAPSHOT_MAX_ITER, SNAPSHOT_TOL).size == 0:
+            raise RuntimeError("a snapshot of the standby-SVC series did not converge")
+        out.append(Snapshot(f"standby_{low}_{high}", grid))
     return out

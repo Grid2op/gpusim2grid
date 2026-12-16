@@ -9,6 +9,7 @@
 #include <string>
 #include <tuple>
 
+#include "../outer/ls2g_outer_model.hpp"   // make_device_outer_model
 #include "../ledger_extend.hpp"   // reserve_stranded_controller_slots
 #include "../ls2g_bridge.hpp"   // extract_outer_inputs, extract_ledger_data, resolve_scaling_policy
 
@@ -103,6 +104,7 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
             OuterInputs in = extract_outer_inputs(grid, resume_from_n);
             ybus.emplace_back(in.Ybus);
             V0 = in.V0; Sbus = in.Sbus; slack = in.slack; pv = in.pv; pq = in.pq;
+            out.own_ledgers.push_back(in.ledger);
             ledgers.push_back(std::move(in.ledger));
         } else {
             auto& g = const_cast<ls2g::LSGrid&>(grid);
@@ -185,8 +187,18 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
 {
     if (branch_to_union.size() != grids.size())
         throw std::invalid_argument("make_multi_grid_session: one branch map per grid");
-    MultiGridInputs in = extract_multi_grid_inputs(grids, solver_to_union, n_union_bus, /*outer=*/false,
-                                                   /*resume_from_n=*/false, options.presolved_v, options.tol_base);
+    MultiGridInputs in = extract_multi_grid_inputs(grids, solver_to_union, n_union_bus, options.outer_loops,
+                                                   /*resume_from_n=*/options.outer_loops, options.presolved_v,
+                                                   options.tol_base);
+    // the outer loops: each grid's device model, as a single-grid contingency analysis builds it
+    // (resumed from where its own solve left its loops: init_from_n_powerflow)
+    std::vector<std::shared_ptr<outer::OuterHook>> models;
+    if (options.outer_loops) {
+        outer::Ls2gModelOptions opt;
+        opt.resume_from_n = true;
+        for (std::size_t p = 0; p < grids.size(); ++p)
+            models.push_back(outer::make_device_outer_model(*grids[p], in.own_ledgers[p], opt));
+    }
     std::vector<SnapshotGraph> graphs;
     for (std::size_t p = 0; p < grids.size(); ++p) {
         const ls2g::LSGrid& grid = *grids[p];
@@ -200,7 +212,7 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
         g.branch_to_union = branch_to_union[p];
         graphs.push_back(std::move(g));
     }
-    return std::make_shared<MultiGridContingencySession>(std::move(in), std::move(graphs), options);
+    return std::make_shared<MultiGridContingencySession>(std::move(in), std::move(graphs), options, std::move(models));
 }
 
 }  // namespace multi_grid

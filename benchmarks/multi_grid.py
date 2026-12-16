@@ -31,10 +31,13 @@ def _closed(grid: LSGrid, all_branches: bool) -> list[list[int]]:
     return [[c] for c in out]
 
 
-def _grid(path: str, params: Any, nb_iter: int, tol_mva: float, algo: str) -> LSGrid:
+def _grid(path: str, params: Any, nb_iter: int, tol_mva: float, algo: str | None) -> LSGrid:
+    """The grid solved with its outer loops, then (``algo``) re-solved by that algorithm."""
     grid, v0 = load(path, params)
     if grid.ac_pf(v0, nb_iter, tol_mva).size == 0:
         raise RuntimeError(f"{path}: the outer 'n' solve did not converge")
+    if algo is None:
+        return grid
     v = np.asarray(grid.get_V(), dtype=complex)   # before the switch: it resets the solver
     grid.change_algorithm(algo)
     if grid.ac_pf(v, nb_iter, tol_mva).size == 0:
@@ -42,11 +45,23 @@ def _grid(path: str, params: Any, nb_iter: int, tol_mva: float, algo: str) -> LS
     return grid
 
 
+#: the run's phases worth comparing (wall ms: Newton, linear solves, schedule, outer loops)
+PHASES: list[str] = ["t_spmv", "t_fill_F", "t_fill_J", "t_refactorize", "t_solve", "t_update_V", "t_residual",
+                     "t_schedule", "t_sched_res_sync", "t_oc_gather", "t_oc_decide", "t_oc_controls",
+                     "t_oc_load", "t_tail_compact"]
+
+
+def _phases(t: Any) -> dict[str, float]:
+    return {k[2:]: float(getattr(t, k).wall_ms) for k in PHASES if hasattr(t, k)}
+
+
 def main(args: argparse.Namespace) -> None:
     params, nb_iter, tol_mva, _ = convergence(args.conv)
     t0 = time.perf_counter()
-    grids = [_grid(p, params, nb_iter, tol_mva, args.algo) for p in args.snapshots]
-    print(f"{len(grids)} grids loaded and solved ({args.algo}) in {time.perf_counter() - t0:.1f} s")
+    algo = None if args.outer_loops else args.algo
+    grids = [_grid(p, params, nb_iter, tol_mva, algo) for p in args.snapshots]
+    how = algo or "outer loops"
+    print(f"{len(grids)} grids loaded and solved ({how}) in {time.perf_counter() - t0:.1f} s")
     sn = grids[0].get_sn_mva()
     tol = tol_mva / sn
     tol_base = max(tol, 1e-8)
@@ -57,15 +72,18 @@ def main(args: argparse.Namespace) -> None:
     warmup()
 
     # ---- one analysis per grid (today's path)
-    seq: list[tuple[Any, Any, Any]] = []
+    seq: list[tuple[Any, Any, Any, Any]] = []
     t_build = t_comp = 0.
     rounds = tail = 0
+    phases: dict[str, float] = {}
     for g, c in zip(grids, ctgs, strict=True):
         t0 = time.perf_counter()
+        outer: dict[str, Any] = ({"outer_loops": True, "outer_loops_backend": "device",
+                                  "init_from_n_powerflow": True} if args.outer_loops else {})
         ca = ContingencyAnalysisGPU(g, nb_iter=nb_iter, tol=tol, scheduling="continuous",
                                     handle_disconnected_grid=True, reference_slack="grid",
                                     max_iter_base=nb_iter, tol_base=tol_base, ir_n_steps=args.ir_n_steps,
-                                    linear_solver=args.linear_solver)
+                                    linear_solver=args.linear_solver, **outer)
         ca.add_contingencies_by_branch_id(c)
         t_build += time.perf_counter() - t0
         t0 = time.perf_counter()
@@ -73,14 +91,21 @@ def main(args: argparse.Namespace) -> None:
         t_comp += time.perf_counter() - t0
         rounds += ca.timings.n_rounds
         tail += ca.timings.n_tail_rounds
+        for k, v in _phases(ca.timings).items():
+            phases[k] = phases.get(k, 0.) + v
         # V of a sample of rows only: all of them is ~30 GB at 24 snapshots of a 7k-bus grid
         sample = np.arange(0, len(c), args.check_every)
+        # every row has its outer result (no strategy rows)
+        n_outer = (np.array([r.nb_outer_iterations for r in ca.get_outer_results() if r is not None])
+                   if args.outer_loops
+                   else np.zeros(len(c), dtype=int))
         seq.append((np.asarray(ca.get_row_status()), np.asarray(ca.get_row_iterations()),
-                    ca.V_results.to_numpy().reshape(len(c), -1)[sample].copy()))
+                    ca.V_results.to_numpy().reshape(len(c), -1)[sample].copy(), n_outer))
         del ca
     print(f"one analysis per grid: {n_rows} rows, build {1e3 * t_build:.0f} ms, "
           f"compute {1e3 * t_comp:.0f} ms "
           f"({1e6 * t_comp / n_rows:.1f} us / row), rounds {rounds} (tail {tail})")
+    print("  phases (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in phases.items()))
 
     # ---- one multi-grid batch
     t0 = time.perf_counter()
@@ -90,7 +115,7 @@ def main(args: argparse.Namespace) -> None:
     session = _gpusim2grid._multi_grid_session(  # pyright: ignore[reportPrivateUsage]
         grids, [m.tolist() for m in union.solver_to_union], [m.tolist() for m in union.branch_to_union],
         union.n_bus, batch_size=args.batch_size, nb_iter=nb_iter, tol=tol, linear_solver=solver,
-        ir_n_steps=args.ir_n_steps, max_iter_base=nb_iter, tol_base=tol_base)
+        ir_n_steps=args.ir_n_steps, max_iter_base=nb_iter, tol_base=tol_base, outer_loops=args.outer_loops)
     t_session = time.perf_counter() - t0
     t0 = time.perf_counter()
     session.set_contingencies(ctgs)
@@ -102,17 +127,21 @@ def main(args: argparse.Namespace) -> None:
           f"session {1e3 * t_session:.0f} ms (P base states + union), rows {1e3 * t_rows:.0f} ms, "
           f"run {1e3 * t_run:.0f} ms ({1e6 * t_run / n_rows:.1f} us / row), rounds {t.n_rounds} "
           f"(tail {t.n_tail_rounds}), occupancy {t.occupancy:.2f}")
+    print("  phases (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in _phases(t).items()))
 
     # ---- the same rows?
     status = np.asarray(session.get_row_status())
     iters = np.asarray(session.get_row_iterations())
     snap = np.asarray(session.row_snapshot())
-    n_status = n_iter = 0
+    n_outer_m = (np.array([r.nb_outer_iterations for r in session.get_outer_results()]) if args.outer_loops
+                 else np.zeros(n_rows, dtype=int))
+    n_status = n_iter = n_out = 0
     dv = 0.
-    for p, (st, it, vo) in enumerate(seq):
+    for p, (st, it, vo, no) in enumerate(seq):
         rows = np.flatnonzero(snap == p)
         n_status += int((status[rows] != st).sum())
         n_iter += int((iters[rows] != it).sum())
+        n_out += int((n_outer_m[rows] != no).sum())
         picked = rows[np.arange(0, len(rows), args.check_every)].tolist()
         vp = np.asarray(session.get_V_rows(picked)).reshape(len(picked), union.n_bus)
         vp = vp[:, union.solver_to_union[p]]
@@ -120,10 +149,13 @@ def main(args: argparse.Namespace) -> None:
         ok = np.isfinite(vp) & np.isfinite(vo)
         rot = np.where(ok, vo * np.conj(np.where(ok, vp, 0)), 0).sum(axis=1)
         vp = vp * np.exp(1j * np.angle(rot))[:, None]
-        both = np.isfinite(vp) & np.isfinite(vo)
+        conv = st[np.arange(0, len(rows), args.check_every)] == 0   # converged rows (as the tests)
+        both = np.isfinite(vp) & np.isfinite(vo) & conv[:, None]
         if both.any():
             dv = max(dv, float(np.abs(vp[both] - vo[both]).max()))
-    print(f"rows differing: status {n_status}, iterations {n_iter} (all rows); "
+    print(f"statuses {dict(zip(*np.unique(status, return_counts=True), strict=False))}, "
+          f"outer iterations mean {n_outer_m.mean():.2f}")
+    print(f"rows differing: status {n_status}, iterations {n_iter}, outer iterations {n_out} (all rows); "
           f"max |dV| {dv:.2e} pu (every {args.check_every}th row)")
 
 
@@ -133,6 +165,8 @@ if __name__ == "__main__":
     ap.add_argument("--conv", default="loose", choices=["loose", "tight"])
     ap.add_argument("--algo", default="NR_KLU", help="lightsim2grid algorithm both sides solve")
     ap.add_argument("--all_branches", action="store_true", help="transformers too, not only lines")
+    ap.add_argument("--outer_loops", action="store_true",
+                    help="the grids' outer loops on the device on both sides (--algo ignored)")
     ap.add_argument("--batch_size", type=int, default=2048)
     ap.add_argument("--linear_solver", default="own_lu", choices=["own_lu", "cudss"])
     ap.add_argument("--ir_n_steps", type=int, default=1)

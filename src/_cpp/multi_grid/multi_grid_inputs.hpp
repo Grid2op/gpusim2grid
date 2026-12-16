@@ -31,6 +31,8 @@ struct MultiGridInputs {
     int nnz_Y = 0;                               // the union Ybus pattern's entries
     UnionLedger U;
     std::vector<SnapshotInputs> snaps;
+    // outer-loop grids: each grid's own ledger (its numbering), its outer model's
+    std::vector<LedgerData> own_ledgers;
 };
 
 }  // namespace multi_grid

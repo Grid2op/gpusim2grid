@@ -51,6 +51,7 @@ add_library(
     multi_grid/union_ledger.cpp
     multi_grid/multi_grid_rows.cpp
     multi_grid/multi_grid_session.cu
+    multi_grid/multi_grid_outer_hook.cu
     acpf_nr_kernels.cu
     outer/outer_kernels.cu
     outer/branch_control_kernels.cu
