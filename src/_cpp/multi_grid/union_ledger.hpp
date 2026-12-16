@@ -34,9 +34,10 @@
 // entries in p's own rows multiply a zero step.
 //
 // grids[p] is grid p's ledger translated to the union numbering (its own features,
-// slack weights, groups, hvdc data, switchable buses; bus-keyed maps -1 where it has
-// no such row / column) WITHOUT the skeleton; `ledger` is grids[0] with the union
-// skeleton, the union registration lists and every grid's ordering constraints.
+// slack weights, groups, hvdc data, switchable buses, its absent pairs in absent_rows /
+// absent_cols; bus-keyed maps -1 where it has no such row / column) WITHOUT the
+// skeleton (snapshot_ledger adds it); `ledger` is grids[0] with the union skeleton, the
+// union registration lists and every grid's ordering constraints.
 //
 // Refused (std::invalid_argument): BranchControl / ShuntControl, spare buses, a
 // switchable bus outside an outer-loop ledger, mixed slack formulations or outer /
@@ -88,6 +89,10 @@ struct UnionLedger {
 
 // Merge the grids' ledgers. solver_to_union[p][s]: grid p's solver bus s in the union
 // numbering (n_union_bus buses).
+// Grid p's ledger on the union pattern: grids[p] with the union skeleton -- what a base
+// state of grid p on the union system is built from (its absent pairs pinned).
+LedgerData snapshot_ledger(const UnionLedger& U, std::size_t p);
+
 UnionLedger merge_ledgers(const std::vector<LedgerData>& grids,
                           const std::vector<std::vector<int>>& solver_to_union,
                           int n_union_bus);

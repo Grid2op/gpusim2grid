@@ -798,6 +798,21 @@ AcPfNrState::AcPfNrState(
                 h_pin_diag.push_back(h_q_diag_pos[bus]);
             }
         }
+        // A grid on a multi-grid union pattern: the union rows it does not have, each an
+        // identity on its absent column (LedgerData::absent_rows / absent_cols)
+        if (ledger != nullptr) {
+            if (ledger->absent_rows.size() != ledger->absent_cols.size())
+                throw std::invalid_argument("AcPfNrState: absent_rows and absent_cols differ in length");
+            for (size_t k = 0; k < ledger->absent_rows.size(); ++k) {
+                const int r = ledger->absent_rows[k];
+                const int pos = find_J_pos(r, ledger->absent_cols[k]);
+                if (pos < 0)
+                    throw std::invalid_argument("AcPfNrState: an absent (row, column) pair is not in the pattern");
+                h_pin_slot.push_back(0);
+                h_pin_row.push_back(r);
+                h_pin_diag.push_back(pos);
+            }
+        }
         n_pin = static_cast<int>(h_pin_slot.size());
         if (n_pin > 0) {
             upload_h2d(d_pin_slot, h_pin_slot.data(), n_pin, cs);

@@ -58,6 +58,12 @@
 //      get_controller_q_solver() -- lightsim2grid's own converged extension
 //      state, letting AcPfNrState's presolved_v fast path seed it directly
 //      instead of deriving it via a cuDSS solve.
+// The NR step scaling a session from `grid` uses: the grid's own (its ac algo config),
+// unless overridden (scaling: -1 = the grid's, 0 off, 1 on; max_dVa / max_dVm < 0 = the grid's).
+std::tuple<bool, double, double> resolve_scaling_policy(
+    const ls2g::LSGrid& grid, int scaling_max_voltage_change_override,
+    double max_dVa_override, double max_dVm_override);
+
 LedgerData extract_ledger_data(const ls2g::LSGrid& grid,
                                bool presolved_v = false, double tol = 0.0);
 

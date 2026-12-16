@@ -280,8 +280,13 @@ UnionLedger merge_ledgers(const std::vector<LedgerData>& grids_in,
     }
 
     // ---- every grid in the union numbering; the union ledger is grid 0's with the skeleton
-    for (std::size_t p = 0; p < P; ++p)
+    for (std::size_t p = 0; p < P; ++p) {
         U.grids.push_back(translate(grids[p], solver_to_union[p], U.row_of[p], U.col_of[p], n_union_bus, dim));
+        for (const auto& rc : U.absent[p]) {
+            U.grids[p].absent_rows.push_back(rc.first);
+            U.grids[p].absent_cols.push_back(rc.second);
+        }
+    }
     LedgerData& L = U.ledger;
     L = U.grids[0];
     L.J_outer.assign(dim + 1, 0);
@@ -373,6 +378,14 @@ UnionLedger merge_ledgers(const std::vector<LedgerData>& grids_in,
             }
     }
     return U;
+}
+
+LedgerData snapshot_ledger(const UnionLedger& U, std::size_t p) {
+    if (p >= U.grids.size()) throw std::out_of_range("snapshot_ledger: no such grid");
+    LedgerData L = U.grids[p];
+    L.J_outer = U.ledger.J_outer;
+    L.J_inner = U.ledger.J_inner;
+    return L;
 }
 
 }  // namespace multi_grid

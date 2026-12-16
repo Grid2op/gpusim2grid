@@ -29,6 +29,9 @@
 #include "outer/device_outer_model.hpp"     // DeviceNotImplemented -> NotImplementedError
 #include "ledger_extend.hpp"                 // move_reference (test hook)
 #include "multi_grid/union_ledger.hpp"      // merge_ledgers (test hook)
+#ifdef GPUSIM2GRID_HAVE_LS2G
+#include "multi_grid/multi_grid_bridge.hpp" // extract_multi_grid_inputs (test hook)
+#endif
 #include "contingency/slot_ranges.hpp"       // slot_upload_ranges (test hook)
 #include "Ls2gAbiTag.hpp"                    // ls2g_current_abi_tag, core_abi_tag
 #endif
@@ -3666,6 +3669,31 @@ PYBIND11_MODULE(_gpusim2grid, m)
         },
         pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("n_union_bus"),
         pybind11::arg("presolved_v") = true, pybind11::arg("outer") = false);
+
+    // Test hook (multi-grid step 2): one base session per grid, each on the union system
+    // (the union Ybus pattern, the union Jacobian pattern, its absent rows pinned).
+    m.def("_multi_grid_base_sessions",
+        [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,
+           int n_union_bus, bool outer, bool presolved_v, int max_iter, double tol, int device) {
+            std::vector<const ls2g::LSGrid*> grids;
+            for (const pybind11::object& g : grids_py) grids.push_back(&g.cast<const ls2g::LSGrid&>());
+            const multi_grid::MultiGridInputs in = multi_grid::extract_multi_grid_inputs(
+                grids, solver_to_union, n_union_bus, outer, /*resume_from_n=*/false, presolved_v, tol);
+            std::vector<std::shared_ptr<AcPfNrSession>> out;
+            for (std::size_t p = 0; p < grids.size(); ++p) {
+                const multi_grid::SnapshotInputs& s = in.snaps[p];
+                const LedgerData L = multi_grid::snapshot_ledger(in.U, p);
+                out.push_back(std::make_shared<AcPfNrSession>(
+                    s.Ybus, s.V0, s.Sbus, s.slack, RealVect::Ones(s.slack.size()), s.pv, s.pq, max_iter, tol,
+                    device, &L, presolved_v, /*diag_stop_before_state_correction=*/false,
+                    ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, /*ir_n_steps=*/0,
+                    /*debug_base_case=*/false, s.scaling, s.max_dVa, s.max_dVm));
+            }
+            return out;
+        },
+        pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("n_union_bus"),
+        pybind11::arg("outer") = false, pybind11::arg("presolved_v") = true, pybind11::arg("max_iter") = 30,
+        pybind11::arg("tol") = 1e-8, pybind11::arg("device") = -1);
 
     m.def("_extract_slack_redistribution_data_from_lsgrid",
         [](pybind11::object grid_py, int n_bus_solver, std::vector<int> extra_gens, std::vector<int> extra_stos) {
