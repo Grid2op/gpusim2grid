@@ -65,6 +65,8 @@ CplxVect concat_cplx(Eigen::Ref<const ls2g::CplxVect> a,
     return out;
 }
 
+}  // namespace
+
 // Resolve the (scaling_max_voltage_change, max_dVa, max_dVm) triple to hand to
 // AcPfNrState. By default (all three *_override args at their sentinel: -1
 // for the tri-state bool, negative for the doubles) this mirrors whatever the
@@ -93,6 +95,8 @@ std::tuple<bool, double, double> resolve_scaling_policy(
     const double max_dVm = (max_dVm_override >= 0.0) ? max_dVm_override : grid_max_dVm;
     return {scaling, max_dVa, max_dVm};
 }
+
+namespace {
 
 // Concatenate two branch bus-id vectors (global ids), relabeling each to the
 // AC-solver bus numbering used by Ybus_solver. The relabel map is global→solver
