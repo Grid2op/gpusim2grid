@@ -26,6 +26,13 @@ _check_build()
 # ruff: noqa: E402
 from . import enums
 from ._gpusim2grid import clear_solver_cache, warmup
+from ._kwargs import (
+    AcPfKwargs,
+    BatchPowerFlowKwargs,
+    ContingencyAnalysisKwargs,
+    InjectionSweepKwargs,
+    ScenarioSweepKwargs,
+)
 from ._options import (
     CudssTailOptions,
     Diagnostics,
@@ -95,6 +102,11 @@ __all__ = [
     "reset_default_options",
     "options",
     "get_cmake_dir",
+    "AcPfKwargs",
+    "ContingencyAnalysisKwargs",
+    "InjectionSweepKwargs",
+    "ScenarioSweepKwargs",
+    "BatchPowerFlowKwargs",
 ]
 
 
