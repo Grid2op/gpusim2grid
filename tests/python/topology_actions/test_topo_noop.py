@@ -14,9 +14,8 @@ import numpy as np
 import pytest
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
-
-from _topo_helpers import Strategy, batch_V, ca_settings, case14, make_ca
-from conftest import requires_gpu
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.topo import Strategy, batch_V, ca_settings, case14, make_ca
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU
@@ -91,8 +90,7 @@ def test_contingency_rows_unchanged_by_strategies(settings: dict[str, Any]):
     """Adding strategies (even with bus moves, which extend the pattern) does not change the
     contingency rows beyond rounding: the extra entries are exact zeros for them."""
     from gpusim2grid.actions import Action
-
-    from _topo_helpers import bus2
+    from tests.python.helpers.topo import bus2
 
     grid = case14()
     _, V0 = _run(settings)

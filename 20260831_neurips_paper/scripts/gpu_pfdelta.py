@@ -44,31 +44,25 @@ import os
 import warnings
 
 import numpy as np
-from tqdm import tqdm
-from lightsim2grid.network import init_from_matpower
-from gpusim2grid import ScenarioSweepGPU, warmup
-
 from get_init_method import get_init_method
-from kcl_checker import KCLChecker, summarize_kcl_mismatch, kcl_mismatch_per_scenario
-from scenario_utils import (
-    TOL_PF,
-    REF_PATH,
-    PATH_RESULTS,
-    get_final_name
-)
-
+from kcl_checker import KCLChecker, kcl_mismatch_per_scenario, summarize_kcl_mismatch
+from lightsim2grid.network import init_from_matpower
 from pfdelta_utils import (
-    TOPOLOGIES,
-    RUNS,
-    TOL_NOSE,
     MATPOWER_FN,
     PF_ALGO,
-    load_pfdelta_rows,
-    _load_branch_topology,
+    RUNS,
+    TOL_NOSE,
+    TOPOLOGIES,
     _check_branch_order,
+    _load_branch_topology,
+    load_pfdelta_rows,
 )
-    
-    
+from scenario_utils import PATH_RESULTS, REF_PATH, TOL_PF, get_final_name
+from tqdm import tqdm
+
+from gpusim2grid import ScenarioSweepGPU, warmup
+
+
 def _gpu_branch_ids(branch_status, transformer):
     """branch_ids_per_scenario for ScenarioSweepGPU.set_topology(): per row, the 0-based
     GPU branch ids (lines first, then trafos -- see set_topology()'s docstring) whose

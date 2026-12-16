@@ -23,16 +23,17 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 
-_CUDA_DEP = re.compile(r"^lib(cublas|cublasLt|nvrtc|nvJitLink|cudart)\.so\.(\d+)$")
+_CUDA_DEP: re.Pattern[str] = re.compile(r"^lib(cublas|cublasLt|nvrtc|nvJitLink|cudart)\.so\.(\d+)$")
 
 
-def cuda_major_mismatches(built_major, libs):
+def cuda_major_mismatches(built_major: int, libs: Sequence[tuple[str, Sequence[str]]]) -> list[str]:
     """Messages for the loaded libraries of another CUDA major than ``built_major``.
 
     ``libs``: ``[(path, [DT_NEEDED, ...]), ...]`` (``_loaded_library_needs``).
     """
-    out = []
+    out: list[str] = []
     for path, needed in libs:
         for dep in needed:
             m = _CUDA_DEP.match(dep)
@@ -42,7 +43,7 @@ def cuda_major_mismatches(built_major, libs):
     return out
 
 
-def driver_mismatch(built_major, driver_version):
+def driver_mismatch(built_major: int, driver_version: int) -> str | None:
     """Message when the driver is too old for ``built_major`` (0 = no driver: not checked)."""
     if driver_version and driver_version // 1000 < built_major:
         return (f"the NVIDIA driver supports CUDA up to {driver_version // 1000}."
@@ -50,7 +51,7 @@ def driver_mismatch(built_major, driver_version):
     return None
 
 
-def lightsim2grid_mismatch(built_version, runtime_version):
+def lightsim2grid_mismatch(built_version: str, runtime_version: str) -> str | None:
     """Message when lightsim2grid is not the version the bridge was compiled against."""
     if built_version and runtime_version and built_version != runtime_version:
         return (f"lightsim2grid {runtime_version} is installed, gpusim2grid was compiled "
@@ -58,7 +59,7 @@ def lightsim2grid_mismatch(built_version, runtime_version):
     return None
 
 
-def _remedy(major):
+def _remedy(major: int) -> str:
     other = 12 if major == 13 else 13
     return (
         f"\n\nThis gpusim2grid was built with CUDA {major}. Either install the matching "
@@ -73,12 +74,12 @@ def _remedy(major):
         "GPUSIM2GRID_SKIP_BUILD_CHECKS=1 skips this check.")
 
 
-def check_build():
+def check_build() -> None:
     """Raise ImportError when the runtime does not match the build (see the module doc)."""
     if os.environ.get("GPUSIM2GRID_SKIP_BUILD_CHECKS", "").strip() == "1":
         return
     try:
-        from . import _build_info as info
+        from . import _build_info as info  # written by CMake into the install (types: _build_info.pyi)
     except ImportError:  # a build that predates _build_info.py
         return
     try:
@@ -112,5 +113,6 @@ def check_build():
                 f"must be recompiled against the installed version:\n"
                 f"    pip install --force-reinstall --no-deps --no-cache-dir "
                 f"--no-build-isolation gpusim2grid\n"
-                f"(needs scikit-build-core, pybind11 and cmake installed), or install lightsim2grid=={info.LIGHTSIM2GRID_VERSION}. "
+                f"(needs scikit-build-core, pybind11 and cmake installed), "
+                f"or install lightsim2grid=={info.LIGHTSIM2GRID_VERSION}. "
                 f"GPUSIM2GRID_SKIP_BUILD_CHECKS=1 skips this check.")

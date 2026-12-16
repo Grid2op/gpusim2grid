@@ -63,7 +63,7 @@ Requirements
 ------------
 
 * A CUDA-capable NVIDIA GPU and its driver.
-* Python >= 3.9 and a C++17 compiler.
+* Python >= 3.10 and a C++17 compiler.
 * From PyPI:
 
   * `lightsim2grid <https://github.com/Grid2op/lightsim2grid>`_ >= 1.3.1 — CPU
@@ -159,7 +159,7 @@ detection explicitly:
 When ``lightsim2grid_core`` cannot be found (bridge disabled), the build
 falls back to the vendored Eigen copy (``src/eigen/``) and the Python
 fallback path is used at runtime instead — the Python fallback is exercised
-against the bridge path for parity in ``tests/python/test_new_api.py``
+against the bridge path for parity in ``tests/python/api/test_new_api.py``
 (``use_bridge=False`` vs ``use_bridge=True``), a GPU test: CI's GPU-less
 build legs skip it, the opt-in Modal job runs it.
 

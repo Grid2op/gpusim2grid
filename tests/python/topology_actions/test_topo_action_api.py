@@ -11,13 +11,14 @@ semantics: ``apply_to`` makes the ``change_bus_*`` / ``deactivate_*`` / tap call
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-from _topo_helpers import bus2, case14, oracle
-from conftest import requires_gpu
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.topo import bus2, case14, oracle
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -31,7 +32,7 @@ def test_action_is_frozen_and_hashable():
 
     a = Action(load_bus={2: 17})
     with pytest.raises(dataclasses.FrozenInstanceError):
-        a.load_bus = {}
+        a.load_bus = {}  # pyright: ignore[reportAttributeAccessIssue]  # deliberately: frozen
     assert hash(a) == hash(Action(load_bus={2: 17}))
     assert a == Action(load_bus={2: 17})
     assert a != Action(load_bus={2: 3})
@@ -196,14 +197,13 @@ def test_set_actions_reads_and_copies_the_grid_a_fixed_number_of_times(monkeypat
 
     import gpusim2grid.actions as actions_mod
     from gpusim2grid.actions import Action
-
-    from _topo_helpers import make_ca
+    from tests.python.helpers.topo import make_ca
 
     grid = case14()
     ends, deepcopy = actions_mod._element_ends, copy.deepcopy
     calls: dict[str, int] = {}
 
-    def counted_ends(g: LSGrid):
+    def counted_ends(g: LSGrid) -> Iterator[tuple[tuple[str, int], int, int]]:
         calls["walks"] += 1
         return ends(g)
 

@@ -65,23 +65,17 @@ import sys
 import time
 import traceback
 
+import ml_model_utils as mu
+import ml_pfdelta_bridge as br
 import numpy as np
 import torch
-from torch_geometric.loader import DataLoader
-from tqdm import tqdm
-
-import ml_pfdelta_bridge as br
-import ml_model_utils as mu
 from generate_data_from_matpower import get_loads_gens, get_loads_gens_sable
 from get_init_method import get_init_method
 from pp_injection import get_ls_v_init
+from scenario_utils import NB_PF_TOTAL, PATH_RESULTS, REF_PATH, SEED
+from torch_geometric.loader import DataLoader
+from tqdm import tqdm
 
-from scenario_utils import (
-    REF_PATH,
-    PATH_RESULTS,
-    NB_PF_TOTAL,
-    SEED
-)
 STATIC_NET_DIR = REF_PATH
 BATCH_SIZES = [32]
 N_WARMUP_BATCHES = 2  # separately timed, see module docstring; not folded into full_sweep's total

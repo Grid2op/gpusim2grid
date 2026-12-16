@@ -14,13 +14,16 @@ loads must start, and end, as on ``'host'``.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
-from _outer_device_helpers import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
 
-from conftest import parity_tol, requires_gpu
+from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
+
+if TYPE_CHECKING:
+    from gpusim2grid.enums import OuterLoopsBackendLike
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
@@ -53,9 +56,8 @@ def test_rows_tripping_a_load_on_transformer_voltage_control(init_from_n: bool):
     """TransformerVoltageControl freezes its low voltage generator buses at ``mis_bus - load Q``
     with the row's own loads (``device_tvc_image``'s ``tv_load``): a row tripping a load must load
     through the host model, not be copied from a template holding the grid's loads"""
-    import test_outer_model_cpu as cpu
-
     from gpusim2grid import ContingencyAnalysisGPU
+    from tests.python.helpers import outer_model_cpu as cpu
 
     grid = cpu._tvc_grid(
         "T4-9-1",
@@ -70,7 +72,7 @@ def test_rows_tripping_a_load_on_transformer_voltage_control(init_from_n: bool):
     # one load per row: the first row loaded through the host is the template the next are copied from
     ctgs = [((), (), (load,), ()) for load in range(n_load)]
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,
@@ -109,7 +111,7 @@ def test_copied_rows_report_the_template_targets(distributed: bool, init_from_n:
     plain_rows = [((b,), (), (), ()) for b in (0, 2, 3, 4, 5, 6)]
     ctgs = gen_rows + plain_rows
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ca = ContingencyAnalysisGPU(
             grid,
             outer_loops=True,

@@ -12,17 +12,23 @@ schedule the rounds run, the slot occupancy and the scheduler's host time.
 See docs/dev_notes/continuous_batching.md.
 """
 
+from __future__ import annotations
+
 import argparse
 import time
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
 from gpusim2grid import ContingencyAnalysisGPU, RowStatus, warmup
+from gpusim2grid._typing import LSGrid
+
 from _grid_setup import load_grid
 
 
-def get_parser():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def get_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--grid_name", default="case6515rte",
                         help="grid2op env name or pandapower network name (default: case6515rte)")
     parser.add_argument("--batch_size", type=int, default=512,
@@ -42,10 +48,11 @@ def get_parser():
     return parser
 
 
-def bench(grid, contingencies, batch_size, repeat, **kwargs):
+def bench(grid: LSGrid, contingencies: Sequence[Sequence[int]], batch_size: int, repeat: int,
+          **kwargs: Any) -> dict[str, Any]:
     ca = ContingencyAnalysisGPU(grid, **kwargs)
     ca.add_contingencies_by_branch_id(contingencies)
-    best = None
+    best: float | None = None
     for _ in range(repeat):
         t0 = time.perf_counter()
         ca.compute(batch_size=batch_size)
@@ -63,7 +70,7 @@ def bench(grid, contingencies, batch_size, repeat, **kwargs):
     }
 
 
-def main(args):
+def main(args: argparse.Namespace) -> None:
     grid, _, _, n_sub, _, _ = load_grid(args.grid_name)
     n_branches = len(grid.get_lines()) + len(grid.get_trafos())
     ids = np.arange(n_branches)

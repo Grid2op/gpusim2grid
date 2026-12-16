@@ -202,6 +202,20 @@ jobs:
           export LD_LIBRARY_PATH="$NVIDIA_LIB:${LD_LIBRARY_PATH:-}"
           pytest tests/python -m "not slow" -q -p no:cacheprovider
 
+      # pyright ([tool.pyright] in pyproject.toml), on one leg: the stubs of the compiled
+      # modules are generated from the wheel this leg just installed, so they match it.
+      # The optional imports of the tests, benchmarks, examples and ci/modal are installed
+      # (torch from its CPU index) so that none of them reads as missing (an absent `modal`
+      # resolves to the ci/modal directory itself).
+      - name: Type check (pyright)
+        if: matrix.cuda == '13' && matrix.precision == 'fp64' && matrix.ls2g == 'latest'
+        run: |
+          export LD_LIBRARY_PATH="$NVIDIA_LIB:${LD_LIBRARY_PATH:-}"
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "pyright==1.1.414" pybind11-stubgen pandas pypowsybl modal nvtx
+          tools/generate_stubs.sh python
+          pyright
+
   # ---------------------------------------------------------------------------
   # Run the real GPU test suite on Modal (one leg: CUDA 13, FP64, T4), see
   # ci/modal/gpu_tests.py. Nothing is compiled there: the wheel built above is
@@ -232,19 +246,19 @@ jobs:
             tests: tests/python
           - ls2g: min
             tests: >-
-              tests/python/test_base_case.py
-              tests/python/test_augmented_features.py
-              tests/python/test_contingency_batch.py
-              tests/python/test_injection_batch.py
-              tests/python/test_scenario_sweep.py
-              tests/python/test_scenario_sweep_gen_contingency.py
-              tests/python/test_handle_disconnected_grid.py
-              tests/python/test_limit_violations.py
-              tests/python/test_bus_q_violations.py
-              tests/python/test_gen_pv_release_violations.py
-              tests/python/test_redistribute_slack.py
-              tests/python/test_batch_power_flow.py
-              tests/python/test_outer_loops_batch.py
+              tests/python/base_case/test_base_case.py
+              tests/python/base_case/test_augmented_features.py
+              tests/python/contingency/test_contingency_batch.py
+              tests/python/scenario_sweep/test_injection_batch.py
+              tests/python/scenario_sweep/test_scenario_sweep.py
+              tests/python/scenario_sweep/test_scenario_sweep_gen_contingency.py
+              tests/python/contingency/test_handle_disconnected_grid.py
+              tests/python/violations/test_limit_violations.py
+              tests/python/violations/test_bus_q_violations.py
+              tests/python/violations/test_gen_pv_release_violations.py
+              tests/python/slack/test_redistribute_slack.py
+              tests/python/differentiable/test_batch_power_flow.py
+              tests/python/outer_loops/test_outer_loops_batch.py
     env:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}

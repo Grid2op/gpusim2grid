@@ -156,11 +156,11 @@ def main() -> None:
     t0 = time.perf_counter()
     with step("session: base case on the GPU + setup"):
         ca = ContingencyAnalysisGPU(
-            grid, nb_iter=args.nb_iter, handle_disconnected_grid=True, compute_limit_violations=True, **kw
+            grid, nb_iter=args.nb_iter, handle_disconnected_grid=True, compute_limit_violations=True,
+            violation_threshold=args.threshold, **kw
         )
         # perf: the own LU's continuous tail is on by default (own_lu_tail: the batch shrinks
         # from the first free slot, one slot at a time)
-        ca.violation_threshold = args.threshold
         ca.add_contingencies_by_branch_id([[b] for b in branches])
     t_setup = time.perf_counter() - t0
     t0 = time.perf_counter()

@@ -1,5 +1,5 @@
 # find_package(cudss) for gpusim2grid (included by src/_cpp/CMakeLists.txt; on its
-# own so that tests/python/test_find_cudss.py can run it without CUDA).
+# own so that tests/python/build_system/test_find_cudss.py can run it without CUDA).
 # GPUSIM2GRID_CUDSS_SHIM: the directory of ci/cmake/cudss.
 #
 # NVIDIA's tarball / apt packages ship a CMake config; the pip wheel

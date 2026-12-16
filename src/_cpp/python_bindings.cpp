@@ -3900,7 +3900,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
         "power-flow path.");
 
     // Test-only: the outer-loop model driven from Python, its inner solves done by
-    // the caller (tests/python/test_outer_model_cpu.py checks the host port of
+    // the caller (tests/python/outer_loops/test_outer_model_cpu.py checks the host port of
     // lightsim2grid's loops without a GPU).
     struct OuterModelHarness {
         OuterInputs in;

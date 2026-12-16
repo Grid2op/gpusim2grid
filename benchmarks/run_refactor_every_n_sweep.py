@@ -13,14 +13,18 @@ Usage (from gpusim2grid/benchmarks/):
     python run_refactor_every_n_sweep.py --output results_refactor_n.csv
 """
 
+from __future__ import annotations
+
 import argparse
 import csv
 import re
 import subprocess
 import sys
-from pathlib import Path
 import time
+from pathlib import Path
+
 import gpusim2grid
+
 from _aux_sweep import DO_SLEEP_BETWEEN
 
 # ---------------------------------------------------------------------------
@@ -51,7 +55,8 @@ RE_LIGHTSIM = re.compile(r"In addition.*?(\d+\.?\d+) ms / pf\)")
 RE_FP = re.compile(r"\((fp(?:32|64))\)")
 RE_PER_CTG = re.compile(r"Per contingency\s+:\s+(\d+\.?\d+) ms/ctg")
 RE_REAL_E2E = re.compile(
-    r"Real end-to-end totals.*?Total real time\s+:\s+(\d+\.?\d+) ms.*?Per contingency\s+:\s+(\d+\.?\d+) ms/ctg",
+    r"Real end-to-end totals.*?Total real time\s+:\s+(\d+\.?\d+) ms.*?"
+    r"Per contingency\s+:\s+(\d+\.?\d+) ms/ctg",
     re.DOTALL,
 )
 RE_GPU = re.compile(r"GPU used:\s*(.+)")
@@ -154,7 +159,7 @@ def run_one(grid_name: str, batch_size: int, nb_iter: int, refactor_period: int,
     row = parse_output(result.stdout, nb_iter=nb_iter, batch_size=batch_size,
                        grid_name=grid_name, refactor_period=refactor_period)
     if row is None:
-        print(f"    [PARSE ERROR] could not extract metrics from stdout")
+        print("    [PARSE ERROR] could not extract metrics from stdout")
         print("    stdout tail:")
         for line in result.stdout.strip().splitlines()[-10:]:
             print(f"      {line}")
@@ -195,7 +200,7 @@ def extend_batch_sizes_for_gpu(base_sizes: list[int]) -> list[int]:
     return sizes
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Sweep runner for the direct_refactor_every_n strategy"
     )
@@ -252,7 +257,7 @@ def main():
     total = len(args.grids) * len(valid_pairs) * len(args.batch_sizes)
     done = 0
 
-    print(f"\n=== Strategy: direct_refactor_every_n ===")
+    print("\n=== Strategy: direct_refactor_every_n ===")
     print(f"Valid (nb_iter, refactor_period) pairs: {valid_pairs}")
 
     for grid_name in args.grids:
@@ -267,7 +272,8 @@ def main():
                 if row is not None:
                     row["package_version"] = package_version
                     try:
-                        speedup = float(row["lightsim_ms_per_contingency"]) / float(row["real_per_contingency_ms"])
+                        speedup = (float(row["lightsim_ms_per_contingency"])
+                                   / float(row["real_per_contingency_ms"]))
                         row["speedup_vs_l2g"] = f"{speedup:.3f}"
                     except (ValueError, ZeroDivisionError):
                         row["speedup_vs_l2g"] = "N/A"

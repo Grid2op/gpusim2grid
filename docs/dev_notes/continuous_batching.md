@@ -365,7 +365,7 @@ back once Part A is implemented and tested, and before starting the outer loops.
    J / Ybus snapshots (`solve_JT_batch`'s `d_J_ext` / `d_Ybus_ext`, `j_values_dlpack()` /
    `ybus_values_dlpack()`). `BatchPowerFlow.from_lsgrid(scheduling="continuous",
    batch_size=S)` exposes it; its snapshot is V alone. Pinned in
-   `tests/python/test_batch_power_flow.py::TestContinuousScheduling`: gradients equal to the
+   `tests/python/differentiable/test_batch_power_flow.py::TestContinuousScheduling`: gradients equal to the
    chunked ones for S = 1, 3, n (trips, `gen_v`, generator contingencies with released and
    pinned buses), islanded rows masked (`handle_disconnected_grid`) or dropped (non-identity
    active map), central differences, Jᵀ reuse counters, the guards.

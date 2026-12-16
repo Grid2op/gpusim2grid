@@ -11,14 +11,17 @@ and compares the result against the lightsim2grid KLU reference.
 Run:
     python examples/ieee14_basic.py
 """
+from __future__ import annotations
+
 import numpy as np
 
-from _common import load_case, print_acpf_timings
 from gpusim2grid import AcPfGPU
 from gpusim2grid.compilation_options import is_fp32
 
+from _common import load_case, print_acpf_timings
 
-def main():
+
+def main() -> None:
     print(f"gpusim2grid precision: {'FP32' if is_fp32 else 'FP64'}")
     d = load_case("case14")
 

@@ -26,20 +26,24 @@ python injection_sweep.py --grid_name case6515rte --n_scenarios 5000
 python injection_sweep.py --strategy direct_iter0_only --nb_iter 6
 """
 
+from __future__ import annotations
+
 import argparse
 import subprocess
+
 import numpy as np
 
 from gpusim2grid import InjectionSweepGPU, warmup
-from gpusim2grid.acpf_nr import compute_branch_flows_cpu   # CPU reference for base-case validation
+from gpusim2grid._typing import BoolArray, FloatArray, LSGrid
+from gpusim2grid.acpf_nr import compute_branch_flows_cpu  # CPU reference for base-case validation
 from gpusim2grid.compilation_options import is_fp32
-from _grid_setup import load_grid
 
+from _grid_setup import load_grid
 
 _DEFAULT_SIGMA = np.log(1.05) / 1.96   # ≈ 0.0249 → 95% of multipliers in [0.95, 1.05]
 
 
-def get_parser():
+def get_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="GPU injection sweep benchmark")
     parser.add_argument(
         "--grid_name", default="l2rpn_idf_2023",
@@ -81,7 +85,7 @@ def get_parser():
     return parser
 
 
-def read_base_injections(grid):
+def read_base_injections(grid: LSGrid) -> tuple[FloatArray, FloatArray, FloatArray, BoolArray]:
     """Per-element base-case injections: (load_p, load_q, gen_p, gen_is_slack).
 
     Loads are a pure-PQ container, so lightsim2grid's *results* are exactly the
@@ -98,8 +102,9 @@ def read_base_injections(grid):
     return load_p_base, load_q_base, gen_p_base, gen_is_slack
 
 
-def build_injection_scenarios(load_p_base, load_q_base, gen_p_base,
-                              gen_is_slack, n_random, sigma, rng):
+def build_injection_scenarios(load_p_base: FloatArray, load_q_base: FloatArray, gen_p_base: FloatArray,
+                              gen_is_slack: BoolArray, n_random: int, sigma: float,
+                              rng: np.random.Generator) -> tuple[FloatArray, FloatArray, FloatArray]:
     """Build per-element scenario arrays of shape (n_random + 1, n_elements).
 
     Scenario 0 is the exact base case (row 0 = the grid's own values).
@@ -136,7 +141,7 @@ def build_injection_scenarios(load_p_base, load_q_base, gen_p_base,
     return load_p, load_q, gen_p
 
 
-def main(args):
+def main(args: argparse.Namespace) -> None:
     grid_name = args.grid_name
     grid, v_init, v_res, n_sub, _, vn_kv = load_grid(grid_name)
     sn_mva      = grid.get_sn_mva()
@@ -309,7 +314,7 @@ def main(args):
     print(f"Full timings repr: {timings}")
 
 
-def get_gpu_mdl():
+def get_gpu_mdl() -> str:
     line_as_bytes = subprocess.check_output("nvidia-smi -L", shell=True)
     line = line_as_bytes.decode("ascii")
     _, line = line.split(":", 1)

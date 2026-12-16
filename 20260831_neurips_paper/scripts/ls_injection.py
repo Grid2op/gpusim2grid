@@ -4,38 +4,32 @@
 
 
 
+import json
+import os
 import time
 import warnings
 
-import json
-import os
-from tqdm import tqdm
-
-from lightsim2grid.network import init_from_matpower
-from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
 import numpy as np
-from matpowercaseframes import CaseFrames
-
-from get_init_method import (
-    get_init_method
-)
-
+from get_init_method import get_init_method
 from kcl_checker import (
     KCLChecker,
+    kcl_mismatch_per_scenario,
     summarize_kcl_mismatch,
     summarize_kcl_mismatch_checkpoints,
-    kcl_mismatch_per_scenario,
 )
-
+from lightsim2grid.lightsim2grid_cpp import InjectionSweepCPP
+from lightsim2grid.network import init_from_matpower
+from matpowercaseframes import CaseFrames
 from scenario_utils import (
-    REF_PATH,
-    VERBOSE_TIMINGS,
     PATH_RESULTS,
+    REF_PATH,
     TOL_PF,
+    VERBOSE_TIMINGS,
     get_args,
     get_final_name,
     get_injection_from_base,
 )
+from tqdm import tqdm
 
 verbose_lightsim2grid_timing = True
 BASE_EXPE_NAME = "ls_injection_{}_{}"

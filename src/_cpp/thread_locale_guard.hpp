@@ -15,7 +15,7 @@
 // ThreadLocaleGuard saves the thread's locale (uselocale(0): the per-thread
 // one, or LC_GLOBAL_LOCALE when the thread uses the global locale) and puts it
 // back when it goes out of scope. Wrap every call that may reach NVRTC.
-// Pinned in tests/python/test_thread_locale.py.
+// Pinned in tests/python/api/test_thread_locale.py.
 // =============================================================================
 
 #ifndef GPUSIM2GRID_THREAD_LOCALE_GUARD_HPP

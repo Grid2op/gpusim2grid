@@ -2,9 +2,17 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import numpy as np
 
-def compute_branch_flows_cpu(V, branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva):
+from .._typing import ArrayLike, ComplexArray, FloatArray, IntArray
+
+
+def compute_branch_flows_cpu(V: ComplexArray, branch_from: ArrayLike, branch_to: ArrayLike,
+                             yff_eff: ComplexArray, yft_eff: ComplexArray, ytf_eff: ComplexArray,
+                             ytt_eff: ComplexArray, bus_vn_kv: FloatArray, sn_mva: float,
+                             ) -> tuple[FloatArray, FloatArray]:
     """Compute branch current magnitudes (in amperes) from a converged voltage vector.
 
     Uses the π-model admittance parameters (same formula as the GPU kernel):
@@ -45,21 +53,21 @@ def compute_branch_flows_cpu(V, branch_from, branch_to, yff_eff, yft_eff, ytf_ef
     or_amps : (n_branches,) float — current magnitude in A at origin terminal
     ex_amps : (n_branches,) float — current magnitude in A at extremity terminal
     """
-    branch_from = np.asarray(branch_from)
-    branch_to = np.asarray(branch_to)
-    has_from = branch_from >= 0
-    has_to = branch_to >= 0
-    Vi = np.where(has_from, V[np.where(has_from, branch_from, 0)], 0.)
-    Vj = np.where(has_to, V[np.where(has_to, branch_to, 0)], 0.)
+    b_from: IntArray = np.asarray(branch_from)
+    b_to: IntArray = np.asarray(branch_to)
+    has_from = b_from >= 0
+    has_to = b_to >= 0
+    Vi = np.where(has_from, V[np.where(has_from, b_from, 0)], 0.)
+    Vj = np.where(has_to, V[np.where(has_to, b_to, 0)], 0.)
     I_or = np.where(has_from, yff_eff * Vi + yft_eff * Vj, 0.)
     I_ex = np.where(has_to, ytf_eff * Vi + ytt_eff * Vj, 0.)
     # amp base of each terminal: its own bus' nominal voltage, or the other
     # end's when that side does not exist (a branch cannot have both ends
     # reduced away and still be listed; 0 A if it somehow is)
-    def _base(vn_bus):
+    def _base(vn_bus: IntArray) -> FloatArray:
         has_vn = vn_bus >= 0
         vn_kv = np.where(has_vn, bus_vn_kv[np.where(has_vn, vn_bus, 0)], np.inf)
         return sn_mva * 1e6 / (np.sqrt(3.) * vn_kv * 1e3)
-    base_or_A = _base(np.where(has_from, branch_from, branch_to))
-    base_ex_A = _base(np.where(has_to, branch_to, branch_from))
+    base_or_A = _base(np.where(has_from, b_from, b_to))
+    base_ex_A = _base(np.where(has_to, b_to, b_from))
     return np.abs(I_or) * base_or_A, np.abs(I_ex) * base_ex_A

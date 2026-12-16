@@ -12,36 +12,82 @@ session; ``SchedulingFacadeMixin`` expects ``self._inner``, the engine). See
 docs/dev_notes/continuous_batching.md.
 """
 
+from __future__ import annotations
+
 import os
 import warnings
+from collections.abc import Mapping
 from enum import IntEnum
+from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, TypeAlias, TypeVar, cast, overload
 
 import numpy as np
 
-from .._gpusim2grid import BatchScheduling as _BatchScheduling, is_fp32 as _is_fp32
+from .._gpusim2grid import BatchScheduling as _BatchScheduling
 from .._gpusim2grid import LinearSolver as _LinearSolver
 from .._gpusim2grid import check_own_lu_config as _check_own_lu_config
+from .._gpusim2grid import is_fp32 as _is_fp32
 
-_SCHEDULING_MAP = {
+if TYPE_CHECKING:
+    from .._gpusim2grid import (
+        ContingencyAnalysisSession,
+        InjectionSweepSession,
+        MatchingAlg,
+        ReorderingAlg,
+        ScenarioSweepSession,
+        TailCalibration,
+        TailConfig,
+    )
+    from .._options import (
+        CudssTailArg,
+        CudssTailOptions,
+        Diagnostics,
+        DiagnosticsArg,
+        DiagnosticsReport,
+        OptionsReport,
+        OwnLuOptions,
+        OwnLuOptionsArg,
+        OwnLuTailArg,
+        OwnLuTailOptions,
+        RunContext,
+    )
+    from .._typing import NDArray
+    from ..enums import (
+        LinearSolverKindLike,
+        LinearSolverKindName,
+        MatchingAlgorithmLike,
+        ReorderingAlgorithmLike,
+        SchedulingLike,
+        SchedulingName,
+    )
+
+    #: a ``scheduling`` value: its name, a :class:`~gpusim2grid.enums.Scheduling` member or
+    #: the compiled enum
+    SchedulingArg: TypeAlias = SchedulingLike | _BatchScheduling
+    #: a ``linear_solver`` value; None is the process default
+    LinearSolverArg: TypeAlias = LinearSolverKindLike | _LinearSolver | None
+
+# keyed by str: a ``Scheduling`` / ``LinearSolverKind`` member is its string
+_SCHEDULING_MAP: dict[str, _BatchScheduling] = {
     "chunked":    _BatchScheduling.Chunked,
     "continuous": _BatchScheduling.Continuous,
 }
-_SCHEDULING_NAME = {v: k for k, v in _SCHEDULING_MAP.items()}
+_SCHEDULING_NAME = cast("dict[_BatchScheduling, SchedulingName]", {v: k for k, v in _SCHEDULING_MAP.items()})
 
 # strategies the continuous schedule refuses (see check_continuous_scheduling
 # in batch_pf_driver.cuh, which raises at run() whatever the order of the
 # settings)
-_CONTINUOUS_REFUSED_STRATEGIES = ("direct_iter0_only", "direct_refactor_every_n")
+_CONTINUOUS_REFUSED_STRATEGIES: tuple[str, ...] = ("direct_iter0_only", "direct_refactor_every_n")
 
 
-_LINEAR_SOLVER_MAP = {
+_LINEAR_SOLVER_MAP: dict[str, _LinearSolver] = {
     "cudss":  _LinearSolver.Cudss,
     "own_lu": _LinearSolver.OwnLu,
 }
-_LINEAR_SOLVER_NAME = {v: k for k, v in _LINEAR_SOLVER_MAP.items()}
+_LINEAR_SOLVER_NAME = cast("dict[_LinearSolver, LinearSolverKindName]",
+                           {v: k for k, v in _LINEAR_SOLVER_MAP.items()})
 
 
-def resolve_linear_solver(value):
+def resolve_linear_solver(value: LinearSolverArg) -> _LinearSolver:
     """'cudss' / 'own_lu' (or the LinearSolver enum) -> enum; None -> the process default
     (gpusim2grid.set_default_options), else 'cudss'."""
     if value is None:
@@ -54,7 +100,11 @@ def resolve_linear_solver(value):
     return _LINEAR_SOLVER_MAP[value]
 
 
-def check_linear_solver_args(linear_solver, reordering_alg=None, matching_alg=None):
+def check_linear_solver_args(
+    linear_solver: LinearSolverArg,
+    reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
+    matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
+) -> None:
     """Facade constructors: refuse what ``linear_solver='own_lu'`` cannot
     take before any base case is solved (ValueError). None = the default."""
     from . import _resolve_matching_alg, _resolve_reordering_alg
@@ -86,10 +136,13 @@ class RowStatus(IntEnum):
 
 # the rows the outer loops gave up on: their last inner solve converged, so the violation
 # kernel scanned a state no engine accepts (get_violations reports them as diverged)
-OUTER_FAILURE_STATUSES = frozenset((RowStatus.OUTER_FAILED, RowStatus.OUTER_UNSTABLE, RowStatus.UNREALISTIC))
+OUTER_FAILURE_STATUSES: frozenset[RowStatus] = frozenset(
+    (RowStatus.OUTER_FAILED, RowStatus.OUTER_UNSTABLE, RowStatus.UNREALISTIC))
 
 
-def outer_failure_rows(session, n_rows):
+def outer_failure_rows(
+    session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession, n_rows: int
+) -> NDArray[np.bool_]:
     """(n_rows,) bool ndarray: the rows the outer loops gave up on (OUTER_FAILURE_STATUSES).
     Their last inner solve converged, but lightsim2grid keeps no state for them: no
     violation is counted, nothing is truncated and they are not converged."""
@@ -100,14 +153,14 @@ def outer_failure_rows(session, n_rows):
     return out
 
 
-def default_tol():
+def default_tol() -> float:
     """Per unit: 1e-8 in double precision; 1e-3 in an FP32 build, whose
     residual floor is around 1e-4 already on case118 (with a tighter tol the
     rows near it would end MAX_ITER)."""
     return 1e-3 if _is_fp32 else 1e-8
 
 
-def resolve_scheduling(value):
+def resolve_scheduling(value: SchedulingArg) -> _BatchScheduling:
     """'chunked' / 'continuous' (or the BatchScheduling enum) -> enum."""
     if isinstance(value, _BatchScheduling):
         return value
@@ -121,21 +174,28 @@ class _Removed:
     naming what replaced it, instead of an assignment silently creating a plain attribute
     that nothing reads (``ca.tail_max_groups = 0`` left the tail on)."""
 
-    def __init__(self, replacement):
+    name: str
+
+    def __init__(self, replacement: str) -> None:
         self.replacement = replacement
 
-    def __set_name__(self, owner, name):
+    def __set_name__(self, owner: type, name: str) -> None:
         self.name = name
 
-    def _error(self):
+    def _error(self) -> AttributeError:
         return AttributeError(f"{self.name} was removed: {self.replacement}")
 
-    def __get__(self, obj, objtype=None):
+    @overload
+    def __get__(self, obj: None, objtype: type | None = None) -> _Removed: ...
+    @overload
+    def __get__(self, obj: object, objtype: type | None = None) -> NoReturn: ...
+
+    def __get__(self, obj: object | None, objtype: type | None = None) -> _Removed:
         if obj is None:
             return self
         raise self._error()
 
-    def __set__(self, obj, value):
+    def __set__(self, obj: object, value: object) -> NoReturn:
         raise self._error()
 
 
@@ -153,18 +213,26 @@ class _RemovedTailNames:
     calibrate_tail_max_groups = _Removed(_CALIBRATE_GONE)
 
 
-class SchedulingEngineMixin(_RemovedTailNames):
+#: the compiled session of an engine carrying :class:`SchedulingEngineMixin`
+_SchedSession = TypeVar("_SchedSession", "ContingencyAnalysisSession", "InjectionSweepSession",
+                        "ScenarioSweepSession")
+
+
+class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
     """For the engine classes (``_ContingencyAnalysisSolver`` & co): expects
     ``self._s`` to be the compiled session and ``self.strategy`` its strategy
-    name."""
+    name. Generic in that session's type (``SchedulingEngineMixin[ScenarioSweepSession]``)."""
 
-    def _init_scheduling(self, scheduling="chunked", nb_iter_per_round=1, tol=None):
+    _s: _SchedSession
+
+    def _init_scheduling(self, scheduling: SchedulingArg = "chunked", nb_iter_per_round: int = 1,
+                         tol: float | None = None) -> None:
         self.nb_iter_per_round = nb_iter_per_round
         self.tol = tol
         self.scheduling = scheduling
 
     @property
-    def scheduling(self):
+    def scheduling(self) -> SchedulingName:
         """``'chunked'`` (default: ``ceil(n_rows / batch_size)`` chunks, every
         row runs exactly ``nb_iter`` iterations) or ``'continuous'``
         (``batch_size`` slots; every ``nb_iter_per_round`` iterations a row
@@ -175,30 +243,30 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return _SCHEDULING_NAME[self._s.scheduling]
 
     @scheduling.setter
-    def scheduling(self, value):
+    def scheduling(self, value: SchedulingArg) -> None:
         sched = resolve_scheduling(value)
-        if (sched == _BatchScheduling.Continuous
-                and getattr(self, "strategy", None) in _CONTINUOUS_REFUSED_STRATEGIES):
+        strategy = getattr(self, "strategy", None)
+        if sched == _BatchScheduling.Continuous and strategy in _CONTINUOUS_REFUSED_STRATEGIES:
             raise ValueError(
-                f"scheduling='continuous' does not support strategy {self.strategy!r}")
+                f"scheduling='continuous' does not support strategy {strategy!r}")
         self._s.scheduling = sched
 
     @property
-    def nb_iter_per_round(self):
+    def nb_iter_per_round(self) -> int:
         """Continuous scheduling: Newton iterations every slot runs between two
         convergence checks (k >= 1; a row then runs a multiple of k
         iterations, at least k). Takes effect on the next run()."""
         return self._s.nb_iter_per_round
 
     @nb_iter_per_round.setter
-    def nb_iter_per_round(self, value):
+    def nb_iter_per_round(self, value: int) -> None:
         value = int(value)
         if value < 1:
             raise ValueError("nb_iter_per_round must be >= 1")
         self._s.nb_iter_per_round = value
 
     @property
-    def cudss_tail(self):
+    def cudss_tail(self) -> CudssTailOptions:
         """:class:`gpusim2grid.CudssTailOptions`: the continuous tail with
         ``linear_solver='cudss'`` -- once the queue is empty the batch shrinks to the live
         rows by whole groups of ``group_size`` slots (one more cuDSS handle of
@@ -214,12 +282,12 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return self._cudss_tail
 
     @cudss_tail.setter
-    def cudss_tail(self, value):
+    def cudss_tail(self, value: CudssTailArg) -> None:
         from .._options import coerce_cudss_tail
         self._cudss_tail = coerce_cudss_tail(value)
 
     @property
-    def own_lu_tail(self):
+    def own_lu_tail(self) -> OwnLuTailOptions:
         """:class:`gpusim2grid.OwnLuTailOptions`: the continuous tail with
         ``linear_solver='own_lu'`` -- once the queue is empty the batch starts decreasing
         when ``decrease_start_free_slots`` slots are free, then by ``decrease_step_size``
@@ -234,12 +302,12 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return self._own_lu_tail
 
     @own_lu_tail.setter
-    def own_lu_tail(self, value):
+    def own_lu_tail(self, value: OwnLuTailArg) -> None:
         from .._options import coerce_own_lu_tail
         self._own_lu_tail = coerce_own_lu_tail(value)
 
     @property
-    def linear_solver(self):
+    def linear_solver(self) -> LinearSolverKindName:
         """str: who factorizes and solves the batch Jacobians -- forward, the
         continuous tail and the adjoint; the base case always stays on cuDSS.
 
@@ -253,8 +321,9 @@ class SchedulingEngineMixin(_RemovedTailNames):
           own fill-reducing order (AMD or MinFill), AMD otherwise; ``'amd'``,
           ``'none'``, ``'ls2g_constrained'`` (same as the default),
           ``'ls2g_constrained_nd'`` and ``'ls2g_constrained_minfill'`` (MinFill
-          whatever the grid's setting) are taken too. A pivot below ``1e-12 * max|J|`` (``1e-5`` in an FP32 build) is clamped (counted by
-          ``timings.cudss_npivots_*`` with ``diagnostics={'count_pivots': True}``);
+          whatever the grid's setting) are taken too. A pivot below ``1e-12 * max|J|``
+          (``1e-5`` in an FP32 build) is clamped (counted by ``timings.cudss_npivots_*`` with
+          ``diagnostics={'count_pivots': True}``);
           ``ir_n_steps`` refines. ``matching_alg`` must stay ``'none'``.
 
         None (the constructor's default) is the process default
@@ -266,7 +335,7 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return _LINEAR_SOLVER_NAME[self._s.linear_solver]
 
     @linear_solver.setter
-    def linear_solver(self, value):
+    def linear_solver(self, value: LinearSolverArg) -> None:
         ls = resolve_linear_solver(value)
         self._check_own_lu(linear_solver=ls)
         self._s.linear_solver = ls
@@ -274,7 +343,7 @@ class SchedulingEngineMixin(_RemovedTailNames):
         self._linear_solver_origin = "default" if value is None else "argument"
 
     @property
-    def linear_solver_options(self):
+    def linear_solver_options(self) -> OwnLuOptions:
         """:class:`gpusim2grid.OwnLuOptions`: the options of ``linear_solver='own_lu'``
         (own LU top, its low-rank first steps, the pivot clamp, ...). A field left None
         is not given: its ``GPUSIM2GRID_*`` variable decides, else the built-in default;
@@ -288,12 +357,12 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return self._linear_solver_options
 
     @linear_solver_options.setter
-    def linear_solver_options(self, value):
+    def linear_solver_options(self, value: OwnLuOptionsArg) -> None:
         from .._options import coerce_own_lu_options
         self._linear_solver_options = coerce_own_lu_options(value)
 
     @property
-    def diagnostics(self):
+    def diagnostics(self) -> Diagnostics:
         """:class:`gpusim2grid.Diagnostics`: the diagnostics that cost something (pivot
         counts, the profile of the outer loops and of the low-rank path, the low-rank
         residual check, the J dump), off by default. A field left None is not given: its
@@ -306,11 +375,11 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return self._diagnostics
 
     @diagnostics.setter
-    def diagnostics(self, value):
+    def diagnostics(self, value: DiagnosticsArg) -> None:
         from .._options import coerce_diagnostics
         self._diagnostics = coerce_diagnostics(value)
 
-    def _resolved_tail_config(self, pd=None):
+    def _resolved_tail_config(self, pd: Mapping[str, Any] | None = None) -> TailConfig:
         """The TailConfig of the next run: both tails, argument > process default > default."""
         from .._options import check_tail_options, process_default_values, resolve_tail_config
         for t in (self._cudss_tail, self._own_lu_tail):
@@ -319,7 +388,7 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return resolve_tail_config(self._cudss_tail, self._own_lu_tail,
                                    process_default_values() if pd is None else pd)
 
-    def _push_run_options(self):
+    def _push_run_options(self) -> None:
         """Right before a run: every solver option resolved once (argument, then the
         environment as it is now, then the default) into the complete config the session
         takes -- a field changed since it was assigned included --, and the timers' mode
@@ -328,8 +397,14 @@ class SchedulingEngineMixin(_RemovedTailNames):
         (a stale or malformed one must not refuse the run; the report warns about it) and
         the session gets the default OwnLuConfig."""
         from .._gpusim2grid import OwnLuConfig, set_async_timers
-        from .._options import (check_diagnostics, check_own_lu_options, process_default_values, resolve,
-                                resolve_diagnostics_config, resolve_own_lu_config)
+        from .._options import (
+            check_diagnostics,
+            check_own_lu_options,
+            process_default_values,
+            resolve,
+            resolve_diagnostics_config,
+            resolve_own_lu_config,
+        )
         pd = process_default_values()
         if self._linear_solver_origin != "argument":       # the process default may have changed
             ls = resolve_linear_solver(None)
@@ -344,23 +419,31 @@ class SchedulingEngineMixin(_RemovedTailNames):
             check_diagnostics(self._diagnostics)
         self._s.diagnostics_config = resolve_diagnostics_config(self._diagnostics, os.environ, pd)
         self._s.tail_config = self._resolved_tail_config(pd)
-        set_async_timers(bool(resolve("async_timers", os.environ, process_default=pd.get("async_timers")).value))
+        timers = resolve("async_timers", os.environ, process_default=pd.get("async_timers"))
+        set_async_timers(bool(timers.value))
 
     # ------------------------------------------------------------ run options report
-    _linear_solver_origin = "default"
-    _linear_solver_options = None
-    _diagnostics = None
-    _cudss_tail = None
-    _own_lu_tail = None
-    _last_options = None
-    _last_diagnostics = None
+    _linear_solver_origin: Literal["default", "argument"] = "default"
+    _linear_solver_options: OwnLuOptions | None = None
+    _diagnostics: Diagnostics | None = None
+    _cudss_tail: CudssTailOptions | None = None
+    _own_lu_tail: OwnLuTailOptions | None = None
+    _last_options: OptionsReport | None = None
+    _last_diagnostics: DiagnosticsReport | None = None
 
-    def _options_context(self):
+    def _options_context(self) -> RunContext:
         from .._gpusim2grid import get_async_timers
-        from .._options import (RunContext, diagnostics_arguments, own_lu_arguments, process_default_values, resolve,
-                                tail_arguments)
+        from .._options import (
+            RunContext,
+            diagnostics_arguments,
+            own_lu_arguments,
+            process_default_values,
+            resolve,
+            tail_arguments,
+        )
         pd = process_default_values()
-        arg = (_LINEAR_SOLVER_NAME[self._s.linear_solver] if self._linear_solver_origin == "argument" else None)
+        arg = (_LINEAR_SOLVER_NAME[self._s.linear_solver] if self._linear_solver_origin == "argument"
+               else None)
         ls = resolve("linear_solver", {}, argument=arg, process_default=pd.get("linear_solver"))
         return RunContext(ls, applied=self._s.get_linear_solver_applied(),
                           reordering_alg=self._s.reordering_alg.name,
@@ -370,7 +453,7 @@ class SchedulingEngineMixin(_RemovedTailNames):
                           process_defaults=pd, async_timers=get_async_timers(),
                           tail_applied=self._s.get_tail_applied())
 
-    def _record_run_options(self):
+    def _record_run_options(self) -> None:
         """Right after a run: the report of what it used and what it measured, kept here and
         stored in that run's timings (``timings.options`` / ``timings.diagnostics``,
         ``to_dict()["options"]`` / ``["diagnostics"]``)."""
@@ -380,7 +463,7 @@ class SchedulingEngineMixin(_RemovedTailNames):
         self._s.set_run_options(report.to_records(), report.warnings)
         self._last_diagnostics = DiagnosticsReport(self._s.collect_diagnostics())
 
-    def diagnostic_data(self):
+    def diagnostic_data(self) -> DiagnosticsReport:
         """:class:`gpusim2grid.DiagnosticsReport`: what the last run measured about itself
         -- the batch solvers' launch structure, the own LU top's low-rank path's counts
         (matrices classified, candidates, solved by columns...), and with
@@ -390,7 +473,7 @@ class SchedulingEngineMixin(_RemovedTailNames):
         from .._options import DiagnosticsReport
         return self._last_diagnostics if self._last_diagnostics is not None else DiagnosticsReport()
 
-    def effective_options(self):
+    def effective_options(self) -> OptionsReport:
         """:class:`gpusim2grid.OptionsReport`: the options of the last run -- per option
         the requested value, its origin (``'argument'``, ``'process_default'``,
         ``'env_var'`` or ``'default'``: who set it, not whether it differs from the
@@ -405,7 +488,9 @@ class SchedulingEngineMixin(_RemovedTailNames):
         from .._options import build_report
         return build_report(self._options_context())
 
-    def _check_own_lu(self, linear_solver=None, reordering_alg=None, matching_alg=None):
+    def _check_own_lu(self, linear_solver: _LinearSolver | None = None,
+                      reordering_alg: ReorderingAlg | None = None,
+                      matching_alg: MatchingAlg | None = None) -> None:
         """ValueError if the session's settings, with the given ones (enums)
         replacing theirs, ask the own LU for what it cannot take: called by the
         setters before they assign, so a refused value changes nothing."""
@@ -415,7 +500,8 @@ class SchedulingEngineMixin(_RemovedTailNames):
         _check_own_lu_config(self._s.reordering_alg if reordering_alg is None else reordering_alg,
                              self._s.matching_alg if matching_alg is None else matching_alg)
 
-    def calibrate_tail_cudss(self, n_repeat=5, batch_size=None, group_size=None):
+    def calibrate_tail_cudss(self, n_repeat: int = 5, batch_size: int | None = None,
+                             group_size: int | None = None) -> TailCalibration:
         """Measure a :attr:`cudss_tail` ``nb_groups`` for this grid on this GPU: the base
         case's Jacobian refactorized and solved ``n_repeat`` times with cuDSS on a handle of
         ``batch_size`` matrices (None: :attr:`batch_size`) and on one of ``group_size``
@@ -434,7 +520,7 @@ class SchedulingEngineMixin(_RemovedTailNames):
             int(n_repeat), -1 if batch_size is None else int(batch_size), g)
 
     @property
-    def tol(self):
+    def tol(self) -> float:
         """A row has converged when ``||F||inf < tol``, the residual in per unit
         (what ``residuals`` / ``last_residuals()`` report and ``violation_tol``
         compares): decides when it leaves (continuous) and its
@@ -445,25 +531,25 @@ class SchedulingEngineMixin(_RemovedTailNames):
         return self._s.tol
 
     @tol.setter
-    def tol(self, value):
-        value = default_tol() if value is None else float(value)
-        if not (value > 0.0 and np.isfinite(value)):
+    def tol(self, value: float | None) -> None:
+        tol = default_tol() if value is None else float(value)
+        if not (tol > 0.0 and np.isfinite(tol)):
             raise ValueError("tol must be a positive finite number")
-        self._s.tol = value
+        self._s.tol = tol
 
-    def get_row_iterations(self):
+    def get_row_iterations(self) -> NDArray[np.int64]:
         """(n_rows,) int ndarray: Newton iterations each row ran in the last
         run() (``nb_iter`` for every simulated row of a chunked run; a
         multiple of ``nb_iter_per_round`` in a continuous one; 0 for a row
         never simulated)."""
         return np.asarray(self._s.get_row_iterations(), dtype=np.int64)
 
-    def get_row_status(self):
+    def get_row_status(self) -> NDArray[np.int64]:
         """(n_rows,) int ndarray of :class:`RowStatus` codes of the last
         run()."""
         return np.asarray(self._s.get_row_status(), dtype=np.int64)
 
-    def _warn_tol_above_violation_tol(self):
+    def _warn_tol_above_violation_tol(self) -> None:
         vt = getattr(self, "violation_tol", None)
         if (vt is not None and self.scheduling == "continuous"
                 and getattr(self, "compute_limit_violations", False) and self.tol > vt):
@@ -473,100 +559,108 @@ class SchedulingEngineMixin(_RemovedTailNames):
                 "record", RuntimeWarning, stacklevel=3)
 
 
-class SchedulingFacadeMixin(_RemovedTailNames):
-    """For the ``*GPU`` facades: expects ``self._inner`` (an engine carrying
-    :class:`SchedulingEngineMixin`)."""
+#: the engine of a facade carrying :class:`SchedulingFacadeMixin`
+_SchedEngine = TypeVar("_SchedEngine", bound="SchedulingEngineMixin[Any]")
 
-    def effective_options(self):
+
+class SchedulingFacadeMixin(_RemovedTailNames, Generic[_SchedEngine]):
+    """For the ``*GPU`` facades: expects ``self._inner`` (an engine carrying
+    :class:`SchedulingEngineMixin`). Generic in the engine's type
+    (``SchedulingFacadeMixin[_ScenarioSweepSolver]``)."""
+
+    _inner: _SchedEngine
+
+    def effective_options(self) -> OptionsReport:
         """See :meth:`SchedulingEngineMixin.effective_options`."""
         return self._inner.effective_options()
 
-    def diagnostic_data(self):
+    def diagnostic_data(self) -> DiagnosticsReport:
         """See :meth:`SchedulingEngineMixin.diagnostic_data`."""
         return self._inner.diagnostic_data()
 
     @property
-    def diagnostics(self):
+    def diagnostics(self) -> Diagnostics:
         """See :attr:`SchedulingEngineMixin.diagnostics`."""
         return self._inner.diagnostics
 
     @diagnostics.setter
-    def diagnostics(self, value):
+    def diagnostics(self, value: DiagnosticsArg) -> None:
         self._inner.diagnostics = value
 
     @property
-    def linear_solver_options(self):
+    def linear_solver_options(self) -> OwnLuOptions:
         """See :attr:`SchedulingEngineMixin.linear_solver_options`."""
         return self._inner.linear_solver_options
 
     @linear_solver_options.setter
-    def linear_solver_options(self, value):
+    def linear_solver_options(self, value: OwnLuOptionsArg) -> None:
         self._inner.linear_solver_options = value
 
     @property
-    def linear_solver(self):
+    def linear_solver(self) -> LinearSolverKindName:
         """See :attr:`SchedulingEngineMixin.linear_solver`."""
         return self._inner.linear_solver
 
     @linear_solver.setter
-    def linear_solver(self, value):
+    def linear_solver(self, value: LinearSolverArg) -> None:
         self._inner.linear_solver = value
 
     @property
-    def scheduling(self):
+    def scheduling(self) -> SchedulingName:
         """See :attr:`SchedulingEngineMixin.scheduling`."""
         return self._inner.scheduling
 
     @scheduling.setter
-    def scheduling(self, value):
+    def scheduling(self, value: SchedulingArg) -> None:
         self._inner.scheduling = value
 
     @property
-    def nb_iter_per_round(self):
+    def nb_iter_per_round(self) -> int:
         """See :attr:`SchedulingEngineMixin.nb_iter_per_round`."""
         return self._inner.nb_iter_per_round
 
     @nb_iter_per_round.setter
-    def nb_iter_per_round(self, value):
+    def nb_iter_per_round(self, value: int) -> None:
         self._inner.nb_iter_per_round = value
 
     @property
-    def cudss_tail(self):
+    def cudss_tail(self) -> CudssTailOptions:
         """See :attr:`SchedulingEngineMixin.cudss_tail`."""
         return self._inner.cudss_tail
 
     @cudss_tail.setter
-    def cudss_tail(self, value):
+    def cudss_tail(self, value: CudssTailArg) -> None:
         self._inner.cudss_tail = value
 
     @property
-    def own_lu_tail(self):
+    def own_lu_tail(self) -> OwnLuTailOptions:
         """See :attr:`SchedulingEngineMixin.own_lu_tail`."""
         return self._inner.own_lu_tail
 
     @own_lu_tail.setter
-    def own_lu_tail(self, value):
+    def own_lu_tail(self, value: OwnLuTailArg) -> None:
         self._inner.own_lu_tail = value
 
-    def calibrate_tail_cudss(self, n_repeat=5, batch_size=None, group_size=None):
+    def calibrate_tail_cudss(self, n_repeat: int = 5, batch_size: int | None = None,
+                             group_size: int | None = None) -> TailCalibration:
         """See :meth:`SchedulingEngineMixin.calibrate_tail_cudss`."""
         return self._inner.calibrate_tail_cudss(n_repeat, batch_size, group_size)
 
     @property
-    def tol(self):
+    def tol(self) -> float:
         """See :attr:`SchedulingEngineMixin.tol`."""
         return self._inner.tol
 
     @tol.setter
-    def tol(self, value):
+    def tol(self, value: float | None) -> None:
         self._inner.tol = value
 
-    def get_row_iterations(self):
+    def get_row_iterations(self) -> NDArray[np.int64]:
         """(n_rows,) int ndarray: Newton iterations each row ran in the last
         compute() (see :meth:`SchedulingEngineMixin.get_row_iterations`)."""
         return self._inner.get_row_iterations()
 
-    def get_row_status(self):
+    def get_row_status(self) -> NDArray[np.int64]:
         """(n_rows,) int ndarray of :class:`RowStatus` codes of the last
         compute()."""
         return self._inner.get_row_status()

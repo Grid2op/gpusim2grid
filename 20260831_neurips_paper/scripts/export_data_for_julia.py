@@ -21,19 +21,17 @@ import os
 import warnings
 
 import numpy as np
-from tqdm import tqdm
-
+from get_init_method import get_init_method
 from lightsim2grid.network import init_from_matpower
 from matpowercaseframes import CaseFrames
-
 from scenario_utils import (
-    all_file_names,
     REF_PATH,
-    get_injection_from_base,
-    get_default_args,
     TOL_PF,
+    all_file_names,
+    get_default_args,
+    get_injection_from_base,
 )
-from get_init_method import get_init_method
+from tqdm import tqdm
 
 PF_ALGO_LS = "NR_KLU"
 PATH_EXAPF_DATA = "../matpower_injection_data"

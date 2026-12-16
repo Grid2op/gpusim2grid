@@ -19,15 +19,24 @@ Run:
     python examples/handle_disconnected.py            # default: case14
     python examples/handle_disconnected.py case118    # any pandapower case
 """
+from __future__ import annotations
+
 import sys
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from _common import load_case
 from gpusim2grid import ContingencyAnalysisGPU, optimize_reference_slack
 
+from _common import load_case
 
-def _screen(grid, cont, handle_disconnected_grid):
+if TYPE_CHECKING:
+    from gpusim2grid._typing import ComplexArray, LSGrid
+
+
+def _screen(grid: LSGrid, cont: Sequence[Sequence[int]],
+            handle_disconnected_grid: bool) -> tuple[int, ComplexArray]:
     """Run the N-1 screen and return (n_skipped, voltages [n_ctg, n_bus])."""
     ca = ContingencyAnalysisGPU(
         grid, handle_disconnected_grid=handle_disconnected_grid, nb_iter=8)
@@ -39,7 +48,7 @@ def _screen(grid, cont, handle_disconnected_grid):
     return n_skipped, V
 
 
-def main(case="case14"):
+def main(case: str = "case14") -> None:
     print(f"Loading {case} and solving the base case on the CPU ...")
     d = load_case(case)
     grid = d["grid"]

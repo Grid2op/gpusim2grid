@@ -140,7 +140,7 @@ Moving a row carries what its next iterations read or carry:
 
 J, F, dx and Ibus are rebuilt every iteration. The masks follow the new slot table at the next
 bind. A moved row's result is its own up to cuDSS's rounding: statuses, iteration counts and outer
-decisions are unchanged, V agrees to 1e-14 on the converged rows (`tests/python/test_continuous_tail.py`,
+decisions are unchanged, V agrees to 1e-14 on the converged rows (`tests/python/scheduling/test_continuous_tail.py`,
 and the whole continuous / outer-loop suite passes with groups of 1).
 
 Checked first with `benchmark_cudss_batch_raw(n_groups=...)`, on a laptop GPU only, which says
@@ -218,7 +218,7 @@ compares them with one handle of `nb_th · 15` matrices on the Jacobian of a sol
 `serial` (one stream), `streams` (one stream each, one host thread) and `threads` (one stream and one
 host thread each, every handle running its own rounds). All three go through
 `benchmark_cudss_batch_raw(..., n_handles=, handle_launch=)` and are pinned for correctness in
-`tests/python/test_cudss_factor_stats.py` (handle h must solve its own slice). Run it on the target
+`tests/python/linear_solver/test_cudss_factor_stats.py` (handle h must solve its own slice). Run it on the target
 GPUs (RTX 6000, T4; the laptop's numbers say nothing), with `--out`. Then feed the JSON to the
 schedule replay (`replay_continuous_schedule.py --handles <json> --launch threads`). The replay
 prices `queues` / `queues+merge` against one handle of the same S. A round of k queues costs the

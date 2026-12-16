@@ -24,10 +24,11 @@ from __future__ import annotations
 import sys
 
 import numpy as np
-from _common import load_case
 
 from gpusim2grid import ContingencyAnalysisGPU, StrategyCondition
 from gpusim2grid.actions import Action
+
+from _common import load_case
 
 BATCH: int = 256
 

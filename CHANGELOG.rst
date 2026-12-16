@@ -1,6 +1,22 @@
 Change Log
 ===========
 
+[0.4.1] (unreleased)
+--------------------
+- [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
+- [ADDED] ``gpusim2grid.enums``: str enums of the string options (``Strategy``, ``Scheduling``, ``LinearSolverKind``...),
+  exported at top level; a member is its string, so the facades take either.
+- [ADDED] The package is typed (``py.typed``): every signature annotated, checked by pyright in CI (strict rules on
+  ``src/``, standard on tests, benchmarks and examples; ``tools/generate_stubs.sh`` then ``pyright``).
+- [ADDED] ``ContingencyAnalysisKwargs`` and the other ``*Kwargs`` TypedDicts: the constructors' keyword arguments,
+  for a caller building them as a dict (``kw: ContingencyAnalysisKwargs = {...}``).
+- [FIXED] ``import gpusim2grid`` failed on ``libcudss.so.1`` (RHEL's linker) unless the core library was loaded first:
+  ``_gpusim2grid.so`` gets the rpath to PyPI's CUDA libraries too.
+- [FIXED] ``examples/n1_screen.py`` set the read-only ``violation_threshold`` (now a constructor argument there), and
+  ``benchmarks/cudss_small_handles.py`` called ``outer_loops.load`` without its OpenLoadFlow parameters.
+- [IMPROVED] Tests in topic packages (``tests/python/<topic>/``), their shared code in ``tests/python/helpers``: no
+  test imports another, no ``sys.path`` edits.
+
 [0.4.0] 2026-12-04
 --------------------
 - [ADDED] ``effective_options()`` on the batch facades and ``BatchPowerFlow``, also in ``timings.to_dict()["options"]``:

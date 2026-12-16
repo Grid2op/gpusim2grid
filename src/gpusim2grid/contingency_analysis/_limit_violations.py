@@ -12,6 +12,8 @@ voltage vector, not a batch, so it stays pure Python/CPU (compute_violations_n
 below).
 """
 
+from __future__ import annotations
+
 __all__ = [
     "ViolationElementType",
     "LimitViolationType",
@@ -27,10 +29,23 @@ __all__ = [
     "LimitViolationsFacadeMixin",
 ]
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .._gpusim2grid import (
+        BusQViolationsResult,
+        ContingencyAnalysisSession,
+        GenPViolationsResult,
+        GenPvReleaseViolationsResult,
+        HvdcPViolationsResult,
+        ScenarioSweepSession,
+    )
+    from .._typing import ComplexArray, FloatArray, IntArray
 
 
 class ViolationElementType(IntEnum):
@@ -49,9 +64,9 @@ class ViolationElementType(IntEnum):
     #: HIGH_VOLTAGE_AT_MAX_Q). A REGULATING machine's reactive violation is
     #: reported on the BUS instead, because how a bus' reactive power is
     #: divided between its machines is a convention, while the active one is
-    #: divided by the participation factors the caller chose. A STORAGE record's value/limit are in the GENERATOR convention
-    #: (positive = injected), like its min_q/max_q and unlike the LOAD-convention
-    #: target_p_mw lightsim2grid stores for it.
+    #: divided by the participation factors the caller chose. A STORAGE record's
+    #: value/limit are in the GENERATOR convention (positive = injected), like its
+    #: min_q/max_q and unlike the LOAD-convention target_p_mw lightsim2grid stores for it.
     GENERATOR = 5
     STORAGE = 6
     #: A static var compensator, by its own id: an idle SVC flagged as carrying
@@ -177,7 +192,7 @@ class ViolationCategory(IntEnum):
     CONTROL = 3
 
 
-def violation_category(violation_type):
+def violation_category(violation_type: int) -> ViolationCategory:
     """The :class:`ViolationCategory` of a :class:`LimitViolationType`."""
     t = LimitViolationType(int(violation_type))
     if t in (LimitViolationType.LOW_VOLTAGE, LimitViolationType.HIGH_VOLTAGE,
@@ -249,26 +264,28 @@ class LimitViolation:
     limit: float
 
     @property
-    def category(self):
+    def category(self) -> ViolationCategory:
         """:class:`ViolationCategory` of this violation (derived from its type)."""
         return violation_category(self.violation_type)
 
 
-def _rows_from_flat(count, stride, make):
+def _rows_from_flat(
+    count: Iterable[int | np.integer], stride: int, make: Callable[[int], LimitViolation]
+) -> list[list[LimitViolation]]:
     """Split a flat per-row record buffer into one list per row: row r owns
     slots [r*stride, r*stride + count[r]); a negative count (the row was
     never simulated) and a zero one (simulated, nothing to report -- or not
     converged: upstream reports an EMPTY entry there, never a sentinel) both
     give an empty list."""
-    out = []
-    for r, cnt in enumerate(count):
-        cnt = int(cnt)
+    out: list[list[LimitViolation]] = []
+    for r, c in enumerate(count):
+        cnt = int(c)
         base = r * stride
         out.append([make(base + i) for i in range(max(cnt, 0))])
     return out
 
 
-def bus_q_violations_from_result(res):
+def bus_q_violations_from_result(res: BusQViolationsResult) -> list[list[LimitViolation]]:
     """list[list[LimitViolation]] from a ``BusQViolationsResult`` (the raw
     output of ``get_bus_q_violations[_n]()`` on a batch session)."""
     bus_id, vtype, value, limit = res.bus_id, res.type, res.value, res.limit
@@ -277,7 +294,7 @@ def bus_q_violations_from_result(res):
         float(value[i]), float(limit[i])))
 
 
-def hvdc_p_violations_from_result(res):
+def hvdc_p_violations_from_result(res: HvdcPViolationsResult) -> list[list[LimitViolation]]:
     """list[list[LimitViolation]] from an ``HvdcPViolationsResult`` (the raw
     output of ``get_hvdc_p_violations[_n]()`` on a batch session)."""
     hvdc_id, side, vtype, value, limit = res.hvdc_id, res.side, res.type, res.value, res.limit
@@ -286,7 +303,7 @@ def hvdc_p_violations_from_result(res):
         LimitViolationType(int(vtype[i])), float(value[i]), float(limit[i])))
 
 
-def gen_p_violations_from_result(res):
+def gen_p_violations_from_result(res: GenPViolationsResult) -> list[list[LimitViolation]]:
     """list[list[LimitViolation]] from a ``GenPViolationsResult`` (the raw
     output of ``get_gen_p_violations[_n]()`` on a batch session)."""
     etype, eid, vtype, value, limit = res.element_type, res.element_id, res.type, res.value, res.limit
@@ -295,7 +312,9 @@ def gen_p_violations_from_result(res):
         float(value[i]), float(limit[i])))
 
 
-def gen_pv_release_violations_from_result(res):
+def gen_pv_release_violations_from_result(
+    res: GenPvReleaseViolationsResult,
+) -> list[list[LimitViolation]]:
     """list[list[LimitViolation]] from a ``GenPvReleaseViolationsResult`` (the
     raw output of ``get_gen_pv_release_violations[_n]()`` on a batch session):
     the PQ -> PV release of the flagged generators and SVCs, the switch on of
@@ -306,14 +325,29 @@ def gen_pv_release_violations_from_result(res):
     gen_id, el_type, vtype, value, limit = res.gen_id, res.el_type, res.type, res.value, res.limit
     side = res.side
     return _rows_from_flat(res.count, res.stride, lambda i: LimitViolation(
-        ViolationElementType(int(el_type[i])), int(gen_id[i]), int(side[i]), LimitViolationType(int(vtype[i])),
-        float(value[i]), float(limit[i])))
+        ViolationElementType(int(el_type[i])), int(gen_id[i]), int(side[i]),
+        LimitViolationType(int(vtype[i])), float(value[i]), float(limit[i])))
 
 
-def compute_violations_n(V, bus_vn_kv, bus_vmin_kv, bus_vmax_kv,
-                          branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
-                          branch_limit_a1_ka, branch_limit_a2_ka, sn_mva,
-                          n_lines, residual=None, tol=None, rel_tol=1e-9):
+def compute_violations_n(
+    V: ComplexArray,
+    bus_vn_kv: FloatArray,
+    bus_vmin_kv: FloatArray | None,
+    bus_vmax_kv: FloatArray | None,
+    branch_from: IntArray,
+    branch_to: IntArray,
+    yff_eff: ComplexArray,
+    yft_eff: ComplexArray,
+    ytf_eff: ComplexArray,
+    ytt_eff: ComplexArray,
+    branch_limit_a1_ka: FloatArray | None,
+    branch_limit_a2_ka: FloatArray | None,
+    sn_mva: float,
+    n_lines: int,
+    residual: float | None = None,
+    tol: float | None = None,
+    rel_tol: float = 1e-9,
+) -> list[LimitViolation]:
     """Pre-contingency ("n") limit-violation check: a single voltage vector,
     not a batch, so this is pure numpy -- no GPU, no memory/transfer concern.
 
@@ -355,7 +389,7 @@ def compute_violations_n(V, bus_vn_kv, bus_vmin_kv, bus_vmax_kv,
     """
     from gpusim2grid.acpf_nr import compute_branch_flows_cpu
 
-    out = []
+    out: list[LimitViolation] = []
 
     if residual is not None and tol is not None and (np.isnan(residual) or residual > tol):
         out.append(LimitViolation(ViolationElementType.GRID, -1, 0,
@@ -381,37 +415,44 @@ def compute_violations_n(V, bus_vn_kv, bus_vmin_kv, bus_vmax_kv,
         or_amps, ex_amps = compute_branch_flows_cpu(
             V, branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
         or_ka, ex_ka = or_amps * 1e-3, ex_amps * 1e-3
-        for l in range(len(branch_from)):
-            etype = ViolationElementType.LINE if l < n_lines else ViolationElementType.TRAFO
-            eid = l if l < n_lines else l - n_lines
-            lim1, lim2 = branch_limit_a1_ka[l], branch_limit_a2_ka[l]
-            if not np.isnan(lim1) and or_ka[l] > lim1 * (1. + rel_tol):
+        for br in range(len(branch_from)):
+            etype = ViolationElementType.LINE if br < n_lines else ViolationElementType.TRAFO
+            eid = br if br < n_lines else br - n_lines
+            lim1, lim2 = branch_limit_a1_ka[br], branch_limit_a2_ka[br]
+            if not np.isnan(lim1) and or_ka[br] > lim1 * (1. + rel_tol):
                 out.append(LimitViolation(etype, eid, 1, LimitViolationType.CURRENT,
-                                           float(or_ka[l]), float(lim1)))
-            if not np.isnan(lim2) and ex_ka[l] > lim2 * (1. + rel_tol):
+                                           float(or_ka[br]), float(lim1)))
+            if not np.isnan(lim2) and ex_ka[br] > lim2 * (1. + rel_tol):
                 out.append(LimitViolation(etype, eid, 2, LimitViolationType.CURRENT,
-                                           float(ex_ka[l]), float(lim2)))
+                                           float(ex_ka[br]), float(lim2)))
 
     return out
 
 
-class LimitViolationsEngineMixin:
+#: the compiled session of an engine carrying :class:`LimitViolationsEngineMixin`
+_LvSession = TypeVar("_LvSession", "ContingencyAnalysisSession", "ScenarioSweepSession")
+
+
+class LimitViolationsEngineMixin(Generic[_LvSession]):
     """``compute_limit_violations`` settings of the engines
     (``_ContingencyAnalysisSolver``, ``_ScenarioSweepSolver``), written once:
-    ``self._s`` is the C++ session. A "row" is a contingency or a scenario."""
+    ``self._s`` is the C++ session. A "row" is a contingency or a scenario.
+    Generic in that session's type (``LimitViolationsEngineMixin[ScenarioSweepSession]``)."""
+
+    _s: _LvSession
 
     @property
-    def violation_tol(self):
+    def violation_tol(self) -> float:
         """float: residual tolerance for the DIVERGENCE check, independent of
         tol_base. Takes effect on the next run()."""
         return self._s.violation_tol
 
     @violation_tol.setter
-    def violation_tol(self, value):
+    def violation_tol(self, value: float) -> None:
         self._s.violation_tol = float(value)
 
     @property
-    def violation_rel_tol(self):
+    def violation_rel_tol(self) -> float:
         """float: relative margin a value must clear past its limit to be
         reported by compute_limit_violations (lightsim2grid's
         ``violation_rel_tol``, default ``1e-9``): CURRENT when
@@ -425,14 +466,14 @@ class LimitViolationsEngineMixin:
         return self._s.violation_rel_tol
 
     @violation_rel_tol.setter
-    def violation_rel_tol(self, value):
+    def violation_rel_tol(self, value: float) -> None:
         value = float(value)
         if not (0. <= value < 1.):
             raise ValueError(f"violation_rel_tol must be in [0, 1[ (got {value}).")
         self._s.violation_rel_tol = value
 
     @property
-    def violation_capacity(self):
+    def violation_capacity(self) -> int:
         """int: violation records kept per row AND per violation type (K): the
         K most severe CURRENT, LOW_VOLTAGE and HIGH_VOLTAGE ones, ranked by
         ``|value / limit - 1|`` (so a LOW_VOLTAGE ranks by how far below its
@@ -441,20 +482,27 @@ class LimitViolationsEngineMixin:
         return self._s.violation_capacity
 
     @violation_capacity.setter
-    def violation_capacity(self, value):
+    def violation_capacity(self, value: int) -> None:
         value = int(value)
         if value < 1:
             raise ValueError(f"violation_capacity must be >= 1, got {value}")
         self._s.violation_capacity = value
 
 
-class LimitViolationsFacadeMixin:
+#: the engine of a facade carrying :class:`LimitViolationsFacadeMixin`
+_LvEngine = TypeVar("_LvEngine", bound="LimitViolationsEngineMixin[Any]")
+
+
+class LimitViolationsFacadeMixin(Generic[_LvEngine]):
     """``compute_limit_violations`` settings of the ``*GPU`` facades
     (``ContingencyAnalysisGPU``, ``ScenarioSweepGPU``), written once:
-    ``self._inner`` is the engine."""
+    ``self._inner`` is the engine. Generic in the engine's type
+    (``LimitViolationsFacadeMixin[_ScenarioSweepSolver]``)."""
+
+    _inner: _LvEngine
 
     @property
-    def violation_rel_tol(self):
+    def violation_rel_tol(self) -> float:
         """float: relative margin a value must clear past its limit to be
         reported by :attr:`compute_limit_violations` -- lightsim2grid's
         ``violation_rel_tol``, same default (``1e-9``) and semantics:
@@ -470,23 +518,23 @@ class LimitViolationsFacadeMixin:
         return self._inner.violation_rel_tol
 
     @violation_rel_tol.setter
-    def violation_rel_tol(self, value):
+    def violation_rel_tol(self, value: float) -> None:
         self._inner.violation_rel_tol = value
 
     # Without these two, an assignment on the facade made a plain attribute the session
     # never saw.
     @property
-    def violation_tol(self):
+    def violation_tol(self) -> float:
         """float: residual above which a row is reported as one GRID / DIVERGENCE record
         (its V is not checked). Takes effect on the next compute()."""
         return self._inner.violation_tol
 
     @violation_tol.setter
-    def violation_tol(self, value):
+    def violation_tol(self, value: float) -> None:
         self._inner.violation_tol = value
 
     @property
-    def violation_capacity(self):
+    def violation_capacity(self) -> int:
         """int (>= 1): violation records kept per row AND per violation type, the most
         severe first (see :meth:`get_violations_truncated`; the totals of
         :meth:`get_violation_counts` stay exact). Takes effect on the next compute();
@@ -494,5 +542,5 @@ class LimitViolationsFacadeMixin:
         return self._inner.violation_capacity
 
     @violation_capacity.setter
-    def violation_capacity(self, value):
+    def violation_capacity(self, value: int) -> None:
         self._inner.violation_capacity = value

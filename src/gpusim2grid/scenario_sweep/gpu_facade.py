@@ -27,44 +27,104 @@ PV→PQ relabelling without changing the Jacobian pattern).
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeAlias, cast
+
 import numpy as np
 
+from .. import _gpusim2grid as _cpp
+from .._ls2g_utils import (
+    _validate_precision,
+    build_bus_injections,
+    conflicting_gen_v_rows,
+    extract_branch_data,
+    extract_grid_arrays,
+    extract_injection_elements,
+    grid_from_pandapower,
+)
+from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
 from ..contingency_analysis._scheduling import check_linear_solver_args
-
+from ..contingency_analysis._violation_threshold import ViolationThresholdFacadeMixin
 from . import (
     LimitViolationsFacadeMixin,
     PhysicalChecksFacadeMixin,
-    SlackRedistributionFacadeMixin,
     SchedulingFacadeMixin,
-    _ScenarioSweepSolver,
+    SlackRedistributionFacadeMixin,
+    _check_ir_n_steps,
     _normalize_device,
-    _resolve_reordering_alg,
     _resolve_matching_alg,
     _resolve_pivot_epsilon_alg,
-    _check_ir_n_steps,
+    _resolve_reordering_alg,
+    _ScenarioSweepSolver,
 )
-from .._ls2g_utils import (
-    extract_grid_arrays,
-    extract_branch_data,
-    extract_injection_elements,
-    build_bus_injections,
-    conflicting_gen_v_rows,
-    grid_from_pandapower,
-    _validate_precision,
-)
-from .. import _gpusim2grid as _cpp
-from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
-from ..contingency_analysis._violation_threshold import ViolationThresholdFacadeMixin
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+    from typing_extensions import CapsuleType
+
+    from .._gpusim2grid import (
+        BatchTimings,
+        ContingencySolverType,
+        MatchingAlg,
+        OuterRowResult,
+        PivotEpsilonAlg,
+        ReorderingAlg,
+    )
+    from .._ls2g_utils import BranchDataArgs, InjectionElements
+    from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
+    from .._typing import ArrayLike, BoolArray, ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
+    from ..contingency_analysis._limit_violations import LimitViolation
+    from ..contingency_analysis._scheduling import SchedulingArg
+    from ..enums import (
+        LinearSolverKindLike,
+        MatchingAlgorithmLike,
+        OuterLoopsBackendLike,
+        PivotEpsilonAlgorithmLike,
+        PrecisionLike,
+        ReferenceSlackLike,
+        ReorderingAlgorithmLike,
+        StrategyLike,
+    )
+    from ..injection_sweep import _DeviceBuffer
 
 __all__ = ["ScenarioSweepGPU"]
 
+#: ``grid`` argument of the facade: a solved lightsim2grid grid, or the explicit
+#: ``(Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq)`` arrays
+GridInput: TypeAlias = "LSGrid | tuple[Any, ...] | list[Any]"
+#: one kind's per-row branch parameters: (element ids, {parameter name: (n_rows, n_ids) matrix})
+_BranchParams: TypeAlias = "tuple[NDArray[np.int32], dict[str, NDArray[Any]]]"
+#: one family's per-row slack weights: (unit ids, (n_rows, n_ids) raw weights)
+_SlackWeights: TypeAlias = "tuple[NDArray[np.int32], NDArray[np.float64]]"
+#: per-row reactive changes (rows, buses, MVAr), see ``_q_delta``
+_QDelta: TypeAlias = "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float64]]"
 
-def _have_bridge():
+
+class _ElementRows(NamedTuple):
+    """``set_injections_from_elements``' inputs, kept to re-assemble Sbus."""
+
+    load_p: NDArray[np.float64]
+    load_q: NDArray[np.float64]
+    gen_p: NDArray[np.float64]
+
+
+class _NamedElement(Protocol):
+    """An element of a lightsim2grid container: what ``_element_ids`` reads."""
+
+    @property
+    def name(self) -> str: ...
+    @property
+    def id(self) -> int: ...
+
+
+def _have_bridge() -> bool:
     return getattr(_cpp, "have_ls2g_bridge", False)
 
 
-class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin,
-                       SchedulingFacadeMixin, LimitViolationsFacadeMixin,
+class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
+                       SlackRedistributionFacadeMixin[_ScenarioSweepSolver],
+                       SchedulingFacadeMixin[_ScenarioSweepSolver],
+                       LimitViolationsFacadeMixin[_ScenarioSweepSolver],
                        ViolationThresholdFacadeMixin):
     """Batch row-aligned topology + injection sweep on the GPU, seeded from a
     CPU base-case solve.
@@ -249,19 +309,53 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
     >>> V_batch = sweep.compute(batch_size=512)
     """
 
-    def __init__(self, grid, *, init_from_n_powerflow=True, precision="fp64",
-                 nb_iter=4, max_iter_base=10, tol_base=1e-8, device=None,
-                 use_bridge=None, handle_disconnected_grid=False,
-                 compute_limit_violations=False, reordering_alg=None,
-                 matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver=None, linear_solver_options=None, diagnostics=None,
-                 cudss_tail=None, own_lu_tail=None, debug_base_case=False,
-                 scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
-                 use_distributed_slack=True,
-                 compute_physical_violations=False, redistribute_slack=False,
-                 reference_slack="auto", scheduling=None, nb_iter_per_round=1,
-                 tol=None, outer_loops=False, keep_outer_trace=False, violation_threshold=1.0,
-                 outer_loops_backend=OuterLoopsBackend.HOST):
+    _inner: _ScenarioSweepSolver
+    _outer_loops: bool
+    _outer_loops_backend: OuterLoopsBackend
+    _grid: LSGrid | None
+    _n_branches: int
+    _branch_data_args: BranchDataArgs
+    _elements: InjectionElements | None
+    _init_from_n_powerflow: bool
+    _last_residuals: _DeviceBuffer | None
+    _pending_elements: _ElementRows | None
+    _gen_off: BoolArray | None
+    _load_off: BoolArray | None
+    _q_delta: _QDelta | None
+    _gen_v: NDArray[np.float64] | None
+    _skip_rows_stale: bool
+    _n_injection_rows: int | None
+    _line_params: _BranchParams | None
+    _trafo_params: _BranchParams | None
+    _gen_slack_w: _SlackWeights | None
+    _sto_slack_w: _SlackWeights | None
+
+    def __init__(self, grid: GridInput, *, init_from_n_powerflow: bool = True,
+                 precision: PrecisionLike | None = "fp64",
+                 nb_iter: int = 4, max_iter_base: int = 10, tol_base: float = 1e-8,
+                 device: int | str | None = None,
+                 use_bridge: bool | None = None, handle_disconnected_grid: bool = False,
+                 compute_limit_violations: bool = False,
+                 reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
+                 matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
+                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
+                 ir_n_steps: IntLike = 0,
+                 linear_solver: LinearSolverKindLike | None = None,
+                 linear_solver_options: OwnLuOptionsArg = None,
+                 diagnostics: DiagnosticsArg = None,
+                 cudss_tail: CudssTailArg = None,
+                 own_lu_tail: OwnLuTailArg = None,
+                 debug_base_case: bool = False,
+                 scaling_max_voltage_change: bool | None = None, max_dVa: float | None = None,
+                 max_dVm: float | None = None,
+                 use_distributed_slack: bool = True,
+                 compute_physical_violations: bool = False, redistribute_slack: bool = False,
+                 reference_slack: ReferenceSlackLike = "auto",
+                 scheduling: SchedulingArg | None = None, nb_iter_per_round: int = 1,
+                 tol: float | None = None, outer_loops: bool = False,
+                 keep_outer_trace: bool = False, violation_threshold: float = 1.0,
+                 outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST,
+                 ) -> None:
         _validate_precision(precision)
         self._init_violation_threshold(violation_threshold)
         check_linear_solver_args(linear_solver, reordering_alg, matching_alg)
@@ -461,18 +555,18 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
 
     # ------------------------------------------------------------ outer loops
     @property
-    def outer_loops_backend(self):
+    def outer_loops_backend(self) -> OuterLoopsBackend:
         """str: where the outer loops run, ``"host"`` or ``"device"`` (construction-time only)."""
         return self._outer_loops_backend
 
     @property
-    def outer_loops(self):
+    def outer_loops(self) -> bool:
         """bool: whether the grid's own outer loops (lightsim2grid's NROuter_* / NROuterDist_*:
         DistributedSlack, AcHvdcAcEmulationLimits, VoltageMonitoring,
         ReactiveLimits) run on every row (construction-time only)."""
         return self._outer_loops
 
-    def get_outer_results(self):
+    def get_outer_results(self) -> list[OuterRowResult]:
         """Per row, the outcome of its outer loops after the last
         :meth:`compute` -- lightsim2grid's ``OuterRowResult``: ``status``
         (0 STABLE, 1 UNSTABLE, 2 FAILED), ``unrealistic_state``,
@@ -487,8 +581,10 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         return self._inner._s.get_outer_results()
 
     # ------------------------------------------------------------------ spec
-    def set_branch_data(self, branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
-                        bus_vn_kv, sn_mva):
+    def set_branch_data(self, branch_from: IntArray, branch_to: IntArray,
+                        yff_eff: ComplexArray, yft_eff: ComplexArray,
+                        ytf_eff: ComplexArray, ytt_eff: ComplexArray,
+                        bus_vn_kv: FloatArray, sn_mva: float) -> None:
         """Store π-model branch admittances (explicit-array mode only).
 
         Grid mode extracts this automatically; only needed when ``grid`` was
@@ -499,9 +595,10 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
                                     bus_vn_kv, sn_mva)
         self._n_branches = len(branch_from)
         # kept for what needs them without a grid (violation_threshold's voltage anchor)
-        self._branch_data_args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
+        self._branch_data_args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
+                                  bus_vn_kv, sn_mva)
 
-    def set_injections(self, p_mw, q_mvar, sn_mva):
+    def set_injections(self, p_mw: ArrayLike, q_mvar: ArrayLike, sn_mva: float) -> None:
         """Store the (n_scenarios, n_bus) MW / MVAr injection arrays.
 
         ``p_mw``/``q_mvar`` are *net per-bus* injections in **AC-solver** bus
@@ -527,7 +624,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         self._push_gen_p_targets()
         self._inner._s.set_gen_p_rows(np.zeros((0, 0), dtype=np.float64))
 
-    def set_injections_from_elements(self, load_p, load_q, gen_p):
+    def set_injections_from_elements(self, load_p: ArrayLike, load_q: ArrayLike,
+                                     gen_p: ArrayLike) -> None:
         """Store per-element injections, mirroring lightsim2grid's own batch API.
 
         Same inputs as lightsim2grid's ``TimeSeries.compute_Vs`` /
@@ -543,14 +641,17 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
                 "set_injections_from_elements() needs a lightsim2grid grid; "
                 "explicit-array (tuple) mode has no loads/generators to read. "
                 "Use set_injections(p_mw, q_mvar, sn_mva) instead.")
-        self._pending_elements = (
+        self._pending_elements = _ElementRows(
             np.asarray(load_p, dtype=np.float64),
             np.asarray(load_q, dtype=np.float64),
             np.asarray(gen_p, dtype=np.float64))
-        self._assemble_injections()
+        self._assemble_injections(self._pending_elements)
 
-    def _assemble_injections(self):
-        load_p, load_q, gen_p = self._pending_elements
+    def _assemble_injections(self, pending: _ElementRows) -> None:
+        """Sbus of ``pending`` (``self._pending_elements``) handed to the session."""
+        # set whenever _pending_elements is (set_injections_from_elements needs a grid)
+        elements = cast("InjectionElements", self._elements)
+        load_p, load_q, gen_p = pending
         gen_off = self._gen_off
         if gen_off is not None and gen_off.shape[0] != gen_p.shape[0]:
             # Row counts disagree: leave the check to the C++ session at
@@ -559,7 +660,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         load_off = self._load_off
         if load_off is not None and load_off.shape[0] != load_p.shape[0]:
             load_off = None   # (same rule as gen_off above)
-        p_mw, q_mvar = build_bus_injections(self._elements,
+        p_mw, q_mvar = build_bus_injections(elements,
                                             load_p, load_q, gen_p,
                                             gen_off=gen_off, load_off=load_off)
         if self._inner._s.has_more_trips:
@@ -573,7 +674,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             # (row, bus, MVAr) changes of the switched / released machines
             rows, buses, dq = self._q_delta
             np.add.at(q_mvar, (rows, buses), dq)
-        self._inner.set_injections(p_mw, q_mvar, self._elements.sn_mva)
+        self._inner.set_injections(p_mw, q_mvar, elements.sn_mva)
         self._n_injection_rows = int(p_mw.shape[0])
         self._skip_rows_stale = self._gen_v is not None
         # the slack active-power check needs each row's own generator
@@ -584,7 +685,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         # disconnects, where a participant starts from)
         self._inner._s.set_gen_p_rows(np.ascontiguousarray(gen_p, dtype=np.float64))
 
-    def set_contingency_gens(self, mask):
+    def set_contingency_gens(self, mask: ArrayLike) -> None:
         """Per-row generator contingency mask, shape ``(n_scenarios, n_gen)``,
         dtype bool. ``True`` means "disconnect this generator for this row".
 
@@ -624,37 +725,37 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             raise RuntimeError(
                 "set_contingency_gens() needs a lightsim2grid grid; "
                 "explicit-array (tuple) mode has no generators to read.")
-        mask = np.asarray(mask)
-        if mask.ndim != 2:
+        mask_arr = np.asarray(mask)
+        if mask_arr.ndim != 2:
             raise ValueError(
-                f"'mask' must be 2-D (n_scenarios, n_gen), got shape {mask.shape}.")
-        if mask.shape[1] != self._elements.n_gen:
+                f"'mask' must be 2-D (n_scenarios, n_gen), got shape {mask_arr.shape}.")
+        if mask_arr.shape[1] != self._elements.n_gen:
             raise ValueError(
                 f"The number of generators on the grid ({self._elements.n_gen}) "
-                f"differs from the number of columns of the mask ({mask.shape[1]}).")
-        mask = np.ascontiguousarray(mask, dtype=bool)
-        self._inner.set_contingency_gens(mask)
-        self._gen_off = mask
+                f"differs from the number of columns of the mask ({mask_arr.shape[1]}).")
+        gen_off = np.ascontiguousarray(mask_arr, dtype=bool)
+        self._inner.set_contingency_gens(gen_off)
+        self._gen_off = gen_off
         if self._pending_elements is not None:
-            self._assemble_injections()
+            self._assemble_injections(self._pending_elements)
         if self._gen_v is not None:
             self._push_gen_v()      # the off columns changed
         self._update_skipped_rows()
 
     @property
-    def dim_J(self):
+    def dim_J(self) -> int:
         """Augmented Jacobian dimension of the current base state. Grows by
         one per bus reserved for :meth:`set_contingency_gens` (see there)."""
         return self._inner.dim_J
 
     @property
-    def reserved_switchable_buses(self):
+    def reserved_switchable_buses(self) -> NDArray[np.int64]:
         """(k,) int ndarray: sorted AC-solver bus ids currently owning a
         reserved Vm column + Q equation for generator contingencies (empty
         unless :meth:`compute` derived some from the mask)."""
         return self._inner.get_reserved_buses()
 
-    def set_gen_v(self, gen_v):
+    def set_gen_v(self, gen_v: ArrayLike) -> None:
         """Store per-scenario generator target voltage magnitude (vm_pu, NOT kV).
 
         Mirrors lightsim2grid's ``modify_gen_v``: unlike
@@ -702,26 +803,27 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             raise RuntimeError(
                 "set_gen_v() needs a lightsim2grid grid; explicit-array "
                 "(tuple) mode has no generators to read.")
-        gen_v = np.ascontiguousarray(gen_v, dtype=np.float64)
-        self._gen_v = gen_v
+        self._gen_v = np.ascontiguousarray(gen_v, dtype=np.float64)
         self._push_gen_v()
         self._push_gen_pv_release_targets()
         self._update_skipped_rows()
 
-    def _push_gen_v(self):
+    def _push_gen_v(self) -> None:
         """Hand set_gen_v()'s input to the session with the generators that
         set_contingency_gens() takes out of a row NaN'd there (NaN = leave
         untouched): a disconnected generator must not impose its set-point on
         a bus another, still-connected generator keeps PV -- the conflict
         check already ignores it, so the session must too. A row-count
         mismatch is left to the C++ session, like _update_skipped_rows."""
-        gen_v = self._gen_v
+        # both set: only called once set_gen_v() stored its input (which needs a grid)
+        gen_v = cast("NDArray[np.float64]", self._gen_v)
+        elements = cast("InjectionElements", self._elements)
         gen_off = self._gen_off
         if gen_off is not None and gen_off.shape == gen_v.shape and gen_off.any():
             gen_v = np.where(gen_off, np.nan, gen_v)
-        self._inner.set_gen_v(gen_v, self._elements.gen_v_bus)
+        self._inner.set_gen_v(gen_v, cast("IntArray", elements.gen_v_bus))
 
-    def _update_skipped_rows(self):
+    def _update_skipped_rows(self) -> None:
         """Re-derive the not-simulable rows from set_gen_v() (and the
         generator mask). While set_gen_v()'s row count differs from the
         injections' the mask is dropped and re-derived by compute(), so the
@@ -738,7 +840,10 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         gen_off = self._gen_off
         if gen_off is not None and gen_off.shape[0] != self._gen_v.shape[0]:
             gen_off = None
-        bad = conflicting_gen_v_rows(self._gen_v, self._elements.gen_v_bus,
+        # a grid is there: _gen_v is only set by set_gen_v(), which needs one; gen_v_bus is
+        # always filled by extract_injection_elements (None only as a dataclass default)
+        elements = cast("InjectionElements", self._elements)
+        bad = conflicting_gen_v_rows(self._gen_v, cast("IntArray", elements.gen_v_bus),
                                      self._inner.is_vm_fixed_bus, gen_off=gen_off,
                                      vc_group_of_bus=self._inner.vc_group_of_bus,
                                      vc_pinned_v_set=self._inner.vc_pinned_v_set)
@@ -747,7 +852,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         else:
             self._inner.clear_skipped_rows()
 
-    def set_topology(self, branch_ids_per_scenario):
+    def set_topology(self, branch_ids_per_scenario: Sequence[Sequence[int]]) -> None:
         """Define each scenario's topology as branch removals.
 
         Parameters
@@ -768,7 +873,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         """
         self._inner.set_topology(branch_ids_per_scenario)
 
-    def set_contingency_shunts(self, mask):
+    def set_contingency_shunts(self, mask: ArrayLike) -> None:
         """Per-row shunt contingency mask, shape ``(n_scenarios, n_shunt)``,
         dtype bool. ``True`` means "disconnect this shunt for this row".
 
@@ -783,12 +888,12 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             raise RuntimeError(
                 "set_contingency_shunts() needs a lightsim2grid grid; "
                 "explicit-array (tuple) mode has no shunts to read.")
-        mask = np.asarray(mask)
-        if mask.ndim != 2:
-            raise ValueError(f"'mask' must be 2-D (n_scenarios, n_shunt), got shape {mask.shape}.")
-        self._inner._s.set_contingency_shunts(np.ascontiguousarray(mask, dtype=bool))
+        mask_arr = np.asarray(mask)
+        if mask_arr.ndim != 2:
+            raise ValueError(f"'mask' must be 2-D (n_scenarios, n_shunt), got shape {mask_arr.shape}.")
+        self._inner._s.set_contingency_shunts(np.ascontiguousarray(mask_arr, dtype=bool))
 
-    def set_contingency_loads(self, mask):
+    def set_contingency_loads(self, mask: ArrayLike) -> None:
         """Per-row load contingency mask, shape ``(n_scenarios, n_load)``,
         dtype bool. ``True`` means "disconnect this load for this row".
 
@@ -805,39 +910,40 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             raise RuntimeError(
                 "set_contingency_loads() needs a lightsim2grid grid; "
                 "explicit-array (tuple) mode has no loads to read.")
-        mask = np.asarray(mask)
-        if mask.ndim != 2:
-            raise ValueError(f"'mask' must be 2-D (n_scenarios, n_load), got shape {mask.shape}.")
-        if mask.shape[1] != self._elements.n_load:
+        mask_arr = np.asarray(mask)
+        if mask_arr.ndim != 2:
+            raise ValueError(f"'mask' must be 2-D (n_scenarios, n_load), got shape {mask_arr.shape}.")
+        if mask_arr.shape[1] != self._elements.n_load:
             raise ValueError(
                 f"The number of loads on the grid ({self._elements.n_load}) "
-                f"differs from the number of columns of the mask ({mask.shape[1]}).")
-        mask = np.ascontiguousarray(mask, dtype=bool)
-        self._inner._s.set_contingency_loads(mask)   # what the outer loops' view reads
+                f"differs from the number of columns of the mask ({mask_arr.shape[1]}).")
+        load_off = np.ascontiguousarray(mask_arr, dtype=bool)
+        self._inner._s.set_contingency_loads(load_off)   # what the outer loops' view reads
         # no load disconnected = no mask: compute() must not refuse the per-bus
         # injections of a caller who cleared it
-        self._load_off = mask if mask.any() else None
+        self._load_off = load_off if load_off.any() else None
         if self._pending_elements is not None:
-            self._assemble_injections()
+            self._assemble_injections(self._pending_elements)
 
-    def _set_more_trip(self, name, mask):
+    def _set_more_trip(self, name: str, mask: ArrayLike) -> None:
         if self._elements is None:
-            raise RuntimeError(f"{name}() needs a lightsim2grid grid; explicit-array (tuple) mode has no such element.")
-        mask = np.asarray(mask)
-        if mask.ndim != 2:
-            raise ValueError(f"'mask' must be 2-D (n_scenarios, n_element), got shape {mask.shape}.")
-        getattr(self._inner._s, name)(np.ascontiguousarray(mask, dtype=bool))
+            raise RuntimeError(f"{name}() needs a lightsim2grid grid; explicit-array (tuple) mode has "
+                               "no such element.")
+        mask_arr = np.asarray(mask)
+        if mask_arr.ndim != 2:
+            raise ValueError(f"'mask' must be 2-D (n_scenarios, n_element), got shape {mask_arr.shape}.")
+        getattr(self._inner._s, name)(np.ascontiguousarray(mask_arr, dtype=bool))
         if self._pending_elements is not None:
-            self._assemble_injections()
+            self._assemble_injections(self._pending_elements)
 
-    def set_contingency_sgens(self, mask):
+    def set_contingency_sgens(self, mask: ArrayLike) -> None:
         """Per-row static generator mask ``(n_scenarios, n_sgen)``, ``True`` = disconnected:
         its power leaves the row's injection (lightsim2grid's ``set_contingency_sgens``).
         Whichever of it and :meth:`set_injections_from_elements` comes first; with per-bus
         :meth:`set_injections`, take it out of the arrays yourself."""
         self._set_more_trip("set_contingency_sgens", mask)
 
-    def set_contingency_storages(self, mask):
+    def set_contingency_storages(self, mask: ArrayLike) -> None:
         """Per-row storage unit mask ``(n_scenarios, n_storage)``: the unit leaves the row's
         injection and distributed slack; the last controller of a bus turns it PQ. A unit on
         a bus a control group holds, or one the physical checks look at with
@@ -845,7 +951,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         :meth:`get_batch_unsupported_reasons`."""
         self._set_more_trip("set_contingency_storages", mask)
 
-    def set_contingency_svcs(self, mask):
+    def set_contingency_svcs(self, mask: ArrayLike) -> None:
         """Per-row static var compensator mask ``(n_scenarios, n_svc)``: its fixed reactive
         injection and its b0 leave the row. One in voltage mode leaves its control group, one
         with a standby automaton its automaton's check and the VoltageMonitoring loop
@@ -853,7 +959,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         mode with ``compute_physical_violations``, is reported BATCH_UNSUPPORTED."""
         self._set_more_trip("set_contingency_svcs", mask)
 
-    def set_contingency_hvdcs(self, mask):
+    def set_contingency_hvdcs(self, mask: ArrayLike) -> None:
         """Per-row HVDC line mask ``(n_scenarios, n_hvdc)``: both converter stations leave the
         row. A line in AC emulation carries no flow any more, a station in a control group leaves
         it, and the bus a regulating station was the last to hold turns PQ. With
@@ -862,10 +968,11 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         self._set_more_trip("set_contingency_hvdcs", mask)
 
     # ------------------------------------------- per-row branch parameters (lightsim2grid PR #303)
-    def _element_ids(self, ids, container, kind):
+    def _element_ids(self, ids: Iterable[int | str], container: Iterable[_NamedElement],
+                     kind: str) -> NDArray[np.int32]:
         """Element ids (ints, or names) of one kind of element, as an int32 array."""
-        names = None
-        out = []
+        names: dict[str, int] | None = None
+        out: list[int] = []
         for el in list(ids):
             if isinstance(el, str):
                 if names is None:
@@ -878,20 +985,22 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         return np.asarray(out, dtype=np.int32)
 
     @staticmethod
-    def _branch_param_matrices(nb_ids, setter, **matrices):
+    def _branch_param_matrices(nb_ids: int, setter: str,
+                               **matrices: ArrayLike | None) -> dict[str, NDArray[Any]]:
         """The given matrices checked to shape (n_rows, nb_ids), the missing ones all NaN (the
         grid's value) of that shape; h1 / h2 complex, the others float."""
         given = {k: v for k, v in matrices.items() if v is not None}
         if nb_ids and not given:
             raise ValueError(f"{setter}: give at least one of {', '.join(matrices)}.")
-        n_rows = None
-        out = {}
+        n_rows: int | None = None
+        out: dict[str, NDArray[Any]] = {}
         for name, val in given.items():
             dtype = np.complex128 if name in ("h1", "h2") else np.float64
             arr = np.asarray(val, dtype=dtype)
             if arr.ndim != 2 or arr.shape[1] != nb_ids:
-                raise ValueError(f"{setter}: `{name}` should be a matrix of shape (n_scenarios, {nb_ids}): one row "
-                                 f"per scenario, one column per element named, got shape {arr.shape}.")
+                raise ValueError(f"{setter}: `{name}` should be a matrix of shape "
+                                 f"(n_scenarios, {nb_ids}): one row per scenario, one column per element "
+                                 f"named, got shape {arr.shape}.")
             if n_rows is None:
                 n_rows = arr.shape[0]
             elif arr.shape[0] != n_rows:
@@ -906,7 +1015,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
                     out[name] = np.full((n_rows, nb_ids), np.nan, dtype=np.float64)
         return out
 
-    def _require_branch_params(self, setter):
+    def _require_branch_params(self, setter: str) -> LSGrid:
+        """The grid, after checking the per-row branch parameters can be set."""
         if self._grid is None:
             raise RuntimeError(f"{setter}() needs a lightsim2grid grid; explicit-array (tuple) mode has no "
                                f"branch parameters to read.")
@@ -914,8 +1024,11 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             raise NotImplementedError(
                 f"{setter}() needs a lightsim2grid with per-row branch parameters (lightsim2grid PR #303); "
                 "this gpusim2grid was built against an older one (_gpusim2grid.have_ls2g_branch_params).")
+        return self._grid
 
-    def set_line_parameters(self, line_ids, r=None, x=None, h1=None, h2=None):
+    def set_line_parameters(self, line_ids: Iterable[int | str], r: ArrayLike | None = None,
+                            x: ArrayLike | None = None, h1: ArrayLike | None = None,
+                            h2: ArrayLike | None = None) -> None:
         """Per-scenario parameters of some powerlines: the values each row gives them.
 
         Mirrors lightsim2grid's ``ScenarioSweep.set_line_parameters`` (PR #303).
@@ -944,12 +1057,15 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         must be the injections'. Raises for an id out of range or named twice, a matrix of
         another shape, an infinite value or ``r`` and ``x`` both 0.
         """
-        self._require_branch_params("set_line_parameters")
-        ids = self._element_ids(line_ids, self._grid.get_lines(), "powerline")
+        grid = self._require_branch_params("set_line_parameters")
+        ids = self._element_ids(line_ids, grid.get_lines(), "powerline")
         mats = self._branch_param_matrices(ids.size, "set_line_parameters", r=r, x=x, h1=h1, h2=h2)
         self._set_branch_params("_line_params", (ids, mats) if ids.size else None)
 
-    def set_trafo_parameters(self, trafo_ids, r=None, x=None, h1=None, h2=None, ratio=None, shift_rad=None):
+    def set_trafo_parameters(self, trafo_ids: Iterable[int | str], r: ArrayLike | None = None,
+                             x: ArrayLike | None = None, h1: ArrayLike | None = None,
+                             h2: ArrayLike | None = None, ratio: ArrayLike | None = None,
+                             shift_rad: ArrayLike | None = None) -> None:
         """Per-scenario parameters of some transformers: :meth:`set_line_parameters` for the
         transformers, with their ratio and phase shift as well.
 
@@ -982,13 +1098,14 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         would move the tap from the grid's parameters. Also raises for a ratio that is not
         positive.
         """
-        self._require_branch_params("set_trafo_parameters")
-        ids = self._element_ids(trafo_ids, self._grid.get_trafos(), "transformer")
+        grid = self._require_branch_params("set_trafo_parameters")
+        ids = self._element_ids(trafo_ids, grid.get_trafos(), "transformer")
         mats = self._branch_param_matrices(ids.size, "set_trafo_parameters", r=r, x=x, h1=h1, h2=h2,
                                            ratio=ratio, shift_rad=shift_rad)
         self._set_branch_params("_trafo_params", (ids, mats) if ids.size else None)
 
-    def _set_branch_params(self, attr, value):
+    def _set_branch_params(self, attr: Literal["_line_params", "_trafo_params"],
+                           value: _BranchParams | None) -> None:
         """Register one kind's parameters and push both; a refused call leaves the previous
         registration (and the session) as they were."""
         previous = getattr(self, attr)
@@ -999,11 +1116,11 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             setattr(self, attr, previous)
             raise
 
-    def _push_branch_params(self):
+    def _push_branch_params(self) -> None:
         """Hand the session the blocks the rows' branch parameters stamp (lightsim2grid's own
         pi models, computed by the bridge), lines and transformers together."""
         lp, tp = self._line_params, self._trafo_params
-        n_rows = [m["r"].shape[0] for p in (lp, tp) if p is not None for m in (p[1],)]
+        n_rows: list[int] = [m["r"].shape[0] for p in (lp, tp) if p is not None for m in (p[1],)]
         if len(set(n_rows)) > 1:
             raise ValueError(f"set_line_parameters and set_trafo_parameters disagree on the number of "
                              f"scenarios ({n_rows[0]} and {n_rows[1]} rows).")
@@ -1012,10 +1129,10 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             raise ValueError(f"set_line_parameters / set_trafo_parameters: {n} rows, but the injections have "
                              f"{self._n_injection_rows} scenarios.")
 
-        def empty_real(k=0):
+        def empty_real(k: int = 0) -> NDArray[np.float64]:
             return np.zeros((n, k), dtype=np.float64)
 
-        def empty_cplx(k=0):
+        def empty_cplx(k: int = 0) -> NDArray[np.complex128]:
             return np.zeros((n, k), dtype=np.complex128)
 
         none_ids = np.zeros(0, dtype=np.int32)
@@ -1028,12 +1145,13 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             t_ids, tm = tp
             t_args = (t_ids, tm["r"], tm["x"], tm["h1"], tm["h2"], tm["ratio"], tm["shift_rad"])
         else:
-            t_args = (none_ids, empty_real(), empty_real(), empty_cplx(), empty_cplx(), empty_real(), empty_real())
+            t_args = (none_ids, empty_real(), empty_real(), empty_cplx(), empty_cplx(),
+                      empty_real(), empty_real())
         rows, branches, y = _cpp._branch_param_blocks(self._grid, *l_args, *t_args)
         self._inner._s.set_branch_param_blocks(rows, branches, y, n)
 
     # ------------------------------------------------ per-row slack weights (lightsim2grid PR #303)
-    def set_gen_slack_weights(self, gen_ids, weights):
+    def set_gen_slack_weights(self, gen_ids: Iterable[int | str], weights: ArrayLike) -> None:
         """Per-scenario distributed-slack weights of some generators: the share of the slack each
         row gives them.
 
@@ -1074,7 +1192,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         """
         self._set_slack_weights("gen", gen_ids, weights)
 
-    def set_storage_slack_weights(self, storage_ids, weights):
+    def set_storage_slack_weights(self, storage_ids: Iterable[int | str], weights: ArrayLike) -> None:
         """Per-scenario distributed-slack weights of some storage units: :meth:`set_gen_slack_weights`
         for the storage units (``LSGrid.add_storage_slackbus``). Mirrors lightsim2grid's
         ``ScenarioSweep.set_storage_slack_weights`` (PR #303).
@@ -1088,27 +1206,30 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         """
         self._set_slack_weights("sto", storage_ids, weights)
 
-    def _set_slack_weights(self, family, ids, weights):
+    def _set_slack_weights(self, family: Literal["gen", "sto"], ids: Iterable[int | str],
+                           weights: ArrayLike) -> None:
         setter = "set_gen_slack_weights" if family == "gen" else "set_storage_slack_weights"
         if self._grid is None:
             raise RuntimeError(f"{setter}() needs a lightsim2grid grid; explicit-array (tuple) mode has no "
                                f"generators or storage units to read.")
         if self.outer_loops and self.outer_loops_backend == OuterLoopsBackend.DEVICE:
             raise NotImplementedError(f"{setter}() with outer_loops_backend='device': the device model's "
-                                      "DistributedSlack loop shares with the grid's weights; use the host backend.")
+                                      "DistributedSlack loop shares with the grid's weights; use the "
+                                      "host backend.")
         container = self._grid.get_generators() if family == "gen" else self._grid.get_storages()
         kind = "generator" if family == "gen" else "storage unit"
-        ids = self._element_ids(ids, container, kind)
+        unit_ids = self._element_ids(ids, container, kind)
         w = np.asarray(weights, dtype=np.float64)
-        if ids.size == 0 and w.size == 0:
+        if unit_ids.size == 0 and w.size == 0:
             w = np.zeros((0, 0), dtype=np.float64)
-        elif w.ndim != 2 or w.shape[1] != ids.size:
-            raise ValueError(f"{setter}: `weights` should be a matrix of shape (n_scenarios, {ids.size}): one row "
-                             f"per scenario, one column per element named, got shape {w.shape}.")
-        if self._n_injection_rows is not None and ids.size and w.shape[0] != self._n_injection_rows:
+        elif w.ndim != 2 or w.shape[1] != unit_ids.size:
+            raise ValueError(f"{setter}: `weights` should be a matrix of shape "
+                             f"(n_scenarios, {unit_ids.size}): one row per scenario, one column per "
+                             f"element named, got shape {w.shape}.")
+        if self._n_injection_rows is not None and unit_ids.size and w.shape[0] != self._n_injection_rows:
             raise ValueError(f"{setter}: `weights` has {w.shape[0]} rows, but the injections have "
                              f"{self._n_injection_rows} scenarios.")
-        new = (ids, np.ascontiguousarray(w)) if ids.size else None
+        new: _SlackWeights | None = (unit_ids, np.ascontiguousarray(w)) if unit_ids.size else None
         gen = new if family == "gen" else self._gen_slack_w
         sto = new if family == "sto" else self._sto_slack_w
         # the units only a row's weight brings in: in the pre-pass's data and the active-power
@@ -1138,14 +1259,16 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
             self._push_slack_weights(*previous)
             raise
 
-    def _push_slack_weights(self, gen, sto):
+    def _push_slack_weights(self, gen: _SlackWeights | None, sto: _SlackWeights | None) -> None:
         """Hand the session both families' (ids, weights) (None: none)."""
-        empty = (np.zeros(0, dtype=np.int32), np.zeros((0, 0), dtype=np.float64))
+        empty: _SlackWeights = (np.zeros(0, dtype=np.int32), np.zeros((0, 0), dtype=np.float64))
         g_ids, g_w = gen if gen is not None else empty
         s_ids, s_w = sto if sto is not None else empty
         self._inner._s.set_slack_weight_rows(g_ids, g_w, s_ids, s_w)
 
-    def _row_weighted_unit_ids(self, weights=None):
+    def _row_weighted_unit_ids(
+            self, weights: tuple[_SlackWeights | None, _SlackWeights | None] | None = None,
+    ) -> tuple[list[int], list[int]]:
         """(generator ids, storage ids) the rows give slack weights of their own -- those of
         `weights` ((gen, sto), each (ids, weights) or None) when given, the ones set otherwise."""
         if weights is None:
@@ -1155,12 +1278,12 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         s = [] if sto is None else [int(i) for i in sto[0]]
         return g, s
 
-    def get_batch_unsupported_reasons(self):
+    def get_batch_unsupported_reasons(self) -> list[str]:
         """list[str], per row: why the batch left it out (``""``: it did not), after
         :meth:`compute`. Such a row has NaN voltages and a ``BATCH_UNSUPPORTED`` violation."""
         return self._inner.get_batch_unsupported_reasons()
 
-    def compute(self, batch_size=512):
+    def compute(self, batch_size: int = 512) -> CapsuleType:
         """Solve every scenario; return DLPack (n_scenarios, n_bus) complex.
 
         The capsule aliases live GPU memory; clone before the next ``compute()``
@@ -1184,19 +1307,19 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         self._last_residuals = self._inner.residuals
         return self._inner.v_results_dlpack()
 
-    def last_residuals(self):
+    def last_residuals(self) -> NDArray[Any]:
         """``‖F‖∞`` per scenario from the most recent :meth:`compute`."""
         if self._last_residuals is None:
             raise RuntimeError("Call compute() before last_residuals().")
         return self._last_residuals.to_numpy()
 
-    def get_disconnected(self):
+    def get_disconnected(self) -> NDArray[np.int32]:
         """Per-scenario disconnected flag: (n_scenarios,) int array, 1 == the
         topology change islanded the grid (scenario skipped/NaN), 0 == solved.
         Must be called after :meth:`compute`."""
         return self._inner.get_disconnected()
 
-    def compute_flows(self):
+    def compute_flows(self) -> None:
         """Compute branch currents (``or_amps`` / ``ex_amps``) after compute().
 
         Each scenario's own tripped branches are reported as exactly zero.
@@ -1204,7 +1327,8 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         self._inner.compute_flows()
 
     # ------------------------------------------------- compute_limit_violations
-    def _extract_limits_arrays(self):
+    def _extract_limits_arrays(self) -> tuple[NDArray[np.float64], NDArray[np.float64],
+                                              NDArray[np.float64], NDArray[np.float64], int]:
         """(bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines) off
         self._grid: bulk C++ extraction (bus arrays relabeled to AC-solver
         numbering) when the bridge is available, else the pure-Python
@@ -1231,13 +1355,13 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
                     if solver_id >= 0:
                         bus_vmin_kv[solver_id] = bus_vmin_model[grid_id]
                         bus_vmax_kv[solver_id] = bus_vmax_model[grid_id]
-            limit_a1_ka = np.array([l.limit_a1_ka for l in grid.get_lines()] +
+            limit_a1_ka = np.array([line.limit_a1_ka for line in grid.get_lines()] +
                                     [t.limit_a1_ka for t in grid.get_trafos()])
-            limit_a2_ka = np.array([l.limit_a2_ka for l in grid.get_lines()] +
+            limit_a2_ka = np.array([line.limit_a2_ka for line in grid.get_lines()] +
                                     [t.limit_a2_ka for t in grid.get_trafos()])
         return bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines
 
-    def set_limits_from_grid(self):
+    def set_limits_from_grid(self) -> None:
         """Extract bus voltage (kV) / branch current (kA) limits straight off
         the lightsim2grid grid and configure them via the underlying solver's
         ``set_limits()``.
@@ -1259,28 +1383,28 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         self._threshold_pushed = (1.0, self._limits_gen)
 
     @property
-    def compute_limit_violations(self):
+    def compute_limit_violations(self) -> bool:
         """bool: fused per-chunk voltage/current/divergence check (see
         set_limits_from_grid()). Default False. Takes effect on the next
         compute()."""
         return self._inner.compute_limit_violations
 
     @compute_limit_violations.setter
-    def compute_limit_violations(self, value):
+    def compute_limit_violations(self, value: bool) -> None:
         self._inner.compute_limit_violations = value
 
-    def get_violations(self):
+    def get_violations(self) -> list[list[LimitViolation]]:
         """list[list[LimitViolation]]: one entry per scenario (row order
         matches set_injections()/set_topology()'s input rows). Requires
         compute() with compute_limit_violations=True."""
         return self._restore_limits(self._inner.get_violations())
 
-    def get_violations_truncated(self):
+    def get_violations_truncated(self) -> BoolArray:
         """(n_scenarios,) bool ndarray: True where more than violation_capacity
         violations were found for that scenario (clamped)."""
         return self._inner.get_violations_truncated()
 
-    def get_violation_counts(self):
+    def get_violation_counts(self) -> dict[str, NDArray[np.int32]]:
         """dict of (n_scenarios,) int ndarrays with keys 'low_voltage',
         'high_voltage', 'current': the TRUE, uncapped count of violations of
         each type per scenario (-1 = not simulated). Unlike
@@ -1288,12 +1412,12 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         totals stay exact even when get_violations_truncated() is True."""
         return self._inner.get_violation_counts()
 
-    def converged(self, tol=None):
+    def converged(self, tol: float | None = None) -> BoolArray:
         """(n_scenarios,) bool ndarray: residual <= tol (defaults to violation_tol).
         Independent of compute_limit_violations -- requires compute()."""
         return self._inner.converged(tol)
 
-    def converged_n(self, tol=None):
+    def converged_n(self, tol: float | None = None) -> bool:
         """bool: whether the pre-scenario ('n') CPU base-case solve
         converged. Construction already validates this against tol_base
         (raising RuntimeError otherwise), so this always returns True --
@@ -1301,7 +1425,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         accepted for signature symmetry with converged() but unused."""
         return True
 
-    def get_violations_n(self):
+    def get_violations_n(self) -> list[LimitViolation]:
         """list[LimitViolation] for the pre-scenario ('n') case: a single
         voltage vector, not a batch, so this is pure Python/CPU (no GPU,
         no memory/transfer concern -- see
@@ -1311,20 +1435,24 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         returns []."""
         from ..contingency_analysis._limit_violations import compute_violations_n
 
-        grid = self._grid
-        bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines = \
-            self._extract_limits_arrays()
-        if np.all(np.isnan(bus_vmin_kv)) and np.all(np.isnan(bus_vmax_kv)):
+        # a grid is there: _extract_limits_arrays() raises without one
+        grid = cast("LSGrid", self._grid)
+        bus_vmin, bus_vmax, limit_a1, limit_a2, n_lines = self._extract_limits_arrays()
+        bus_vmin_kv: FloatArray | None = bus_vmin
+        bus_vmax_kv: FloatArray | None = bus_vmax
+        limit_a1_ka: FloatArray | None = limit_a1
+        limit_a2_ka: FloatArray | None = limit_a2
+        if np.all(np.isnan(bus_vmin)) and np.all(np.isnan(bus_vmax)):
             bus_vmin_kv = bus_vmax_kv = None
-        if np.all(np.isnan(limit_a1_ka)) and np.all(np.isnan(limit_a2_ka)):
+        if np.all(np.isnan(limit_a1)) and np.all(np.isnan(limit_a2)):
             limit_a1_ka = limit_a2_ka = None
 
         branch_args, _, _ = extract_branch_data(grid)
         branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva = branch_args
         V_n = grid.get_V_solver()
 
-        def compute_n(vmin: np.ndarray | None, vmax: np.ndarray | None,
-                      a1: np.ndarray | None, a2: np.ndarray | None) -> list:
+        def compute_n(vmin: FloatArray | None, vmax: FloatArray | None,
+                      a1: FloatArray | None, a2: FloatArray | None) -> list[LimitViolation]:
             return compute_violations_n(
                 V_n, bus_vn_kv, vmin, vmax,
                 branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
@@ -1336,42 +1464,42 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
 
     # ----------------------------------------------------------- pass-through
     @property
-    def or_amps(self):
+    def or_amps(self) -> _DeviceBuffer:
         return self._inner.or_amps
 
     @property
-    def ex_amps(self):
+    def ex_amps(self) -> _DeviceBuffer:
         return self._inner.ex_amps
 
     @property
-    def V_results(self):
+    def V_results(self) -> _DeviceBuffer:
         return self._inner.V_results
 
     @property
-    def strategy(self):
+    def strategy(self) -> str:
         return self._inner.strategy
 
     @strategy.setter
-    def strategy(self, value):
+    def strategy(self, value: StrategyLike | ContingencySolverType) -> None:
         self._inner.strategy = value
 
     @property
-    def nb_iter(self):
+    def nb_iter(self) -> int:
         """int: fixed NR iterations per scenario. Takes effect on the next
         compute() without rebuilding the batch driver."""
         return self._inner.nb_iter
 
     @nb_iter.setter
-    def nb_iter(self, value):
+    def nb_iter(self, value: int) -> None:
         self._inner.nb_iter = int(value)
 
     @property
-    def run_counter(self):
+    def run_counter(self) -> int:
         """int: number of compute() calls so far."""
         return self._inner.run_counter
 
     @property
-    def driver_build_counter(self):
+    def driver_build_counter(self) -> int:
         """int: number of cold batch-driver builds (allocation + cuDSS
         ANALYSIS). compute() reuses the driver whenever n_scenarios and the
         settings are unchanged: only the injections (and, when the topology
@@ -1380,17 +1508,17 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         return self._inner.driver_build_counter
 
     @property
-    def source_build_counter(self):
+    def source_build_counter(self) -> int:
         """int: number of batch-source builds (cold + topology changes)."""
         return self._inner.source_build_counter
 
     @property
-    def active_to_orig(self):
+    def active_to_orig(self) -> NDArray[np.int64]:
         """(n_active,) int64: original row index of each solved batch slot."""
         return self._inner.get_active_to_orig()
 
     @property
-    def reordering_alg(self):
+    def reordering_alg(self) -> str | ReorderingAlg:
         """cuDSS CUDSS_CONFIG_REORDERING_ALG choice (str). Takes effect on the
         next compute(), which rebuilds the batch driver (a new cuDSS ANALYSIS)
         when it changed. One of 'default' (default), 'amd',
@@ -1400,11 +1528,11 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         return self._inner.reordering_alg
 
     @reordering_alg.setter
-    def reordering_alg(self, value):
+    def reordering_alg(self, value: ReorderingAlgorithmLike | ReorderingAlg) -> None:
         self._inner.reordering_alg = value
 
     @property
-    def matching_alg(self):
+    def matching_alg(self) -> str | MatchingAlg:
         """cuDSS CUDSS_CONFIG_MATCHING_ALG choice (str). Takes effect on the
         next compute(), which rebuilds the batch driver when it changed.
         'none' (default) is the only value cuDSS accepts in this class's
@@ -1413,48 +1541,48 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         return self._inner.matching_alg
 
     @matching_alg.setter
-    def matching_alg(self, value):
+    def matching_alg(self, value: MatchingAlgorithmLike | MatchingAlg) -> None:
         self._inner.matching_alg = value
 
     @property
-    def pivot_epsilon_alg(self):
+    def pivot_epsilon_alg(self) -> str | PivotEpsilonAlg:
         """cuDSS CUDSS_CONFIG_PIVOT_EPSILON_ALG choice (str). Takes effect on
         the next compute(), which rebuilds the batch driver when it changed.
         One of 'default' (default), 'scaled', 'static'."""
         return self._inner.pivot_epsilon_alg
 
     @pivot_epsilon_alg.setter
-    def pivot_epsilon_alg(self, value):
+    def pivot_epsilon_alg(self, value: PivotEpsilonAlgorithmLike | PivotEpsilonAlg) -> None:
         self._inner.pivot_epsilon_alg = value
 
     @property
-    def ir_n_steps(self):
+    def ir_n_steps(self) -> int:
         """int: cuDSS ``CUDSS_CONFIG_IR_N_STEPS``, iterative refinement steps per
         batch solve (0 = none). Takes effect on the next :meth:`compute`."""
         return self._inner.ir_n_steps
 
     @ir_n_steps.setter
-    def ir_n_steps(self, value):
+    def ir_n_steps(self, value: IntLike) -> None:
         self._inner.ir_n_steps = value
 
     @property
-    def timings(self):
+    def timings(self) -> BatchTimings:
         return self._inner.timings
 
     @property
-    def n_scenarios(self):
+    def n_scenarios(self) -> int:
         return self._inner.n_scenarios
 
     @property
-    def n_branches(self):
+    def n_branches(self) -> int:
         return self._inner.n_branches
 
     @property
-    def n_bus(self):
+    def n_bus(self) -> int:
         return self._inner.n_bus
 
     @property
-    def n_loads(self):
+    def n_loads(self) -> int:
         """Column count :meth:`set_injections_from_elements` expects for load_p/q."""
         if self._elements is None:
             raise RuntimeError(
@@ -1462,7 +1590,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         return self._elements.n_load
 
     @property
-    def n_gens(self):
+    def n_gens(self) -> int:
         """Column count :meth:`set_injections_from_elements` expects for gen_p."""
         if self._elements is None:
             raise RuntimeError(
@@ -1471,12 +1599,13 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         return self._elements.n_gen
 
     @property
-    def solver(self):
+    def solver(self) -> _ScenarioSweepSolver:
         """The underlying :class:`_ScenarioSweepSolver` (escape hatch)."""
         return self._inner
 
     # --------------------------------------------------------------- factory
     @classmethod
-    def from_pandapower(cls, net, solver_type="KLU", **kwargs):
+    def from_pandapower(cls, net: pandapowerNet, solver_type: str = "KLU",
+                        **kwargs: Any) -> ScenarioSweepGPU:
         grid = grid_from_pandapower(net, solver_type=solver_type)
         return cls(grid, **kwargs)

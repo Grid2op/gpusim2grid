@@ -30,15 +30,23 @@ Run:
     python examples/limit_violations.py            # default: case14
     python examples/limit_violations.py case118     # any pandapower case
 """
+from __future__ import annotations
+
 import sys
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from _common import load_case
 from gpusim2grid import ContingencyAnalysisGPU
 
+from _common import load_case
 
-def _configure_illustrative_limits(grid, ca_baseline, n_ctg, n_lines, n_trafos):
+if TYPE_CHECKING:
+    from gpusim2grid._typing import LSGrid
+
+
+def _configure_illustrative_limits(grid: LSGrid, ca_baseline: ContingencyAnalysisGPU, n_ctg: int,
+                                   n_lines: int, n_trafos: int) -> None:
     """Set a simple operating envelope on the grid:
       - bus voltage within +/-6% / -6% of nominal (a common operational band)
       - branch thermal limits at 80% of the worst loading observed across the
@@ -49,7 +57,6 @@ def _configure_illustrative_limits(grid, ca_baseline, n_ctg, n_lines, n_trafos):
     vn_kv = grid.get_bus_vn_kv()
     grid.set_bus_voltage_limits(0.94 * vn_kv, 1.06 * vn_kv)
 
-    n_bus = ca_baseline.n_bus
     ca_baseline.compute_flows()
     or_amps = ca_baseline.or_amps.to_numpy().reshape(n_ctg, n_lines + n_trafos)
     ex_amps = ca_baseline.ex_amps.to_numpy().reshape(n_ctg, n_lines + n_trafos)
@@ -62,7 +69,7 @@ def _configure_illustrative_limits(grid, ca_baseline, n_ctg, n_lines, n_trafos):
     grid.set_trafo_current_limit_side2(limit_ka[n_lines:])
 
 
-def main(case="case14"):
+def main(case: str = "case14") -> None:
     print(f"Loading {case} and solving the base case on the CPU ...")
     d = load_case(case)
     grid = d["grid"]

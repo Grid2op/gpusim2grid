@@ -9,15 +9,15 @@ by value). Every row is checked against lightsim2grid's one-off solve with the s
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
-
-from _topo_helpers import (
-    ElementRef,
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.nonnull import nn
+from tests.python.helpers.topo import (
     Strategy,
     assert_row_matches,
     batch_V_global,
@@ -29,44 +29,19 @@ from _topo_helpers import (
     oracle,
     with_current_limits,
 )
-from conftest import requires_gpu
+from tests.python.helpers.topo_bus_moves import _branch_ends, _move
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
+    from pandapower.auxiliary import pandapowerNet
 
     from gpusim2grid import ContingencyAnalysisGPU
     from gpusim2grid.actions import Action
-
 
 pytestmark = [requires_gpu, pytest.mark.skipif(not have_ls2g_bridge, reason="needs the lightsim2grid bridge")]
 
 BATCH: int = 8
 SUB: int = 3  # case14 bus 4 (0-based 3): 2 lines, 2 transformers, 1 load
-
-
-def _branch_ends(grid: LSGrid, sub: int) -> list[ElementRef]:
-    """[(kind, element id)] of the branch ends standing on substation ``sub`` (base bus)."""
-    ends: list[ElementRef] = []
-    for el in grid.get_lines():
-        if el.bus1_id == sub:
-            ends.append(("line_bus1", el.id))
-        if el.bus2_id == sub:
-            ends.append(("line_bus2", el.id))
-    for t in grid.get_trafos():
-        if t.bus1_id == sub:
-            ends.append(("trafo_bus1", t.id))
-        if t.bus2_id == sub:
-            ends.append(("trafo_bus2", t.id))
-    return ends
-
-
-def _move(grid: LSGrid, sub: int, elements: list[ElementRef]) -> Action:
-    from gpusim2grid.actions import Action
-
-    kw: dict[str, dict[int, int]] = {}
-    for kind, el in elements:
-        kw.setdefault(kind, {})[int(el)] = bus2(grid, sub)
-    return Action(**kw)
 
 
 def _split_sub3(grid: LSGrid) -> Action:
@@ -233,14 +208,13 @@ def test_flows_of_moved_branches(settings: dict[str, Any], solver_atol: float):
     ca.add_strategies([(0, [0])])
     ca.compute(batch_size=BATCH)
     ca.compute_flows()
-    nb = ca.n_branches
+    nb = nn(ca.n_branches)
     n_lines = len(grid.get_lines())
     or_ka = ca.or_amps.to_numpy().reshape(2, nb)[1] * 1e-3  # A -> kA, as lightsim2grid's results
     ex_ka = ca.ex_amps.to_numpy().reshape(2, nb)[1] * 1e-3
     _, ref = oracle(grid, action=a)
     np.testing.assert_allclose(or_ka[:n_lines], ref.get_line_res1()[3], atol=10 * solver_atol, rtol=0)
     np.testing.assert_allclose(ex_ka[:n_lines], ref.get_line_res2()[3], atol=10 * solver_atol, rtol=0)
-
 
 
 @pytest.mark.parametrize("settings", ca_settings())
@@ -320,7 +294,6 @@ def test_generator_moves_lightsim2grid_refuses_are_unsupported():
     assert "slack" in reasons[1], reasons
 
 
-
 @pytest.mark.parametrize("settings", ca_settings())
 def test_closed_end_of_a_half_open_branch_moves(settings: dict[str, Any], solver_atol: float):
     """A line open at one end in the base case: its closed end moves to bus 2 of its substation
@@ -342,7 +315,7 @@ def test_closed_end_of_a_half_open_branch_moves(settings: dict[str, Any], solver
     V_ref, ref = oracle(grid, action=a)
     assert_row_matches(V[1], V_ref, solver_atol)
     ca.compute_flows()
-    or_ka = ca.or_amps.to_numpy().reshape(2, ca.n_branches)[1] * 1e-3
+    or_ka = ca.or_amps.to_numpy().reshape(2, nn(ca.n_branches))[1] * 1e-3
     np.testing.assert_allclose(or_ka[line], ref.get_line_res1()[3][line], atol=10 * solver_atol, rtol=0)
 
 
@@ -352,9 +325,9 @@ def _case14_with_group() -> LSGrid:
     import pandapower as pp
     import pandapower.networks as pn
 
-    from _topo_helpers import _two_busbars
+    from tests.python.helpers.topo import _two_busbars
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     first = net.gen.index[net.gen.bus == 1][0]
     pp.create_gen(net, bus=1, p_mw=10.0, vm_pu=float(net.gen.vm_pu[first]), min_q_mvar=-50.0, max_q_mvar=50.0)
     return _two_busbars(net)
@@ -450,7 +423,7 @@ def _case14_second_regulator(kind: str) -> LSGrid:
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     if kind == "storage":
         pp.create_storage(net, bus=BUS_B5, p_mw=0.0, max_e_mwh=10.0, q_mvar=0.0)
     n_sub: int = len(net.bus)
@@ -557,10 +530,11 @@ def test_branch_opened_at_one_end_and_moved_at_the_other(
     assert not ref.get_lines()[LINE_2_3].connected1 and ref.get_lines()[LINE_2_3].bus2_id == bus2(grid, SUB)
     assert_row_matches(V[1], V_ref, solver_atol)
     ca.compute_flows()
-    or_ka = ca.or_amps.to_numpy().reshape(2, ca.n_branches)[1] * 1e-3
-    ex_ka = ca.ex_amps.to_numpy().reshape(2, ca.n_branches)[1] * 1e-3
+    or_ka = ca.or_amps.to_numpy().reshape(2, nn(ca.n_branches))[1] * 1e-3
+    ex_ka = ca.ex_amps.to_numpy().reshape(2, nn(ca.n_branches))[1] * 1e-3
     assert or_ka[LINE_2_3] == 0.0
-    np.testing.assert_allclose(ex_ka[LINE_2_3], ref.get_line_res2()[3][LINE_2_3], atol=10 * solver_atol, rtol=0)
+    np.testing.assert_allclose(ex_ka[LINE_2_3], ref.get_line_res2()[3][LINE_2_3], atol=10 * solver_atol,
+                               rtol=0)
 
 
 def test_branch_end_opened_and_moved_by_two_actions_is_unsupported():
@@ -571,7 +545,8 @@ def test_branch_end_opened_and_moved_by_two_actions_is_unsupported():
     grid = case14()
     split = _split_sub3(grid)
     moved = Action(line_bus2={LINE_2_3: bus2(grid, SUB)})
-    ca, _ = _run(grid, {}, [[]], [Action.combine([split, moved]), Action(line_bus2={LINE_2_3: -1})], [(0, [0, 1])])
+    ca, _ = _run(grid, {}, [[]], [Action.combine([split, moved]), Action(line_bus2={LINE_2_3: -1})],
+                 [(0, [0, 1])])
     assert "line_bus2[5]" in ca.get_batch_unsupported_reasons()[1]
 
 
@@ -636,7 +611,8 @@ def test_current_counts_of_moved_branches_past_the_capacity(settings: dict[str, 
     assert ca.get_violations_truncated()[1]
     # the most severe two of lightsim2grid's
     sev = np.sort(np.concatenate([i1 / lim1, i2 / lim2]) - 1.0)[::-1]
-    np.testing.assert_allclose(sorted((v.value / v.limit - 1.0 for v in currents), reverse=True), sev[:2], rtol=1e-6)
+    np.testing.assert_allclose(sorted((v.value / v.limit - 1.0 for v in currents), reverse=True), sev[:2],
+                               rtol=1e-6)
 
 
 def _case14_two_shunts() -> LSGrid:
@@ -645,9 +621,9 @@ def _case14_two_shunts() -> LSGrid:
     import pandapower as pp
     import pandapower.networks as pn
 
-    from _topo_helpers import _two_busbars
+    from tests.python.helpers.topo import _two_busbars
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     pp.create_shunt(net, bus=4, q_mvar=-6.0, p_mw=1.5)
     return _two_busbars(net)
 

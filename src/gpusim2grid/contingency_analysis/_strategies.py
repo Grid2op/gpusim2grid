@@ -22,18 +22,20 @@ import copy
 import dataclasses
 import enum
 import gc
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, TypeVar
+from collections.abc import Callable, Collection, Generator, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import numpy as np
 
 from ..actions import DISCONNECTED, Action, ElementRef, current_buses
 
 if TYPE_CHECKING:
-    from lightsim2grid.lightsim2grid_cpp import LSGrid
+    from lightsim2grid.lightsim2grid_cpp import LineInfo, LSGrid, TrafoContainer, TrafoInfo
+
+    from .._typing import BoolArray, IntArray, NDArray
 
 
-class StrategyCondition(str, enum.Enum):
+class StrategyCondition(str, enum.Enum):  # noqa: UP042  # enum.StrEnum is 3.11+, the package supports 3.10
     """When a contingency's strategies run (pypowsybl's operator strategy conditions), checked
     on the device as the contingency finishes."""
 
@@ -49,7 +51,7 @@ class StrategyCondition(str, enum.Enum):
         return 0 if self is StrategyCondition.TRUE else 1
 
 
-class ResultRows(str, enum.Enum):
+class ResultRows(str, enum.Enum):  # noqa: UP042  # enum.StrEnum is 3.11+, the package supports 3.10
     """Which rows a result query covers (``ContingencyAnalysisGPU.get_violations`` ...); an
     array of row indices picks single rows."""
 
@@ -60,14 +62,22 @@ class ResultRows(str, enum.Enum):
     #: the strategy rows
     STRATEGIES = "STRATEGIES"
 
+
+#: a StrategyCondition, or its string
+StrategyConditionLike = StrategyCondition | Literal["TRUE", "ANY_VIOLATION"]
+#: a ResultRows, or its string
+ResultRowsLike = ResultRows | Literal["ALL", "CONTINGENCIES", "STRATEGIES"]
+
 __all__ = [
     "BranchY",
     "CompiledAction",
     "RowBranch",
     "RowMap",
     "ResultRows",
+    "ResultRowsLike",
     "Strategy",
     "StrategyCondition",
+    "StrategyConditionLike",
     "StrategyRow",
     "TrafoScratch",
     "compile_action",
@@ -105,16 +115,16 @@ class CompiledAction:
 
     trips: CtgElements
     placed: frozenset[ElementRef]
-    branch_y: dict[int, BranchY] = dataclasses.field(default_factory=dict)
-    base_y: dict[int, BranchY] = dataclasses.field(default_factory=dict)
+    branch_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
+    base_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
     #: element ends it moves to another bus: {end: global bus} (step B.2)
-    moves: dict[ElementRef, int] = dataclasses.field(default_factory=dict)
+    moves: dict[ElementRef, int] = dataclasses.field(default_factory=dict[ElementRef, int])
     #: the injection (pu, generator convention) of every load / static generator it moves
-    injection: dict[ElementRef, complex] = dataclasses.field(default_factory=dict)
+    injection: dict[ElementRef, complex] = dataclasses.field(default_factory=dict[ElementRef, complex])
     #: the Ybus diagonal admittance (pu) of every shunt it moves
-    shunt_y: dict[int, complex] = dataclasses.field(default_factory=dict)
+    shunt_y: dict[int, complex] = dataclasses.field(default_factory=dict[int, complex])
     #: the voltage set-point (pu) of every voltage-regulating generator it moves
-    gen_vm: dict[int, float] = dataclasses.field(default_factory=dict)
+    gen_vm: dict[int, float] = dataclasses.field(default_factory=dict[int, float])
     unsupported: str = ""
 
 
@@ -133,7 +143,7 @@ class TrafoScratch:
         self._copy: LSGrid | None = None
         self._changed: set[int] = set()
 
-    def trafos_after(self, action: Action) -> Any:
+    def trafos_after(self, action: Action) -> TrafoContainer:
         """The copy's transformers once ``action``'s ratios and shifts are applied (the others
         at the grid's values)."""
         if self._copy is None:
@@ -264,7 +274,7 @@ def _shunt_admittance(grid: LSGrid, shunt: int) -> complex:
 
 
 @contextlib.contextmanager
-def gc_paused() -> Iterator[None]:
+def gc_paused() -> Generator[None, None, None]:
     """Python's cyclic garbage collector off for the block (back as it was after it). Building a
     batch's rows allocates millions of small objects that all stay alive until the session takes
     them: every collection pass would walk them again (a fifth of the setup of 36k strategy rows)."""
@@ -277,7 +287,7 @@ def gc_paused() -> Iterator[None]:
             gc.enable()
 
 
-def _y(branch: Any) -> BranchY:
+def _y(branch: LineInfo | TrafoInfo) -> BranchY:
     return (
         complex(branch.yac_eff_11),
         complex(branch.yac_eff_12),
@@ -286,8 +296,8 @@ def _y(branch: Any) -> BranchY:
     )
 
 
-def _ctg_ends(ctg: CtgElements, n_lines: int) -> set[ElementRef]:
-    """The element ends a contingency row takes out."""
+def _ctg_ends(ctg: Sequence[Collection[int]], n_lines: int) -> set[ElementRef]:
+    """The element ends a contingency row takes out (``ctg``: the ten contingency lists)."""
     out: set[ElementRef] = set()
 
     def branch_ends(b: int, sides: tuple[str, ...]) -> None:
@@ -332,8 +342,8 @@ def plan_union(
     compiled: Sequence[CompiledAction],
     combos: Iterable[tuple[int, ...]],
     n_lines: int,
-    branch_from: np.ndarray,
-    branch_to: np.ndarray,
+    branch_from: IntArray,
+    branch_to: IntArray,
 ) -> UnionPlan:
     """Spare buses (moved-to buses no base solver bus is) and the union entries of every action
     combination a strategy uses (the moved stamps of each branch, a moved injection's diagonal).
@@ -383,7 +393,11 @@ def plan_union(
 
 
 def _moved_branch_ends(
-    moves: dict[ElementRef, int], n_lines: int, branch_from: np.ndarray, branch_to: np.ndarray, solver: Any
+    moves: dict[ElementRef, int],
+    n_lines: int,
+    branch_from: IntArray,
+    branch_to: IntArray,
+    solver: Callable[[int], int],
 ) -> dict[int, tuple[int, int]]:
     """{branch: (new from, new to)} in solver numbering for every branch an end of which moves."""
     out: dict[int, tuple[int, int]] = {}
@@ -403,21 +417,22 @@ class TopologyContext:
 
     plan: UnionPlan
     n_lines: int
-    branch_from: np.ndarray
-    branch_to: np.ndarray
+    branch_from: IntArray
+    branch_to: IntArray
     branch_y: list[BranchY]
-    occupancy: np.ndarray
-    me_to_solver: np.ndarray
+    occupancy: IntArray
+    me_to_solver: IntArray
     current: dict[ElementRef, int]
     #: solver bus -> the machines holding its voltage in the base case (see _regulators)
-    regulators: dict[int, frozenset[ElementRef]] = dataclasses.field(default_factory=dict)
+    regulators: dict[int, frozenset[ElementRef]] = dataclasses.field(
+        default_factory=dict[int, frozenset[ElementRef]])
 
     def solver(self, g: int) -> int:
         return self.plan.solver_of_global[g] if g in self.plan.solver_of_global else int(self.me_to_solver[g])
 
 
 def topology_context(
-    grid: LSGrid, plan: UnionPlan, n_lines: int, branch_from: np.ndarray, branch_to: np.ndarray
+    grid: LSGrid, plan: UnionPlan, n_lines: int, branch_from: IntArray, branch_to: IntArray
 ) -> TopologyContext:
     """The context of a run's rows (``plan``: its union, set on the session)."""
     me_to_solver = np.asarray(grid.id_me_to_ac_solver(), dtype=np.int64)
@@ -431,7 +446,7 @@ def topology_context(
                            _regulators(grid, me_to_solver))
 
 
-def _regulators(grid: LSGrid, me_to_solver: np.ndarray) -> dict[int, frozenset[ElementRef]]:
+def _regulators(grid: LSGrid, me_to_solver: IntArray) -> dict[int, frozenset[ElementRef]]:
     """Solver bus -> every machine holding its voltage in the base case, keyed on the bus it
     REGULATES (a remote regulator holds its regulated bus, not its own): the voltage-regulating
     generators (not treated as off), storage units and VSC converter stations, and the SVCs in
@@ -469,33 +484,33 @@ class StrategyRow:
     ``branch_y`` (the new admittance of the branches it changes, for its flows)."""
 
     elements: CtgElements | None
-    triplets: list[Triplet] = dataclasses.field(default_factory=list)
-    branch_y: dict[int, BranchY] = dataclasses.field(default_factory=dict)
+    triplets: list[Triplet] = dataclasses.field(default_factory=list[Triplet])
+    branch_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
     reason: str = ""
     #: BASE buses its moves leave with no element: always masked (a spare bus the row does not
     #: use is masked by the session itself, so it is never listed here)
-    empty_buses: list[int] = dataclasses.field(default_factory=list)
+    empty_buses: list[int] = dataclasses.field(default_factory=list[int])
     #: (bus, dS pu) added to the row's Sbus (moved injections)
-    sbus: list[tuple[int, complex]] = dataclasses.field(default_factory=list)
+    sbus: list[tuple[int, complex]] = dataclasses.field(default_factory=list[tuple[int, complex]])
     #: the new (from, to) solver buses of the branches its moves move (for their flows)
-    branch_ends: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    branch_ends: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict[int, tuple[int, int]])
     #: the admittance of the moved branches whose block is not the base one (opened at one end
     #: by the row, their other end moved: Kron-reduced onto it), for their flows
-    branch_ends_y: dict[int, BranchY] = dataclasses.field(default_factory=dict)
+    branch_ends_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
     #: base PV buses its moved generators leave without a regulator (PQ on this row)
-    pv_release: list[int] = dataclasses.field(default_factory=list)
+    pv_release: list[int] = dataclasses.field(default_factory=list[int])
     #: (bus, |V| pu) its moved generators hold PV
-    pv_set: list[tuple[int, float]] = dataclasses.field(default_factory=list)
+    pv_set: list[tuple[int, float]] = dataclasses.field(default_factory=list[tuple[int, float]])
     #: (generator, solver bus) of every generator it moves (the outer loops see it there)
-    gen_bus: list[tuple[int, int]] = dataclasses.field(default_factory=list)
+    gen_bus: list[tuple[int, int]] = dataclasses.field(default_factory=list[tuple[int, int]])
 
 
 def strategy_row(
     ctg: CtgElements,
     actions: Sequence[CompiledAction],
     n_lines: int,
-    branch_from: np.ndarray,
-    branch_to: np.ndarray,
+    branch_from: IntArray,
+    branch_to: IntArray,
     topo: TopologyContext | None = None,
 ) -> StrategyRow:
     """The session row of a strategy: its contingency's elements and its actions' trips, and the
@@ -537,7 +552,7 @@ def strategy_row(
     triplets: list[Triplet] = []
     for b, y in branch_y.items():
         f, t = int(branch_from[b]), int(branch_to[b])
-        for (i, j), y0, y1 in zip(((f, f), (f, t), (t, f), (t, t)), base_y[b], y):
+        for (i, j), y0, y1 in zip(((f, f), (f, t), (t, f), (t, t)), base_y[b], y, strict=False):
             if i >= 0 and j >= 0:
                 d = y0 - y1  # subtracted from the row's Ybus: base - new
                 triplets.append((i, j, d.real, d.imag))
@@ -559,7 +574,7 @@ def strategy_row(
         return StrategyRow(tuple(sorted(x) for x in lists), triplets, branch_y)
     if topo is None:
         return StrategyRow(None, reason="bus moves need the union pattern of the batch")
-    occupancy: np.ndarray = topo.occupancy.copy()
+    occupancy: IntArray = topo.occupancy.copy()
     sbus: list[tuple[int, complex]] = []
     moved = _moved_branch_ends(moves, topo.n_lines, topo.branch_from, topo.branch_to, topo.solver)
     branch_ends: dict[int, tuple[int, int]] = {}
@@ -579,7 +594,8 @@ def strategy_row(
             # one of the row's opened ones (flows, the outer loops' view).
             kind, el = ("line", b) if b < topo.n_lines else ("trafo", b - topo.n_lines)
             if (f"{kind}_bus{open_side}", el) in moves:
-                return StrategyRow(None, reason=f"{kind}_bus{open_side}[{el}] is both opened and moved by its actions")
+                return StrategyRow(
+                    None, reason=f"{kind}_bus{open_side}[{el}] is both opened and moved by its actions")
             y = topo.branch_y[b]
             y_oo, y_ok, y_ko, y_kk = (y[0], y[1], y[2], y[3]) if open_side == 1 else (y[3], y[2], y[1], y[0])
             if f < 0 or t < 0 or y_oo == 0:
@@ -599,10 +615,10 @@ def strategy_row(
         # effective one, Kron-reduced onto the closed end, (y, 0, 0, 0) -- only that end moves
         # (placing the open one is a reconnection, refused by compile_action)
         y = topo.branch_y[b]
-        for (i, j), yv in zip(((f, f), (f, t), (t, f), (t, t)), y):
+        for (i, j), yv in zip(((f, f), (f, t), (t, f), (t, t)), y, strict=False):
             if i >= 0 and j >= 0:
                 triplets.append((i, j, yv.real, yv.imag))  # subtracted: out of the old ends
-        for (i, j), yv in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y):
+        for (i, j), yv in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y, strict=False):
             if i >= 0 and j >= 0:
                 triplets.append((i, j, -yv.real, -yv.imag))  # added at the new ones
         for old, new in ((f, f2), (t, t2)):
@@ -680,31 +696,31 @@ class RowMap:
     strategy whose contingency failed the condition did not; None: every one)."""
 
     n_out: int
-    session_rows: np.ndarray
+    session_rows: IntArray
     reasons: list[str]
-    released: np.ndarray | None = None
+    released: BoolArray | None = None
 
-    def session_pos(self, rows: np.ndarray) -> np.ndarray:
+    def session_pos(self, rows: IntArray) -> IntArray:
         """Per caller row, its position among the session rows; -1 for a row that did not run."""
-        out: np.ndarray = np.full(self.n_out, -1, dtype=np.int64)
+        out: IntArray = np.full(self.n_out, -1, dtype=np.int64)
         pos, run = self._run_rows()
         out[run] = pos
         return out[np.asarray(rows, dtype=np.int64)]
 
-    def _run_rows(self) -> tuple[np.ndarray, np.ndarray]:
+    def _run_rows(self) -> tuple[IntArray, IntArray]:
         """(the session positions that ran, their caller rows)."""
         if self.released is None:
             return np.arange(len(self.session_rows)), self.session_rows
-        pos: np.ndarray = np.flatnonzero(self.released)
+        pos: IntArray = np.flatnonzero(self.released)
         return pos, self.session_rows[pos]
 
     @property
-    def ran(self) -> np.ndarray:
+    def ran(self) -> BoolArray:
         out = np.zeros(self.n_out, dtype=bool)
         out[self._run_rows()[1]] = True
         return out
 
-    def expand(self, values: np.ndarray, fill: Any) -> np.ndarray:
+    def expand(self, values: NDArray[Any], fill: Any) -> NDArray[Any]:
         """``values`` (one per session row) on the caller's rows that ran, ``fill`` elsewhere."""
         values = np.asarray(values)
         out = np.full((self.n_out,) + values.shape[1:], fill, dtype=values.dtype)
@@ -714,6 +730,6 @@ class RowMap:
 
     def expand_list(self, values: Sequence[T], fill: Callable[[], T]) -> list[T]:
         out: list[T] = [fill() for _ in range(self.n_out)]
-        for i, r in zip(*self._run_rows()):
+        for i, r in zip(*self._run_rows(), strict=False):
             out[int(r)] = values[int(i)]
         return out

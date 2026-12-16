@@ -12,14 +12,18 @@ Usage (from gpusim2grid/benchmarks/):
     python run_benchmark_sweep.py --nb_iter 4 --output results.csv
 """
 
+from __future__ import annotations
+
 import argparse
 import csv
 import re
 import subprocess
 import sys
-from pathlib import Path
 import time
+from pathlib import Path
+
 import gpusim2grid
+
 from _aux_sweep import DO_SLEEP_BETWEEN
 
 # ---------------------------------------------------------------------------
@@ -51,7 +55,8 @@ RE_FP = re.compile(r"\((fp(?:32|64))\)")
 RE_PER_CTG = re.compile(r"Per contingency\s+:\s+(\d+\.?\d+) ms/ctg")
 # Real end-to-end section: Total real time + Per contingency
 RE_REAL_E2E = re.compile(
-    r"Real end-to-end totals.*?Total real time\s+:\s+(\d+\.?\d+) ms.*?Per contingency\s+:\s+(\d+\.?\d+) ms/ctg",
+    r"Real end-to-end totals.*?Total real time\s+:\s+(\d+\.?\d+) ms.*?"
+    r"Per contingency\s+:\s+(\d+\.?\d+) ms/ctg",
     re.DOTALL,
 )
 # "GPU used: NVIDIA GeForce GTX 1660 Ti with Max-Q Design"
@@ -122,7 +127,8 @@ def parse_output(stdout: str, nb_iter: int, batch_size: int, grid_name: str) -> 
     }
 
 
-def run_one(grid_name: str, batch_size: int, nb_iter: int, nb_max_cont_cpu: int, nb_max_cont_gpu: int, benchmarks_dir: Path) -> dict | None:
+def run_one(grid_name: str, batch_size: int, nb_iter: int, nb_max_cont_cpu: int, nb_max_cont_gpu: int,
+            benchmarks_dir: Path) -> dict | None:
     """Spawn one benchmark subprocess and return parsed metrics (or None on failure)."""
     cmd = [
         sys.executable,
@@ -152,7 +158,7 @@ def run_one(grid_name: str, batch_size: int, nb_iter: int, nb_max_cont_cpu: int,
 
     row = parse_output(result.stdout, nb_iter=nb_iter, batch_size=batch_size, grid_name=grid_name)
     if row is None:
-        print(f"    [PARSE ERROR] could not extract metrics from stdout")
+        print("    [PARSE ERROR] could not extract metrics from stdout")
         print("    stdout tail:")
         for line in result.stdout.strip().splitlines()[-10:]:
             print(f"      {line}")
@@ -199,16 +205,21 @@ def extend_batch_sizes_for_gpu(base_sizes: list[int]) -> list[int]:
     return sizes
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Sweep runner for contingency analysis benchmark")
-    parser.add_argument("--nb_iters", nargs="+", type=int, default=NB_ITERS, help="NR iteration counts to sweep (default: 2 3 4 5 6)")
-    parser.add_argument("--output", default="sweep_results.csv", help="Output CSV file (default: sweep_results.csv)")
+    parser.add_argument("--nb_iters", nargs="+", type=int, default=NB_ITERS,
+                        help="NR iteration counts to sweep (default: 2 3 4 5 6)")
+    parser.add_argument("--output", default="sweep_results.csv",
+                        help="Output CSV file (default: sweep_results.csv)")
     parser.add_argument("--grids", nargs="+", default=GRIDS, help="Grid names to sweep")
-    parser.add_argument("--batch_sizes", nargs="+", type=int, default=BATCH_SIZES, help="Batch sizes to sweep")
+    parser.add_argument("--batch_sizes", nargs="+", type=int, default=BATCH_SIZES,
+                        help="Batch sizes to sweep")
     parser.add_argument("--nb_max_cont_cpu", type=int, default=MAX_CONT_CPU,
-                        help=f"maximm number of contingencies to simulate on the CPU (default {MAX_CONT_CPU})")
+                        help="maximm number of contingencies to simulate on the CPU "
+                             f"(default {MAX_CONT_CPU})")
     parser.add_argument("--nb_max_cont_gpu", type=int, default=MAX_CONT_GPU,
-                        help=f"maximm number of contingencies to simulate on the GPU (default {MAX_CONT_GPU})")
+                        help="maximm number of contingencies to simulate on the GPU "
+                             f"(default {MAX_CONT_GPU})")
     args = parser.parse_args()
 
     benchmarks_dir = Path(__file__).parent.resolve()
@@ -239,13 +250,13 @@ def main():
     ]
 
     rows = []
-    
+
     # ── Auto-extend batch sizes based on available VRAM ──────────────────────
     print("\n=== GPU memory probe ===")
     effective_batch_sizes = extend_batch_sizes_for_gpu(args.batch_sizes)
     # Override args so the total-count display and the loop both use it
     args.batch_sizes = effective_batch_sizes
-    
+
     total = len(args.grids) * len(args.nb_iters) * len(args.batch_sizes)
     done = 0
 
@@ -256,18 +267,20 @@ def main():
             for batch_size in args.batch_sizes:
                 done += 1
                 print(f"[{done}/{total}]", end=" ")
-                row = run_one(grid_name, batch_size, nb_iter, args.nb_max_cont_cpu, args.nb_max_cont_gpu, benchmarks_dir)
+                row = run_one(grid_name, batch_size, nb_iter, args.nb_max_cont_cpu, args.nb_max_cont_gpu,
+                              benchmarks_dir)
                 if row is not None:
                     row["package_version"] = package_version
                     try:
-                        speedup = float(row["lightsim_ms_per_contingency"]) / float(row["real_per_contingency_ms"])
+                        speedup = (float(row["lightsim_ms_per_contingency"])
+                                   / float(row["real_per_contingency_ms"]))
                         row["speedup_vs_l2g"] = f"{speedup:.3f}"
                     except (ValueError, ZeroDivisionError):
                         row["speedup_vs_l2g"] = "N/A"
                     rows.append(row)
                 if DO_SLEEP_BETWEEN:
                     # on laptop to keep it relatively cool
-                    time.sleep(60) 
+                    time.sleep(60)
                 # Write incrementally so partial results are preserved on early exit
                 with open(output_path, "w", newline="") as f:
                     writer = csv.DictWriter(f, fieldnames=csv_columns)

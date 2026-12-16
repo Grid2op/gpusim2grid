@@ -33,21 +33,22 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable, Mapping
 
 from scikit_build_core import build as _skb
 from scikit_build_core.build import *  # noqa: F401,F403  (the PEP 517 hooks)
 
-CUDA_TOOLKIT_REQ = {
+CUDA_TOOLKIT_REQ: dict[int, str] = {
     13: "cuda-toolkit[nvcc,crt,cudart,cccl,cublas,cusolver,cusparse,nvjitlink,nvvm]>=13,<14",
 }
-CUDSS_REQ = {
+CUDSS_REQ: dict[int, str] = {
     12: "nvidia-cudss-cu12>=1.0.0.35,<2",
     13: "nvidia-cudss-cu13>=1.0.0.35,<2",
 }
-SUPPORTED = (12, 13)
+SUPPORTED: tuple[int, ...] = (12, 13)
 # A CMake that knows the CUDA 13 toolkit (ubuntu 22.04's 3.22 does not): an isolated
 # build takes PyPI's, a --no-build-isolation build keeps the one it finds.
-CMAKE_REQ = "cmake>=3.24"
+CMAKE_REQ: str = "cmake>=3.24"
 
 
 class CudaSelectionError(RuntimeError):
@@ -67,7 +68,7 @@ def nvcc_major(nvcc: str) -> int:
     return int(m.group(1))
 
 
-def named_nvcc(env) -> str | None:
+def named_nvcc(env: Mapping[str, str]) -> str | None:
     """The nvcc the environment names for CMake (CUDACXX, then CUDAToolkit_ROOT)."""
     if env.get("CUDACXX"):
         return env["CUDACXX"]
@@ -76,7 +77,11 @@ def named_nvcc(env) -> str | None:
     return None
 
 
-def cuda_requirements(env=None, which=shutil.which, nvcc_major=nvcc_major) -> list[str]:
+def cuda_requirements(
+    env: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    nvcc_major: Callable[[str], int] = nvcc_major,
+) -> list[str]:
     """The CUDA build requirements for this environment (see the module docstring)."""
     env = os.environ if env is None else env
     explicit = env.get("GPUSIM2GRID_CUDA", "").strip()
@@ -112,9 +117,9 @@ def cuda_requirements(env=None, which=shutil.which, nvcc_major=nvcc_major) -> li
     return reqs
 
 
-def get_requires_for_build_wheel(config_settings=None):
+def get_requires_for_build_wheel(config_settings: dict[str, str | list[str]] | None = None) -> list[str]:
     return [*_skb.get_requires_for_build_wheel(config_settings), *cuda_requirements()]
 
 
-def get_requires_for_build_editable(config_settings=None):
+def get_requires_for_build_editable(config_settings: dict[str, str | list[str]] | None = None) -> list[str]:
     return [*_skb.get_requires_for_build_editable(config_settings), *cuda_requirements()]

@@ -161,7 +161,7 @@ match.
   ANALYSIS == the permutation given), and with `GPUSIM2GRID_COUNT_PIVOTS=1`
   `cudss_npivots_total/max/reads` (`CUDSS_DATA_NPIVOTS` after each factorization, host sync; **the
   tail's own handle is not counted**, so a continuous run reports only its non-tail rounds).
-- `benchmarks/outer_loops.py --reordering_alg ... --cpu_algo ...`; `tests/python/test_ls2g_constrained_ordering.py`
+- `benchmarks/outer_loops.py --reordering_alg ... --cpu_algo ...`; `tests/python/linear_solver/test_ls2g_constrained_ordering.py`
   (cuDSS uses the order, same statuses / outer iterations / V as cuDSS's own order on case14 with a remote
   group, refusal of a renumbered ledger).
 
@@ -275,7 +275,7 @@ shared pattern) or a slow path for that iteration (not done).
 - Section 5's case with the own LU (`benchmarks/outer_loops.py`, `ir_n_steps=0`): statuses and outer
   iterations identical to cuDSS, max |dV| against lightsim2grid 1.7e-12 with cuDSS's order (2 688 clamped)
   and 1.8e-12 with the constrained one (0 clamped); Newton rounds 1 960 → 630 ms (laptop).
-- Tests: `tests/python/test_own_lu.py` (raw solve, CA chunked / continuous with tail, injection sweep,
+- Tests: `tests/python/linear_solver/test_own_lu.py` (raw solve, CA chunked / continuous with tail, injection sweep,
   outer loops with both orders and the clamp count, BatchPowerFlow gradient by central differences).
 
 ## 8. Second increment: an option, the order on the host
@@ -391,7 +391,7 @@ if the `lu_tr_*` share is still ~15 % of the own LU and the own LU a large share
 
 Bit-identical results are not expected (the HVDC slopes are atomic adds, whose order follows the
 thread mapping), so compare to rounding:
-`tests/python/test_own_lu.py` (both solvers, same statuses / iterations / V to `solver_atol`),
+`tests/python/linear_solver/test_own_lu.py` (both solvers, same statuses / iterations / V to `solver_atol`),
 the whole suite with `own_lu` forced on every engine (a local pytest plugin overriding
 `SchedulingEngineMixin._init_scheduling` to set `self._s.linear_solver = LinearSolver.OwnLu`;
 726 passed at e2190ec, the failures all cuDSS-specific), the gradient tests (central differences),

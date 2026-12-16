@@ -97,12 +97,13 @@ endif()
 # one per library (nvidia/cusparse), cuDSS 1.x under nvidia/cu12. A directory that
 # does not exist costs nothing, and LD_LIBRARY_PATH still wins over the rpath
 # (DT_RUNPATH), so a system toolkit keeps working.
+set(_g2g_nvidia_rpath
+    "$ORIGIN/../nvidia/cu13/lib"
+    "$ORIGIN/../nvidia/cu12/lib"
+    "$ORIGIN/../nvidia/cusparse/lib"
+    "$ORIGIN/../nvidia/nvjitlink/lib")
 if(NOT APPLE)
-    set_property(TARGET gpusim2grid_core APPEND PROPERTY INSTALL_RPATH
-        "$ORIGIN/../nvidia/cu13/lib"
-        "$ORIGIN/../nvidia/cu12/lib"
-        "$ORIGIN/../nvidia/cusparse/lib"
-        "$ORIGIN/../nvidia/nvjitlink/lib")
+    set_property(TARGET gpusim2grid_core APPEND PROPERTY INSTALL_RPATH ${_g2g_nvidia_rpath})
 endif()
 
 pybind11_add_module(
@@ -111,9 +112,12 @@ pybind11_add_module(
     dlpack_export.cu)
 target_link_libraries(_gpusim2grid PRIVATE gpusim2grid_core)
 # _gpusim2grid.so NEEDs libgpusim2grid_core.so, installed next to it (and, with the bridge,
-# liblightsim2grid_core.so: its rpath is set below).
+# liblightsim2grid_core.so: its rpath is set below). It NEEDs cuSPARSE / cuDSS / nvJitLink
+# itself too (gpusim2grid_core links them PUBLIC; a linker without --as-needed by default,
+# RHEL's, keeps them), and a DT_RUNPATH only serves its own file's NEEDED: without the
+# nvidia directories here, `import gpusim2grid` failed unless the core was loaded first.
 if(NOT APPLE)
-    set_property(TARGET _gpusim2grid APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    set_property(TARGET _gpusim2grid APPEND PROPERTY INSTALL_RPATH "$ORIGIN" ${_g2g_nvidia_rpath})
 else()
     set_property(TARGET _gpusim2grid APPEND PROPERTY INSTALL_RPATH "@loader_path")
 endif()

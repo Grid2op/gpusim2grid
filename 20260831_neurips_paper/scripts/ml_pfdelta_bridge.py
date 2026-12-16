@@ -42,13 +42,12 @@ import time
 import warnings
 from typing import Any, Dict, List
 
+import lightsim2grid
 import numpy as np
 import torch
-from torch_geometric.data import HeteroData
-
-import lightsim2grid
 from lightsim2grid.network import init_from_matpower
 from matpowercaseframes import CaseFrames
+from torch_geometric.data import HeteroData
 
 PFDELTA_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "pfdelta"))
 if PFDELTA_ROOT not in sys.path:
@@ -56,8 +55,8 @@ if PFDELTA_ROOT not in sys.path:
 
 from core.datasets.pfdelta_dataset import PFDeltaDataset  # noqa: E402
 from core.datasets.pfdelta_variants import (  # noqa: E402
-    PFDeltaGNS,
     PFDeltaCANOS,
+    PFDeltaGNS,
     PFDeltaPFNet,
 )
 

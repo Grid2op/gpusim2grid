@@ -22,13 +22,16 @@ the first backward, then only refactorized.
 Requires PyTorch with CUDA. Run:
     python examples/batch_differentiable_pf.py
 """
+from __future__ import annotations
+
 import numpy as np
 
-from _common import load_case
 from gpusim2grid.compilation_options import is_fp32
 
+from _common import load_case
 
-def main():
+
+def main() -> None:
     import torch
 
     if not torch.cuda.is_available():

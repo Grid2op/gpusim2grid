@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
+from tests.python.helpers.common import requires_gpu
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -209,5 +209,5 @@ def test_array_mode(threshold: float):
     ca.add_contingencies_by_branch_id([[b] for b in range(n_lines)])
     ca.compute(batch_size=n_lines)
     assert [_keys(r) for r in ca.get_violations()] == [_keys(r) for r in ref.get_violations()]
-    for got, want in zip(ca.get_violations(), ref.get_violations()):
+    for got, want in zip(ca.get_violations(), ref.get_violations(), strict=False):
         np.testing.assert_allclose(sorted(v.limit for v in got), sorted(v.limit for v in want), rtol=1e-12)

@@ -20,43 +20,35 @@ import time
 import warnings
 
 import numpy as np
-from matpowercaseframes import CaseFrames
-from pandapower.converter.matpower import from_mpc
-from power_grid_model_io.converters.pandapower_converter import PandaPowerConverter
-
-from power_grid_model import (
-    CalculationMethod,
-    ComponentType,
-    DatasetType,
-    PowerGridModel,
-    initialize_array
-)
-from tqdm import tqdm
-
 from get_init_method import get_init_method
-from lightsim2grid.network import init_from_matpower
 from kcl_checker import (
     KCLChecker,
+    kcl_mismatch_per_scenario,
     summarize_kcl_mismatch,
     summarize_kcl_mismatch_checkpoints,
-    kcl_mismatch_per_scenario,
 )
-from scenario_utils import (
-    REF_PATH,
-    TOL_PF,
-    PATH_RESULTS,
-    get_final_name,
-    get_default_args,
-    get_injection_from_base,
-)
+from lightsim2grid.network import init_from_matpower
+from matpowercaseframes import CaseFrames
+from pandapower.converter.matpower import from_mpc
+from power_grid_model import CalculationMethod, ComponentType, DatasetType, PowerGridModel, initialize_array
+from power_grid_model_io.converters.pandapower_converter import PandaPowerConverter
 from pp_injection import (
     get_bus_alignment,
     get_gen_alignment,
     get_load_alignment,
     get_ls_v_init,
-    set_pp_slack_angle,
     scenario_arrays,
+    set_pp_slack_angle,
 )
+from scenario_utils import (
+    PATH_RESULTS,
+    REF_PATH,
+    TOL_PF,
+    get_default_args,
+    get_final_name,
+    get_injection_from_base,
+)
+from tqdm import tqdm
 
 # PGM's default source impedance (sk=1e10 VA) models a finite-strength grid, appropriate for
 # distribution studies; matpower's slack is an ideal infinite bus. This is how close to

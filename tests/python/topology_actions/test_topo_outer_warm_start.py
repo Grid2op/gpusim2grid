@@ -22,9 +22,17 @@ import pytest
 from gpusim2grid import RowStatus
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from gpusim2grid.actions import Action
-
-from _topo_helpers import batch_V_global, make_ca
-from conftest import requires_gpu
+from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.nonnull import nn
+from tests.python.helpers.topo import batch_V_global, make_ca
+from tests.python.helpers.topo_outer_warm_start import (
+    MAX_IT,
+    OUTER,
+    TOL_MVA,
+    _case14_gen_moves,
+    _gen_moves,
+    _splits,
+)
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -34,9 +42,6 @@ if TYPE_CHECKING:
 
 pytestmark = [requires_gpu, pytest.mark.skipif(not have_ls2g_bridge, reason="needs the lightsim2grid bridge")]
 
-OUTER: str = "NROuter_KLU"
-MAX_IT: int = 30
-TOL_MVA: float = 1e-8  # lightsim2grid's tol is in MVA
 ATOL: float = 1e-10
 CONTINGENCIES: list[list[int]] = [[3], [5], [2]]
 # the actions, and the same as a lightsim2grid batch row (ContingencyAnalysisCPP.add_contingency)
@@ -235,7 +240,7 @@ def case14_two_busbars() -> LSGrid:
     busbar per substation, for bus splits."""
     import pandapower.networks as pn
 
-    from _topo_helpers import _two_busbars
+    from tests.python.helpers.topo import _two_busbars
 
     net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.0
@@ -248,14 +253,6 @@ def case14_two_busbars() -> LSGrid:
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     return grid
-
-
-def _splits(grid: LSGrid) -> list[Action]:
-    """Every other branch end of the three most connected substations moved to busbar 2."""
-    from test_topo_bus_moves import _branch_ends, _move
-
-    subs: list[int] = sorted(range(grid.get_n_sub()), key=lambda s: -len(_branch_ends(grid, s)))
-    return [_move(grid, s, _branch_ends(grid, s)[1::2]) for s in subs[:3]]
 
 
 def _start(grid: LSGrid, V: np.ndarray) -> np.ndarray:
@@ -356,42 +353,9 @@ def test_bus_splits_under_the_outer_loops(case14_two_busbars: LSGrid, settings: 
     assert compared >= 6
 
 
-# ---- generator moves under the outer loops ----------------------------------------------------
-def _case14_gen_moves() -> LSGrid:
-    """The two-busbar outer-loop case14 whose generators 1-3 take no part in the slack (a slack
-    participant does not move, in lightsim2grid either): generator 0 and the slack share it."""
-    import pandapower.networks as pn
-
-    from _topo_helpers import _two_busbars
-
-    net = cast("pandapowerNet", pn.case14())
-    net.gen["min_q_mvar"] = -15.0
-    net.gen["max_q_mvar"] = 15.0
-    grid: LSGrid = _two_busbars(net)
-    n_gen: int = len(grid.get_generators())
-    grid.set_gen_p_limits(np.zeros(n_gen), np.full(n_gen, 300.0))
-    participates: list[bool] = [g.id == 0 or g.is_slack for g in grid.get_generators()]
-    grid.set_gen_can_participate_slack(participates, np.full(n_gen, 300.0))
-    grid.change_algorithm(OUTER)
-    grid.tell_solver_need_reset()
-    assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
-    return grid
-
-
 @pytest.fixture(scope="module")
 def case14_gen_moves() -> LSGrid:
     return _case14_gen_moves()
-
-
-def _gen_moves(grid: LSGrid) -> list[Action]:
-    """Generators 1-3 each moved to busbar 2 of their substation with one branch end (a new bus
-    the generator holds PV, its former one left PQ)."""
-    from test_topo_bus_moves import _branch_ends, _move
-
-    out: list[Action] = []
-    for gen in (grid.get_generators()[g] for g in (1, 2, 3)):
-        out.append(_move(grid, gen.bus_id, [("gen_bus", int(gen.id)), _branch_ends(grid, gen.bus_id)[0]]))
-    return out
 
 
 def _frozen_at_end(decisions: list[str]) -> set[int]:
@@ -474,7 +438,7 @@ def test_generator_moves_resume_their_contingency(case14_gen_moves: LSGrid, sett
     ca.compute(batch_size=4)
     n_ctg: int = len(SPLIT_CONTINGENCIES)
     results = ca.get_outer_results()
-    ctg_frozen: list[set[int]] = [_frozen_at_end(r.decisions) for r in results[:n_ctg]]
+    ctg_frozen: list[set[int]] = [_frozen_at_end(nn(r).decisions) for r in results[:n_ctg]]
     results = results[n_ctg:]
     V: np.ndarray = _strategies_V(ca, n_ctg, grid.total_bus())
     status: np.ndarray = ca.get_row_status()[n_ctg:]
@@ -489,7 +453,7 @@ def test_generator_moves_resume_their_contingency(case14_gen_moves: LSGrid, sett
         # the traces name buses as the solver does (spares after the base buses)
         new_solver: int = solver_of[new_bus]
         old_bus: int = solver_of[gens[g].bus_id]
-        decisions: list[str] = results[r].decisions
+        decisions: list[str] = nn(results[r]).decisions
         refrozen = {
             int(d.split("element ")[1].split(",")[0])
             for d in decisions

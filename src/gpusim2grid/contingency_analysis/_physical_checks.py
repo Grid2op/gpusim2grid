@@ -65,33 +65,67 @@ next to ``_limit_violations`` for the same historical reason; it is
 workload-agnostic.
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+
 import numpy as np
 
 from ._limit_violations import (
+    LimitViolation,
     bus_q_violations_from_result,
     gen_p_violations_from_result,
     gen_pv_release_violations_from_result,
     hvdc_p_violations_from_result,
 )
 
+if TYPE_CHECKING:
+    from .._gpusim2grid import (
+        BusQPlanData,
+        ContingencyAnalysisSession,
+        GenPPlanData,
+        GenPvReleasePlanData,
+        InjectionSweepSession,
+        ScenarioSweepSession,
+    )
+    from .._typing import ArrayLike, BoolArray, FloatArray, LSGrid, NDArray
+
 __all__ = ["PhysicalChecksEngineMixin", "PhysicalChecksFacadeMixin"]
 
 
-def _merge_rows(*per_check):
+def _i32(a: ArrayLike) -> NDArray[np.int32]:
+    return np.ascontiguousarray(a, dtype=np.int32)
+
+
+def _f64(a: ArrayLike) -> NDArray[np.float64]:
+    return np.ascontiguousarray(a, dtype=np.float64)
+
+
+def _merge_rows(*per_check: list[list[LimitViolation]]) -> list[list[LimitViolation]]:
     """One PHYSICAL list per row: the checks' records concatenated in a fixed
     order (bus reactive capability first, then the PQ -> PV release -- right
     after it, like lightsim2grid --, then hvdc saturation, then the slack
     machines' active power)."""
-    return [sum(rows, []) for rows in zip(*per_check)]
+    empty: list[LimitViolation] = []
+    return [sum(rows, empty) for rows in zip(*per_check, strict=False)]
 
 
-class PhysicalChecksEngineMixin:
+#: the compiled session of an engine carrying :class:`PhysicalChecksEngineMixin`
+_PhysSession = TypeVar("_PhysSession", "ContingencyAnalysisSession", "InjectionSweepSession",
+                       "ScenarioSweepSession")
+
+
+class PhysicalChecksEngineMixin(Generic[_PhysSession]):
     """For the engine classes (``_ContingencyAnalysisSolver`` & co): expects
     ``self._s`` to be the compiled session, whose ``physical_checks`` is the
-    live ``PhysicalChecksConfig``."""
+    live ``PhysicalChecksConfig``. Generic in that session's type
+    (``PhysicalChecksEngineMixin[ScenarioSweepSession]``)."""
+
+    _s: _PhysSession
 
     @property
-    def compute_physical_violations(self):
+    def compute_physical_violations(self) -> bool:
         """bool: report, per converged row, the PHYSICAL violations -- the buses
         whose voltage-holding machines (regulating generators and storage
         units, hvdc converter stations, voltage-mode SVCs) had to produce more (or less) reactive
@@ -110,11 +144,11 @@ class PhysicalChecksEngineMixin:
         return self._s.physical_checks.compute_physical_violations
 
     @compute_physical_violations.setter
-    def compute_physical_violations(self, value):
+    def compute_physical_violations(self, value: bool) -> None:
         self._s.physical_checks.compute_physical_violations = bool(value)
 
     @property
-    def physical_violation_tol_mva(self):
+    def physical_violation_tol_mva(self) -> float:
         """float: slack (MVA) on every comparison -- MVAr for the reactive check
         (a violation needs ``q_bus < sum(min_q) - tol`` or ``q_bus > sum(max_q)
         + tol``), MW for the hvdc one (``p_flow > pmax + tol``) and for the
@@ -124,11 +158,11 @@ class PhysicalChecksEngineMixin:
         return self._s.physical_checks.physical_violation_tol_mva
 
     @physical_violation_tol_mva.setter
-    def physical_violation_tol_mva(self, value):
+    def physical_violation_tol_mva(self, value: float) -> None:
         self._s.physical_checks.physical_violation_tol_mva = float(value)
 
     @property
-    def physical_violation_tol_vm_pu(self):
+    def physical_violation_tol_vm_pu(self) -> float:
         """float: slack (pu) on the one comparison made on a voltage -- the PQ ->
         PV release check reports a flagged machine whose regulated voltage is
         below (at min_q) or above (at max_q) its target by more than this
@@ -137,11 +171,11 @@ class PhysicalChecksEngineMixin:
         return self._s.physical_checks.physical_violation_tol_vm_pu
 
     @physical_violation_tol_vm_pu.setter
-    def physical_violation_tol_vm_pu(self, value):
+    def physical_violation_tol_vm_pu(self, value: float) -> None:
         self._s.physical_checks.physical_violation_tol_vm_pu = float(value)
 
     @property
-    def physical_violation_capacity(self):
+    def physical_violation_capacity(self) -> int:
         """int: records kept per row, per check AND per violation type -- the
         most severe ones, by ``|value - limit|`` (MVAr / MW), most severe
         first (bounds each compact output at n_rows * n_types * capacity; a
@@ -151,25 +185,25 @@ class PhysicalChecksEngineMixin:
         return self._s.physical_checks.physical_violation_capacity
 
     @physical_violation_capacity.setter
-    def physical_violation_capacity(self, value):
+    def physical_violation_capacity(self, value: int) -> None:
         self._s.physical_checks.physical_violation_capacity = int(value)
 
     @property
-    def has_bus_q_capability(self):
+    def has_bus_q_capability(self) -> bool:
         """bool: whether :meth:`set_bus_q_capability` was called."""
         return self._s.physical_checks.has_bus_q_capability
 
     @property
-    def has_gen_p_capability(self):
+    def has_gen_p_capability(self) -> bool:
         """bool: whether :meth:`set_gen_p_capability` was called."""
         return self._s.physical_checks.has_gen_p_capability
 
     @property
-    def has_gen_pv_release_capability(self):
+    def has_gen_pv_release_capability(self) -> bool:
         """bool: whether :meth:`set_gen_pv_release_capability` was called."""
         return self._s.physical_checks.has_gen_pv_release_capability
 
-    def set_gen_pv_release_capability(self, plan):
+    def set_gen_pv_release_capability(self, plan: GenPvReleasePlanData | Sequence[ArrayLike]) -> None:
         """Hand in the machines of the PQ -> PV release check -- a
         ``GenPvReleasePlanData`` (as returned by
         ``_gpusim2grid._extract_gen_pv_release_plan_from_lsgrid``, i.e.
@@ -200,17 +234,17 @@ class PhysicalChecksEngineMixin:
         from .._gpusim2grid import GenPvReleasePlanData
         if not isinstance(plan, GenPvReleasePlanData):
             gen_id, reg_bus, gen_bus, at_min, target_vm_pu, vn_kv, *optional = plan
-            i32 = lambda a: np.ascontiguousarray(a, dtype=np.int32)
-            f64 = lambda a: np.ascontiguousarray(a, dtype=np.float64)
-            el_type = optional[0] if len(optional) > 0 else []
-            standby = optional[1] if len(optional) > 1 else []
-            side = optional[2] if len(optional) > 2 else []
+            i32, f64 = _i32, _f64
+            no_entry: list[int] = []
+            el_type: ArrayLike = optional[0] if len(optional) > 0 else no_entry
+            standby: ArrayLike = optional[1] if len(optional) > 1 else no_entry
+            side: ArrayLike = optional[2] if len(optional) > 2 else no_entry
             plan = GenPvReleasePlanData(i32(gen_id), i32(reg_bus), i32(gen_bus), i32(at_min),
                                         f64(target_vm_pu), f64(vn_kv), i32(el_type), i32(standby),
                                         i32(side))
         self._s.set_gen_pv_release_capability(plan)
 
-    def set_gen_p_capability(self, plan):
+    def set_gen_p_capability(self, plan: GenPPlanData | Sequence[Any]) -> None:
         """Hand in the routing of the distributed-slack active-power check:
         which generators and storage units take a share of the slack and what
         each may produce -- a ``GenPPlanData`` (as returned by
@@ -237,15 +271,14 @@ class PhysicalChecksEngineMixin:
         if not isinstance(plan, GenPPlanData):
             (el_type, el_id, bus_solver, slack_weight, min_p, max_p, target_p,
              part_el_type, part_el_id, part_bus_solver, part_weight, sn_mva) = plan
-            i32 = lambda a: np.ascontiguousarray(a, dtype=np.int32)
-            f64 = lambda a: np.ascontiguousarray(a, dtype=np.float64)
+            i32, f64 = _i32, _f64
             plan = GenPPlanData(i32(el_type), i32(el_id), i32(bus_solver), f64(slack_weight),
                                 f64(min_p), f64(max_p), f64(target_p),
                                 i32(part_el_type), i32(part_el_id), i32(part_bus_solver),
                                 f64(part_weight), float(sn_mva))
         self._s.set_gen_p_capability(plan)
 
-    def set_bus_q_capability(self, plan):
+    def set_bus_q_capability(self, plan: BusQPlanData | Sequence[Any]) -> None:
         """Hand in the routing of the reactive-capability check: which buses a
         machine holds, and what each can produce -- a ``BusQPlanData`` (as
         returned by ``_gpusim2grid._extract_bus_q_plan_from_lsgrid``, i.e.
@@ -264,15 +297,14 @@ class PhysicalChecksEngineMixin:
         if not isinstance(plan, BusQPlanData):
             (bus_solver, qmin_fixed, qmax_fixed, n_fixed, bmin_sum, bmax_sum,
              gen_start, gen_id, gen_qmin, gen_qmax, sn_mva) = plan
-            i32 = lambda a: np.ascontiguousarray(a, dtype=np.int32)
-            f64 = lambda a: np.ascontiguousarray(a, dtype=np.float64)
+            i32, f64 = _i32, _f64
             plan = BusQPlanData(i32(bus_solver), f64(qmin_fixed), f64(qmax_fixed),
                                 i32(n_fixed), f64(bmin_sum), f64(bmax_sum),
                                 i32(gen_start), i32(gen_id), f64(gen_qmin), f64(gen_qmax),
                                 float(sn_mva))
         self._s.set_bus_q_capability(plan)
 
-    def get_physical_violations(self):
+    def get_physical_violations(self) -> list[list[LimitViolation]]:
         """list[list[LimitViolation]]: one entry per row (caller's row order),
         every record of category PHYSICAL -- the reactive-capability records
         first (element_type BUS, element_id the SOLVER bus id, violation_type
@@ -306,7 +338,7 @@ class PhysicalChecksEngineMixin:
                            hvdc_p_violations_from_result(self._s.get_hvdc_p_violations()),
                            gen_p_violations_from_result(self._s.get_gen_p_violations()))
 
-    def get_physical_violations_n(self):
+    def get_physical_violations_n(self) -> list[LimitViolation]:
         """list[LimitViolation]: the same for the base ("n") case every row is
         solved from (empty when the base solve did not converge)."""
         return _merge_rows(bus_q_violations_from_result(self._s.get_bus_q_violations_n()),
@@ -315,7 +347,7 @@ class PhysicalChecksEngineMixin:
                            hvdc_p_violations_from_result(self._s.get_hvdc_p_violations_n()),
                            gen_p_violations_from_result(self._s.get_gen_p_violations_n()))[0]
 
-    def get_physical_violations_truncated(self):
+    def get_physical_violations_truncated(self) -> BoolArray:
         """(n_rows,) bool ndarray: True where one of the checks found more than
         physical_violation_capacity violations of one type on that row (only
         the most severe were kept)."""
@@ -326,19 +358,31 @@ class PhysicalChecksEngineMixin:
         return bq | hp | gp | gr
 
 
-class PhysicalChecksFacadeMixin:
+#: the engine of a facade carrying :class:`PhysicalChecksFacadeMixin`
+_PhysEngine = TypeVar("_PhysEngine", bound="PhysicalChecksEngineMixin[Any]")
+
+
+class PhysicalChecksFacadeMixin(Generic[_PhysEngine]):
     """For the ``*GPU`` facades: expects ``self._inner`` (an engine carrying
     :class:`PhysicalChecksEngineMixin`) and ``self._grid`` (the lightsim2grid
-    grid, or None in explicit-array mode)."""
+    grid, or None in explicit-array mode). Generic in the engine's type
+    (``PhysicalChecksFacadeMixin[_ScenarioSweepSolver]``)."""
 
-    def _apply_physical_checks_kwargs(self, compute_physical_violations):
+    _inner: _PhysEngine
+    _grid: LSGrid | None
+    #: the grid the release plan was read off (None: set by hand)
+    _gen_pv_release_from_grid: LSGrid | None
+    #: whether the active-power plan is the grid's (``set_gen_slack_weights`` reads it again)
+    _gen_p_plan_from_grid: bool
+
+    def _apply_physical_checks_kwargs(self, compute_physical_violations: bool) -> None:
         """Constructor tail: apply the opt-in flag (which pulls the bus
         capability and slack active-power plans off the grid when there is
         one)."""
         if compute_physical_violations:
             self.compute_physical_violations = True
 
-    def _push_gen_p_targets(self):
+    def _push_gen_p_targets(self) -> None:
         """Sweep facades only: hand the session the per-row generator
         set-points of the active-power plan, taken from the last
         ``set_injections_from_elements`` (``self._gen_p_rows``, ``(n_rows,
@@ -348,11 +392,12 @@ class PhysicalChecksFacadeMixin:
         (no batch varies a storage unit's injection: the grid's own). Called
         from both sides -- injections set, plan (re)set -- so the two may come
         in either order."""
-        sess = self._inner._s
-        if not hasattr(sess, "set_gen_p_targets"):
+        session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession = self._inner._s
+        if not hasattr(session, "set_gen_p_targets"):
             return   # ContingencyAnalysisGPU: every row has the base injections
+        sess = cast("InjectionSweepSession | ScenarioSweepSession", session)
         plan = sess.physical_checks.gen_p_plan
-        gen_p = getattr(self, "_gen_p_rows", None)
+        gen_p: FloatArray | None = getattr(self, "_gen_p_rows", None)
         if gen_p is None or plan.n_entries == 0:
             sess.set_gen_p_targets(np.zeros((0, 0), dtype=np.float64))
             return
@@ -363,7 +408,7 @@ class PhysicalChecksFacadeMixin:
         targets[:, is_gen] = gen_p[:, el_id[is_gen]]
         sess.set_gen_p_targets(np.ascontiguousarray(targets))
 
-    def _push_gen_pv_release_targets(self):
+    def _push_gen_pv_release_targets(self) -> None:
         """Sweep facades only: hand the session the per-row targets of the
         release plan's machines, taken from the last ``set_gen_v``
         (``self._gen_v``, ``(n_rows, n_gen)`` pu, NaN = the grid's own; None
@@ -372,11 +417,12 @@ class PhysicalChecksFacadeMixin:
         reads it off ``modify_gen_v``; NaN for a standby SVC entry (no row
         moves its thresholds). Called from both sides -- gen_v set, plan
         (re)set -- so the two may come in either order."""
-        sess = self._inner._s
-        if not hasattr(sess, "set_gen_pv_release_targets"):
+        session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession = self._inner._s
+        if not hasattr(session, "set_gen_pv_release_targets"):
             return   # ContingencyAnalysisGPU: every row has the grid's targets
+        sess = cast("InjectionSweepSession | ScenarioSweepSession", session)
         plan = sess.physical_checks.gen_pv_release_plan
-        gen_v = getattr(self, "_gen_v", None)
+        gen_v: FloatArray | None = getattr(self, "_gen_v", None)
         if gen_v is None or plan.n_entries == 0:
             sess.set_gen_pv_release_targets(np.zeros((0, 0), dtype=np.float64))
             return
@@ -387,7 +433,7 @@ class PhysicalChecksFacadeMixin:
         targets[:, is_gen] = gen_v[:, gen_id[is_gen]]
         sess.set_gen_pv_release_targets(np.ascontiguousarray(targets))
 
-    def set_gen_pv_release_capability_from_grid(self, grid=None):
+    def set_gen_pv_release_capability_from_grid(self, grid: LSGrid | None = None) -> None:
         """Build the machines of the PQ -> PV release check off the
         lightsim2grid grid (the one this object was built from, unless
         ``grid`` is given) with lightsim2grid's OWN
@@ -397,9 +443,9 @@ class PhysicalChecksFacadeMixin:
         the SVCs flagged as frozen at a limit with ``LSGrid.set_svc_can_be_pv``
         (the same ``build_gen_pv_release_plan``) and the idle standby SVCs
         flagged with ``LSGrid.set_svc_standby`` (lightsim2grid's own
-        ``build_svc_standby_plan``, when the lightsim2grid built against has it) -- and hand it to the session. Needs the compiled
-        bridge, built against a lightsim2grid that has ``can_be_pv`` (PR #216).
-        Done automatically
+        ``build_svc_standby_plan``, when the lightsim2grid built against has it) -- and hand
+        it to the session. Needs the compiled bridge, built against a lightsim2grid that has
+        ``can_be_pv`` (PR #216). Done automatically
         when ``compute_physical_violations`` is turned on and no plan was set
         yet; call it again if the flags changed on the grid. In explicit-array mode use
         :meth:`set_gen_pv_release_capability` instead (or nothing: an unset
@@ -422,7 +468,7 @@ class PhysicalChecksFacadeMixin:
         self._gen_pv_release_from_grid = grid
         self._push_gen_pv_release_targets()
 
-    def set_gen_pv_release_capability(self, plan):
+    def set_gen_pv_release_capability(self, plan: GenPvReleasePlanData | Sequence[ArrayLike]) -> None:
         """Explicit-array mode counterpart of
         :meth:`set_gen_pv_release_capability_from_grid` -- see the engine's
         ``set_gen_pv_release_capability`` for the arrays."""
@@ -431,11 +477,11 @@ class PhysicalChecksFacadeMixin:
         self._push_gen_pv_release_targets()
 
     @property
-    def has_gen_pv_release_capability(self):
+    def has_gen_pv_release_capability(self) -> bool:
         """bool: whether the release plan is set."""
         return self._inner.has_gen_pv_release_capability
 
-    def set_gen_p_capability_from_grid(self, grid=None):
+    def set_gen_p_capability_from_grid(self, grid: LSGrid | None = None) -> None:
         """Build the routing of the distributed-slack active-power check off the
         lightsim2grid grid (the one this object was built from, unless ``grid``
         is given) with lightsim2grid's OWN ``build_gen_p_plan`` -- the
@@ -450,14 +496,17 @@ class PhysicalChecksFacadeMixin:
         no machine has a limit)."""
         # the units a scenario sweep's rows give slack weights of their own (set_gen_slack_weights)
         # are in the plan too, whatever their own weight
-        gen_rw, sto_rw = getattr(self, "_row_weighted_unit_ids", lambda: ([], []))()
+        row_weighted: Callable[[], tuple[Iterable[int], Iterable[int]]] = getattr(
+            self, "_row_weighted_unit_ids", lambda: ([], []))
+        gen_rw, sto_rw = row_weighted()
         self._inner.set_gen_p_capability(self._gen_p_plan_off_grid(grid, gen_rw, sto_rw))
         # the grid's: a scenario sweep's set_gen_slack_weights reads it again (an explicit one
         # it leaves alone)
         self._gen_p_plan_from_grid = True
         self._push_gen_p_targets()
 
-    def _gen_p_plan_off_grid(self, grid, gen_rw, sto_rw):
+    def _gen_p_plan_off_grid(self, grid: LSGrid | None, gen_rw: Iterable[int],
+                             sto_rw: Iterable[int]) -> GenPPlanData:
         """The plan :meth:`set_gen_p_capability_from_grid` hands the session, with `gen_rw` /
         `sto_rw` the row-weighted units -- built only, nothing set."""
         from .. import _gpusim2grid as _cpp
@@ -474,7 +523,7 @@ class PhysicalChecksFacadeMixin:
                 "build_gen_p_plan); use set_gen_p_capability(...) with the plan arrays.")
         return _cpp._extract_gen_p_plan_from_lsgrid(grid, self._inner._s.n_bus, list(gen_rw), list(sto_rw))
 
-    def set_gen_p_capability(self, plan):
+    def set_gen_p_capability(self, plan: GenPPlanData | Sequence[Any]) -> None:
         """Explicit-array mode counterpart of :meth:`set_gen_p_capability_from_grid`
         -- see the engine's ``set_gen_p_capability`` for the arrays."""
         self._inner.set_gen_p_capability(plan)
@@ -482,11 +531,11 @@ class PhysicalChecksFacadeMixin:
         self._push_gen_p_targets()
 
     @property
-    def has_gen_p_capability(self):
+    def has_gen_p_capability(self) -> bool:
         """bool: whether the slack active-power plan is set."""
         return self._inner.has_gen_p_capability
 
-    def set_bus_q_capability_from_grid(self, grid=None):
+    def set_bus_q_capability_from_grid(self, grid: LSGrid | None = None) -> None:
         """Build the routing of the reactive-capability check off the
         lightsim2grid grid (the one this object was built from, unless ``grid``
         is given) with lightsim2grid's OWN ``build_bus_q_plan`` -- which buses a
@@ -512,13 +561,13 @@ class PhysicalChecksFacadeMixin:
         self._inner.set_bus_q_capability(
             _cpp._extract_bus_q_plan_from_lsgrid(grid, self._inner._s.n_bus))
 
-    def set_bus_q_capability(self, plan):
+    def set_bus_q_capability(self, plan: BusQPlanData | Sequence[Any]) -> None:
         """Explicit-array mode counterpart of :meth:`set_bus_q_capability_from_grid`
         -- see the engine's ``set_bus_q_capability`` for the arrays."""
         self._inner.set_bus_q_capability(plan)
 
     @property
-    def compute_physical_violations(self):
+    def compute_physical_violations(self) -> bool:
         """bool: the PHYSICAL checks -- per-bus reactive capability (LOW_Q /
         HIGH_Q), droop hvdc P-saturation (HVDC_P_SATURATION) and the slack
         machines' active power (LOW_P / HIGH_P on a GENERATOR / STORAGE), see
@@ -529,7 +578,7 @@ class PhysicalChecksFacadeMixin:
         return self._inner.compute_physical_violations
 
     @compute_physical_violations.setter
-    def compute_physical_violations(self, value):
+    def compute_physical_violations(self, value: bool) -> None:
         from .. import _gpusim2grid as _cpp
         value = bool(value)
         if value and self._grid is not None:
@@ -543,39 +592,39 @@ class PhysicalChecksFacadeMixin:
         self._inner.compute_physical_violations = value
 
     @property
-    def physical_violation_tol_mva(self):
+    def physical_violation_tol_mva(self) -> float:
         """float: slack (MVA) on every physical comparison; default 1e-4."""
         return self._inner.physical_violation_tol_mva
 
     @physical_violation_tol_mva.setter
-    def physical_violation_tol_mva(self, value):
+    def physical_violation_tol_mva(self, value: float) -> None:
         self._inner.physical_violation_tol_mva = value
 
     @property
-    def physical_violation_tol_vm_pu(self):
+    def physical_violation_tol_vm_pu(self) -> float:
         """float: slack (pu) on the voltage comparison of the PQ -> PV release
         check; default 1e-4."""
         return self._inner.physical_violation_tol_vm_pu
 
     @physical_violation_tol_vm_pu.setter
-    def physical_violation_tol_vm_pu(self, value):
+    def physical_violation_tol_vm_pu(self, value: float) -> None:
         self._inner.physical_violation_tol_vm_pu = value
 
     @property
-    def physical_violation_capacity(self):
+    def physical_violation_capacity(self) -> int:
         """int: records kept per row and per check; default 16."""
         return self._inner.physical_violation_capacity
 
     @physical_violation_capacity.setter
-    def physical_violation_capacity(self, value):
+    def physical_violation_capacity(self, value: int) -> None:
         self._inner.physical_violation_capacity = value
 
     @property
-    def has_bus_q_capability(self):
+    def has_bus_q_capability(self) -> bool:
         """bool: whether the reactive-capability plan is set."""
         return self._inner.has_bus_q_capability
 
-    def get_physical_violations(self):
+    def get_physical_violations(self) -> list[list[LimitViolation]]:
         """list[list[LimitViolation]]: per row (caller's row order), every
         PHYSICAL violation -- the buses whose machines had to produce more (or
         less) reactive power than the SUM of what they own (LOW_Q / HIGH_Q,
@@ -596,11 +645,11 @@ class PhysicalChecksFacadeMixin:
         compute_physical_violations=True."""
         return self._inner.get_physical_violations()
 
-    def get_physical_violations_n(self):
+    def get_physical_violations_n(self) -> list[LimitViolation]:
         """list[LimitViolation]: the same for the base ("n") case."""
         return self._inner.get_physical_violations_n()
 
-    def get_physical_violations_truncated(self):
+    def get_physical_violations_truncated(self) -> BoolArray:
         """(n_rows,) bool ndarray: rows where a check found more than
         physical_violation_capacity violations."""
         return self._inner.get_physical_violations_truncated()

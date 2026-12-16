@@ -24,7 +24,7 @@ maintainers = [
 ]
 description = "GPU-accelerated, batched AC power flow for the Grid2Op ecosystem"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 # MPL-2.0, but for the vendored DLPack header (src/_cpp/dlpack/dlpack.h,
 # github.com/dmlc/dlpack), which is Apache-2.0 and ships its license next to it.
 license = "MPL-2.0 AND Apache-2.0"
@@ -33,7 +33,6 @@ classifiers = [
   "Development Status :: 3 - Alpha",
 
   "Programming Language :: Python",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -61,6 +60,12 @@ test = [
   "pytest>=7",
   "pandapower",
   "lightsim2grid",
+]
+# Type checking (pyright, [tool.pyright] below) and the stubs of the compiled modules
+# it reads (tools/generate_stubs.sh). pyright pinned: a new release adds checks.
+typecheck = [
+  "pyright==1.1.414",
+  "pybind11-stubgen",
 ]
 docs = [
   "sphinx>=7",
@@ -126,7 +131,9 @@ remove = '''\.None$'''
 [tool.ruff]
 # Applied to new and changed files only; the existing code is not reformatted wholesale.
 line-length = 110
-target-version = "py39"
+# 3.11 for the tools (pyright too: numpy's stubs need typing.Self); the package itself
+# supports 3.10 (requires-python)
+target-version = "py311"
 
 [tool.ruff.lint]
 # pycodestyle, pyflakes, isort, bugbear, pyupgrade, simplify, annotations (typed signatures)
@@ -135,15 +142,87 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "ANN"]
 ignore = ["ANN401"]
 
 [tool.ruff.lint.per-file-ignores]
-# test functions return None by definition
-"tests/**" = ["ANN201"]
+# test functions return None by definition, and their parameters are pytest fixtures (the
+# helpers and fixtures themselves are annotated)
+"tests/**" = ["ANN001", "ANN201"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["gpusim2grid"]
-known-local-folder = ["conftest", "_topo_helpers"]
+known-first-party = ["gpusim2grid", "tests"]
+# the helper modules benchmarks / examples import by name, next to them
+known-local-folder = [
+  "_grid_setup",
+  "_aux_sweep",
+  "outer_loops",
+  "_common",
+]
 
 [tool.pyright]
 # Pylance / pyright: stubs of the compiled modules (tools/generate_stubs.sh, git-ignored), and
-# the test helpers imported by name (conftest, _topo_helpers).
+# the helpers the benchmarks / examples / build-backend tests import by name (the tests are a
+# package: they resolve from the repository root).
+#
+#   tools/generate_stubs.sh && pyright          # what CI runs (build.yml)
+#
+# "standard" everywhere; the package itself (src/) is checked with strict's rules (see below).
+include = ["src", "tests", "benchmarks", "examples", "_build_backend", "ci", "tools"]
+# _gpusim2grid.pyi is generated (tools/generate_stubs.sh): read for the types, not checked
+exclude = [
+  "**/__pycache__",
+  "**/.*",
+  "build",
+  "build_cpptests",
+  "claude_data",
+  "typings",
+  "src/gpusim2grid/_gpusim2grid.pyi",
+]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+# the compiled modules have stubs only: no source to point to, by design
+reportMissingModuleSource = "none"
 stubPath = "typings"
-extraPaths = ["tests/python", "tests/python/topology_actions", "examples", "benchmarks/topology_actions"]
+extraPaths = [
+  # first: gpusim2grid is the source tree and its generated _gpusim2grid.pyi, never an
+  # installed copy (CI installs the wheel, whose .so has no stub next to it)
+  "src",
+  "examples",
+  "benchmarks",
+  "benchmarks/topology_actions",
+  "_build_backend",
+]
+
+[[tool.pyright.executionEnvironments]]
+root = "src"
+# strict mode, rule by rule (a `strict = [...]` path ignores every override)
+strictListInference = true
+strictDictionaryInference = true
+strictSetInference = true
+reportConstantRedefinition = "error"
+reportDeprecated = "error"
+reportDuplicateImport = "error"
+reportIncompleteStub = "error"
+reportInconsistentConstructor = "error"
+reportInvalidStubStatement = "error"
+reportMatchNotExhaustive = "error"
+reportMissingParameterType = "error"
+reportMissingTypeArgument = "error"
+reportTypeCommentUsage = "error"
+reportUnknownParameterType = "error"
+reportUnnecessaryCast = "error"
+reportUnnecessaryComparison = "error"
+reportUnnecessaryContains = "error"
+reportUnnecessaryIsInstance = "error"
+reportUnusedClass = "error"
+reportUnusedImport = "error"
+reportUnusedFunction = "error"
+reportUnusedVariable = "error"
+reportUntypedBaseClass = "error"
+reportUntypedClassDecorator = "error"
+reportUntypedFunctionDecorator = "error"
+reportUntypedNamedTuple = "error"
+reportUnknownArgumentType = "error"
+reportUnknownLambdaType = "error"
+reportUnknownMemberType = "error"
+reportUnknownVariableType = "error"
+# left out of strict: reportPrivateUsage (the package's own underscore modules and helpers are
+# shared between its subpackages) and reportMissingTypeStubs (scipy / pandapower / lightsim2grid's
+# Python ship none; their values are annotated where they enter)

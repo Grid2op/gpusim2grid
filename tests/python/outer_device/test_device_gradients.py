@@ -10,13 +10,18 @@ test_outer_gradients.py checks against central differences."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
-from _outer_device_helpers import needs_fp64, needs_outer_loops
 
-from conftest import parity_tol, requires_gpu
+from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.outer_device import needs_fp64, needs_outer_loops
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+
+    from gpusim2grid.enums import OuterLoopsBackendLike
 
 pytestmark = [needs_outer_loops, needs_fp64, requires_gpu]
 
@@ -37,7 +42,7 @@ def _grad_grid(
     from lightsim2grid.algorithm import DistributedSlack, ReactiveLimits
     from lightsim2grid.network import init_from_pandapower
 
-    net = pn.case14()
+    net = cast("pandapowerNet", pn.case14())
     net.gen["min_q_mvar"] = -15.0
     net.gen["max_q_mvar"] = 15.0
     with warnings.catch_warnings():
@@ -84,7 +89,7 @@ def _same_adjoint_rows(
     their decisions trace)"""
     from gpusim2grid import ScenarioSweepGPU
 
-    def run(backend: str) -> Any:
+    def run(backend: OuterLoopsBackendLike) -> Any:
         ss = ScenarioSweepGPU(
             grid,
             outer_loops=True,
@@ -192,7 +197,7 @@ def test_adjoint_rows_generator_contingency():
 def _pair(grid: Any, **kwargs: Any) -> tuple[Any, Any]:
     """test_outer_gradients.py's own BatchPowerFlow (its _pf: rows not resumed, the trace kept), the
     configuration whose host gradients it checks against central differences, on both backends"""
-    import test_outer_gradients as og
+    from tests.python.helpers import outer_gradients as og
 
     return og._pf(grid, outer_loops_backend="host", **kwargs), og._pf(
         grid, outer_loops_backend="device", **kwargs
@@ -201,7 +206,7 @@ def _pair(grid: Any, **kwargs: Any) -> tuple[Any, Any]:
 
 def _same_gradients(grid: Any, inputs: dict[str, np.ndarray], **call: Any) -> list[Any]:
     torch = pytest.importorskip("torch")
-    import test_outer_gradients as og
+    from tests.python.helpers import outer_gradients as og
 
     host, dev = _pair(grid)
     V_h, g_h = og._grads(host, inputs, **call)
@@ -215,7 +220,7 @@ def _same_gradients(grid: Any, inputs: dict[str, np.ndarray], **call: Any) -> li
 
 
 def test_gradients_reactive_limits():
-    import test_outer_gradients as og
+    from tests.python.helpers import outer_gradients as og
 
     grid = og._grid()
     res = _same_gradients(grid, og._inputs(grid))
@@ -223,7 +228,7 @@ def test_gradients_reactive_limits():
 
 
 def test_gradients_distributed_slack():
-    import test_outer_gradients as og
+    from tests.python.helpers import outer_gradients as og
 
     grid = og._grid(distributed=True)
     res = _same_gradients(grid, og._inputs(grid, zero_gen_p_to=5.0))
@@ -231,7 +236,7 @@ def test_gradients_distributed_slack():
 
 
 def test_gradients_parked_at_the_last_check():
-    import test_outer_gradients as og
+    from tests.python.helpers import outer_gradients as og
 
     grid = og._grid(distributed=True, reactive_limits=False, moved_fraction=1e9)
     inputs = og._inputs(grid, zero_gen_p_to=5.0)
@@ -247,7 +252,7 @@ def test_gradients_parked_at_the_last_check():
 
 
 def test_gradients_capability_curve_slope():
-    import test_outer_gradients as og
+    from tests.python.helpers import outer_gradients as og
 
     grid = og._grid()
     grid.set_gen_capability_curves(
@@ -263,7 +268,7 @@ def test_gradients_capability_curve_slope():
 
 def test_gradients_generator_contingency():
     torch = pytest.importorskip("torch")
-    import test_outer_gradients as og
+    from tests.python.helpers import outer_gradients as og
 
     grid = og._grid()
     inputs = og._inputs(grid)

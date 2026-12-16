@@ -9,11 +9,35 @@ These wrap lightsim2grid / pandapower to produce the plain NumPy / SciPy arrays
 that gpusim2grid consumes (Ybus, Sbus, pv/pq/slack indices, branch admittances).
 gpusim2grid itself never depends on pandapower — it only consumes these arrays.
 """
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, TypedDict
+
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.sparse import csc_matrix
+
+if TYPE_CHECKING:
+    from gpusim2grid._gpusim2grid import AcPfTimings, BatchTimings
+    from gpusim2grid._ls2g_utils import BranchDataArgs
+    from gpusim2grid._typing import LSGrid, NDArray
 
 
-def load_case(name="case14"):
+class Case(TypedDict):
+    """A solved pandapower case, as :func:`load_case` returns it (solver numbering)."""
+
+    grid: LSGrid
+    n_bus: int
+    Ybus: csc_matrix
+    Sbus: NDArray[np.complex128]
+    pv: NDArray[np.int32]
+    pq: NDArray[np.int32]
+    slack: NDArray[np.int32]
+    slack_weights: NDArray[np.float64]
+    v_init: NDArray[np.complex128]
+    v_ref: NDArray[np.complex128]
+
+
+def load_case(name: str = "case14") -> Case:
     """Load a pandapower network and solve its AC base case on the CPU.
 
     Parameters
@@ -28,8 +52,8 @@ def load_case(name="case14"):
     v_init (DC warm-start), v_ref (AC reference from lightsim2grid).
     """
     import pandapower.networks as pn
-    from lightsim2grid.network import init_from_pandapower
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
+    from lightsim2grid.network import init_from_pandapower
 
     if not hasattr(pn, name):
         raise ValueError(f"{name!r} is not a pandapower.networks factory")
@@ -45,8 +69,8 @@ def load_case(name="case14"):
     v_ref = grid.ac_pf(v_init.copy(), 20, 1e-8)
 
     # Solver-numbered arrays, consistent with get_Ybus_solver().
-    Ybus: csr_matrix = grid.get_Ybus_solver().copy()
-    Sbus: np.ndarray = grid.get_Sbus_solver().copy()
+    Ybus: csc_matrix = grid.get_Ybus_solver().copy()   # lightsim2grid's Ybus is CSC
+    Sbus = grid.get_Sbus_solver().copy()
     pv = grid.get_pv_solver()
     pq = grid.get_pq_solver()
     slack = grid.get_slack_ids_solver()
@@ -67,7 +91,7 @@ def load_case(name="case14"):
     }
 
 
-def print_acpf_timings(timings, label="Timings"):
+def print_acpf_timings(timings: AcPfTimings, label: str = "Timings") -> None:
     """Hierarchical breakdown of an ``AcPfTimings`` (single power flow):
 
     total, then the 4 coarse buckets it's made of, then each bucket's own
@@ -102,7 +126,8 @@ def print_acpf_timings(timings, label="Timings"):
     print(f"    Copy V to host        : {timings.t_copy_v_to_host_ms:9.3f}")
 
 
-def print_batch_timings(timings, label="Timings", unit="item", unit_plural=None):
+def print_batch_timings(timings: BatchTimings, label: str = "Timings", unit: str = "item",
+                        unit_plural: str | None = None) -> None:
     """Hierarchical breakdown of a ``BatchTimings`` (contingency / injection
     sweep): total, then the 4 coarse buckets, then each bucket's sub-steps.
 
@@ -153,7 +178,7 @@ def print_batch_timings(timings, label="Timings", unit="item", unit_plural=None)
           f"({1000. / timings.t_per_contingency_ms:.0f} {unit_plural}/s)")
 
 
-def branch_data(grid):
+def branch_data(grid: LSGrid) -> tuple[BranchDataArgs, int, int]:
     """Effective pi-model branch admittances for ``set_branch_data``.
 
     Branches are ordered lines-then-trafos: branch index ``c < n_lines`` is
@@ -176,5 +201,5 @@ def branch_data(grid):
     ytt_eff = np.concatenate((lines.get_yac_eff_22().copy(), trafos.get_yac_eff_22().copy()))
     vn_kv = grid.get_bus_vn_kv().copy()
     sn_mva = grid.get_sn_mva()
-    args = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, vn_kv, sn_mva)
+    args: BranchDataArgs = (branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, vn_kv, sn_mva)
     return args, len(lines), len(trafos)

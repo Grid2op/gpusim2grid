@@ -4,15 +4,16 @@
 
 import os
 import warnings
+
 import numpy as np
-from scipy.sparse import csr_matrix
-from tqdm import tqdm
-from matpowercaseframes import CaseFrames
+from get_init_method import get_init_method
 from lightsim2grid.network import init_from_matpower
+from matpowercaseframes import CaseFrames
 from scenario_utils import (
     get_args,
 )
-from get_init_method import get_init_method
+from scipy.sparse import csr_matrix
+from tqdm import tqdm
 
 
 class KCLChecker(object):
@@ -392,11 +393,7 @@ if __name__ == "__main__":
     # 1. is available directly in python
     # 2. has naturally the same order as the input matpower caseframe
     
-    from ls_injection import (    
-        BASE_EXPE_NAME,
-        PF_ALGO,
-        REF_PATH
-    )
+    from ls_injection import BASE_EXPE_NAME, PF_ALGO, REF_PATH
     args = get_args().parse_args()
     nb_pf_total = int(args.nb_pf)
     seed = int(args.seed)

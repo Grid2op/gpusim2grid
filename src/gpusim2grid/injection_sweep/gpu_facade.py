@@ -9,39 +9,75 @@ re-solves the network on the GPU for many (P, Q) injection profiles in parallel.
 It is a thin facade over :class:`_InjectionSweepSolver`.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
+
 import numpy as np
 
+from .. import _gpusim2grid as _cpp
+from .._ls2g_utils import (
+    _validate_precision,
+    build_bus_injections,
+    conflicting_gen_v_rows,
+    extract_branch_data,
+    extract_grid_arrays,
+    extract_injection_elements,
+    grid_from_pandapower,
+)
+from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
 from ..contingency_analysis._scheduling import check_linear_solver_args
 from . import (
     PhysicalChecksFacadeMixin,
     SchedulingFacadeMixin,
+    _check_ir_n_steps,
     _InjectionSweepSolver,
     _normalize_device,
-    _resolve_reordering_alg,
     _resolve_matching_alg,
     _resolve_pivot_epsilon_alg,
-    _check_ir_n_steps,
+    _resolve_reordering_alg,
 )
-from .._ls2g_utils import (
-    extract_grid_arrays,
-    extract_branch_data,
-    extract_injection_elements,
-    build_bus_injections,
-    conflicting_gen_v_rows,
-    grid_from_pandapower,
-    _validate_precision,
-)
-from .. import _gpusim2grid as _cpp
-from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
+
+if TYPE_CHECKING:
+    from pandapower.auxiliary import pandapowerNet
+    from typing_extensions import CapsuleType
+
+    from .._gpusim2grid import (
+        BatchTimings,
+        ContingencySolverType,
+        MatchingAlg,
+        OuterRowResult,
+        PivotEpsilonAlg,
+        ReorderingAlg,
+    )
+    from .._ls2g_utils import InjectionElements
+    from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
+    from .._typing import ArrayLike, ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
+    from ..contingency_analysis._scheduling import SchedulingArg
+    from ..enums import (
+        LinearSolverKindLike,
+        MatchingAlgorithmLike,
+        OuterLoopsBackendLike,
+        PivotEpsilonAlgorithmLike,
+        PrecisionLike,
+        ReorderingAlgorithmLike,
+        StrategyLike,
+    )
+    from . import _DeviceBuffer
 
 __all__ = ["InjectionSweepGPU"]
 
+#: ``grid`` argument of the facade: a solved lightsim2grid grid, or the explicit
+#: ``(Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq)`` arrays
+GridInput: TypeAlias = "LSGrid | tuple[Any, ...] | list[Any]"
 
-def _have_bridge():
+
+def _have_bridge() -> bool:
     return getattr(_cpp, "have_ls2g_bridge", False)
 
 
-class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
+class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
+                        SchedulingFacadeMixin[_InjectionSweepSolver]):
     """Batch injection sweep on the GPU, seeded from a CPU base-case solve.
 
     By default (``use_bridge=None`` auto-detects the compiled lightsim2grid
@@ -213,9 +249,9 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         Run the grid's own outer loops (lightsim2grid's ``NROuter_*`` / ``NROuterDist_*``) on every
         row; see :class:`ScenarioSweepGPU`. Requires ``scheduling="continuous"`` and
         ``nb_iter_per_round=1``, by design (neither is planned to change); pass
-        ``ir_n_steps=1`` with it (see there). Each row's generator targets are the ones :meth:`set_injections_from_elements` gives. With
-        ``init_from_n_powerflow`` (default) the rows resume from where the
-        grid's own solve left its loops. :meth:`get_outer_results`.
+        ``ir_n_steps=1`` with it (see there). Each row's generator targets are the ones
+        :meth:`set_injections_from_elements` gives. With ``init_from_n_powerflow`` (default)
+        the rows resume from where the grid's own solve left its loops. :meth:`get_outer_results`.
     outer_loops_backend : OuterLoopsBackend or {"host", "device"}, default OuterLoopsBackend.HOST
         Where the outer loops run with ``outer_loops=True`` (docs/outer_loops_on_device.md):
         ``"host"`` is lightsim2grid's loops ported on the host, ``"device"`` CUDA kernels. A grid
@@ -246,17 +282,39 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
     >>> V_batch = sweep.compute(batch_size=512)
     """
 
-    def __init__(self, grid, *, init_from_n_powerflow=True, precision="fp64",
-                 nb_iter=4, max_iter_base=10, tol_base=1e-8, device=None,
-                 auto_branch_data=True, use_bridge=None, reordering_alg=None,
-                 matching_alg=None, pivot_epsilon_alg=None, ir_n_steps=0,
-                 linear_solver=None, linear_solver_options=None, diagnostics=None,
-                 cudss_tail=None, own_lu_tail=None, debug_base_case=False,
-                 scaling_max_voltage_change=None, max_dVa=None, max_dVm=None,
-                 use_distributed_slack=True,
-                 compute_physical_violations=False, scheduling=None,
-                 nb_iter_per_round=1, tol=None, outer_loops=False, keep_outer_trace=False,
-                 outer_loops_backend=OuterLoopsBackend.HOST):
+    _inner: _InjectionSweepSolver
+    _outer_loops: bool
+    _outer_loops_backend: OuterLoopsBackend
+    _elements: InjectionElements | None
+    _grid: LSGrid | None
+    _init_from_n_powerflow: bool
+    _last_residuals: _DeviceBuffer | None
+    _gen_p_rows: FloatArray | None
+    _gen_v: NDArray[np.float64]
+
+    def __init__(self, grid: GridInput, *, init_from_n_powerflow: bool = True,
+                 precision: PrecisionLike | None = "fp64",
+                 nb_iter: int = 4, max_iter_base: int = 10, tol_base: float = 1e-8,
+                 device: int | str | None = None,
+                 auto_branch_data: bool = True, use_bridge: bool | None = None,
+                 reordering_alg: ReorderingAlgorithmLike | ReorderingAlg | None = None,
+                 matching_alg: MatchingAlgorithmLike | MatchingAlg | None = None,
+                 pivot_epsilon_alg: PivotEpsilonAlgorithmLike | PivotEpsilonAlg | None = None,
+                 ir_n_steps: IntLike = 0,
+                 linear_solver: LinearSolverKindLike | None = None,
+                 linear_solver_options: OwnLuOptionsArg = None,
+                 diagnostics: DiagnosticsArg = None,
+                 cudss_tail: CudssTailArg = None,
+                 own_lu_tail: OwnLuTailArg = None,
+                 debug_base_case: bool = False,
+                 scaling_max_voltage_change: bool | None = None, max_dVa: float | None = None,
+                 max_dVm: float | None = None,
+                 use_distributed_slack: bool = True,
+                 compute_physical_violations: bool = False, scheduling: SchedulingArg | None = None,
+                 nb_iter_per_round: int = 1, tol: float | None = None,
+                 outer_loops: bool = False, keep_outer_trace: bool = False,
+                 outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST,
+                 ) -> None:
         _validate_precision(precision)
         check_linear_solver_args(linear_solver, reordering_alg, matching_alg)
         self._outer_loops = bool(outer_loops)
@@ -401,8 +459,10 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         self._apply_physical_checks_kwargs(compute_physical_violations)
 
     # ------------------------------------------------------------------ spec
-    def set_branch_data(self, branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
-                        bus_vn_kv, sn_mva):
+    def set_branch_data(self, branch_from: IntArray, branch_to: IntArray,
+                        yff_eff: ComplexArray, yft_eff: ComplexArray,
+                        ytf_eff: ComplexArray, ytt_eff: ComplexArray,
+                        bus_vn_kv: FloatArray, sn_mva: float) -> None:
         """Store π-model branch admittances (explicit-array mode only).
 
         Grid mode extracts this automatically (unless ``auto_branch_data``
@@ -412,7 +472,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         self._inner.set_branch_data(branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff,
                                     bus_vn_kv, sn_mva)
 
-    def set_injections(self, p_mw, q_mvar, sn_mva):
+    def set_injections(self, p_mw: ArrayLike, q_mvar: ArrayLike, sn_mva: float) -> None:
         """Store the (n_scenarios, n_bus) MW / MVAr injection arrays.
 
         ``p_mw``/``q_mvar`` are *net per-bus* injections in **AC-solver** bus
@@ -428,7 +488,8 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         if self._outer_loops:
             self._inner._s.set_outer_gen_p_rows([])
 
-    def set_injections_from_elements(self, load_p, load_q, gen_p):
+    def set_injections_from_elements(self, load_p: ArrayLike, load_q: ArrayLike,
+                                     gen_p: ArrayLike) -> None:
         """Store per-element injections, mirroring lightsim2grid's own batch API.
 
         Same inputs as lightsim2grid's ``TimeSeries.compute_Vs``: one row per
@@ -479,24 +540,24 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
             self._inner._s.set_outer_gen_p_rows(np.ascontiguousarray(self._gen_p_rows))
 
     @property
-    def outer_loops_backend(self):
+    def outer_loops_backend(self) -> OuterLoopsBackend:
         """str: where the outer loops run, ``"host"`` or ``"device"`` (construction-time only)."""
         return self._outer_loops_backend
 
     @property
-    def outer_loops(self):
+    def outer_loops(self) -> bool:
         """bool: whether the grid's own outer loops run on every row (see
         :class:`ScenarioSweepGPU`'s ``outer_loops``)."""
         return self._outer_loops
 
-    def get_outer_results(self):
+    def get_outer_results(self) -> list[OuterRowResult]:
         """Per row, the outcome of its outer loops (see
         :meth:`ScenarioSweepGPU.get_outer_results`). Needs ``outer_loops=True``."""
         if not self._outer_loops:
             raise RuntimeError("get_outer_results() needs outer_loops=True")
         return self._inner._s.get_outer_results()
 
-    def set_gen_v(self, gen_v):
+    def set_gen_v(self, gen_v: ArrayLike) -> None:
         """Store per-scenario generator target voltage magnitude (vm_pu, NOT kV).
 
         Mirrors lightsim2grid's ``modify_gen_v``: unlike
@@ -538,8 +599,10 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
             raise RuntimeError(
                 "set_gen_v() needs a lightsim2grid grid; explicit-array "
                 "(tuple) mode has no generators to read.")
-        gen_v = np.ascontiguousarray(gen_v, dtype=np.float64)
-        bad = conflicting_gen_v_rows(gen_v, self._elements.gen_v_bus, self._inner.is_vm_fixed_bus,
+        gen_v_arr = np.ascontiguousarray(gen_v, dtype=np.float64)
+        # always filled by extract_injection_elements (None only as a dataclass default)
+        gen_v_bus = cast("IntArray", self._elements.gen_v_bus)
+        bad = conflicting_gen_v_rows(gen_v_arr, gen_v_bus, self._inner.is_vm_fixed_bus,
                                      vc_group_of_bus=self._inner.vc_group_of_bus,
                                      vc_pinned_v_set=self._inner.vc_pinned_v_set)
         if bad.any():
@@ -550,11 +613,11 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
                 "generators regulating the same bus with different set-points): no V "
                 "satisfies both. Give co-located generators the same vm_pu, or "
                 "NaN for all but one of them.")
-        self._inner.set_gen_v(gen_v, self._elements.gen_v_bus)
-        self._gen_v = gen_v
+        self._inner.set_gen_v(gen_v_arr, gen_v_bus)
+        self._gen_v = gen_v_arr
         self._push_gen_pv_release_targets()
 
-    def compute(self, batch_size=512):
+    def compute(self, batch_size: int = 512) -> CapsuleType:
         """Solve every scenario; return DLPack (n_scenarios, n_bus) complex.
 
         The capsule aliases live GPU memory; clone before the next ``compute()``
@@ -565,39 +628,39 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         self._last_residuals = self._inner.residuals
         return self._inner.v_results_dlpack()
 
-    def last_residuals(self):
+    def last_residuals(self) -> NDArray[Any]:
         """``‖F‖∞`` per scenario from the most recent :meth:`compute`."""
         if self._last_residuals is None:
             raise RuntimeError("Call compute() before last_residuals().")
         return self._last_residuals.to_numpy()
 
-    def compute_flows(self):
+    def compute_flows(self) -> None:
         """Compute branch currents (``or_amps`` / ``ex_amps``) after compute()."""
         self._inner.compute_flows()
 
     # ----------------------------------------------------------- pass-through
     @property
-    def or_amps(self):
+    def or_amps(self) -> _DeviceBuffer:
         return self._inner.or_amps
 
     @property
-    def ex_amps(self):
+    def ex_amps(self) -> _DeviceBuffer:
         return self._inner.ex_amps
 
     @property
-    def V_results(self):
+    def V_results(self) -> _DeviceBuffer:
         return self._inner.V_results
 
     @property
-    def strategy(self):
+    def strategy(self) -> str:
         return self._inner.strategy
 
     @strategy.setter
-    def strategy(self, value):
+    def strategy(self, value: StrategyLike | ContingencySolverType) -> None:
         self._inner.strategy = value
 
     @property
-    def reordering_alg(self):
+    def reordering_alg(self) -> str | ReorderingAlg:
         """cuDSS CUDSS_CONFIG_REORDERING_ALG choice (str). Takes effect on the
         next compute() (which always reruns cuDSS ANALYSIS). One of 'default'
         (default), 'amd', 'nested_dissection', 'none'. 'btf_colamd'/'colamd'
@@ -606,11 +669,11 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         return self._inner.reordering_alg
 
     @reordering_alg.setter
-    def reordering_alg(self, value):
+    def reordering_alg(self, value: ReorderingAlgorithmLike | ReorderingAlg) -> None:
         self._inner.reordering_alg = value
 
     @property
-    def matching_alg(self):
+    def matching_alg(self) -> str | MatchingAlg:
         """cuDSS CUDSS_CONFIG_MATCHING_ALG choice (str). Takes effect on the
         next compute() (which always reruns cuDSS ANALYSIS). 'none' (default)
         is the only value cuDSS accepts in this class's uniform-batch mode --
@@ -618,48 +681,48 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         return self._inner.matching_alg
 
     @matching_alg.setter
-    def matching_alg(self, value):
+    def matching_alg(self, value: MatchingAlgorithmLike | MatchingAlg) -> None:
         self._inner.matching_alg = value
 
     @property
-    def pivot_epsilon_alg(self):
+    def pivot_epsilon_alg(self) -> str | PivotEpsilonAlg:
         """cuDSS CUDSS_CONFIG_PIVOT_EPSILON_ALG choice (str). Takes effect on
         the next compute() (which always reruns cuDSS ANALYSIS). One of
         'default' (default), 'scaled', 'static'."""
         return self._inner.pivot_epsilon_alg
 
     @pivot_epsilon_alg.setter
-    def pivot_epsilon_alg(self, value):
+    def pivot_epsilon_alg(self, value: PivotEpsilonAlgorithmLike | PivotEpsilonAlg) -> None:
         self._inner.pivot_epsilon_alg = value
 
     @property
-    def ir_n_steps(self):
+    def ir_n_steps(self) -> int:
         """int: cuDSS ``CUDSS_CONFIG_IR_N_STEPS``, iterative refinement steps per
         batch solve (0 = none). Takes effect on the next :meth:`compute`."""
         return self._inner.ir_n_steps
 
     @ir_n_steps.setter
-    def ir_n_steps(self, value):
+    def ir_n_steps(self, value: IntLike) -> None:
         self._inner.ir_n_steps = value
 
     @property
-    def timings(self):
+    def timings(self) -> BatchTimings:
         return self._inner.timings
 
     @property
-    def n_scenarios(self):
+    def n_scenarios(self) -> int:
         return self._inner.n_scenarios
 
     @property
-    def n_branches(self):
+    def n_branches(self) -> int:
         return self._inner.n_branches
 
     @property
-    def n_bus(self):
+    def n_bus(self) -> int:
         return self._inner.n_bus
 
     @property
-    def n_loads(self):
+    def n_loads(self) -> int:
         """Column count :meth:`set_injections_from_elements` expects for load_p/q."""
         if self._elements is None:
             raise RuntimeError(
@@ -667,7 +730,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         return self._elements.n_load
 
     @property
-    def n_gens(self):
+    def n_gens(self) -> int:
         """Column count :meth:`set_injections_from_elements` expects for gen_p."""
         if self._elements is None:
             raise RuntimeError(
@@ -676,12 +739,13 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin, SchedulingFacadeMixin):
         return self._elements.n_gen
 
     @property
-    def solver(self):
+    def solver(self) -> _InjectionSweepSolver:
         """The underlying :class:`_InjectionSweepSolver` (escape hatch)."""
         return self._inner
 
     # --------------------------------------------------------------- factory
     @classmethod
-    def from_pandapower(cls, net, solver_type="KLU", **kwargs):
+    def from_pandapower(cls, net: pandapowerNet, solver_type: str = "KLU",
+                        **kwargs: Any) -> InjectionSweepGPU:
         grid = grid_from_pandapower(net, solver_type=solver_type)
         return cls(grid, **kwargs)
