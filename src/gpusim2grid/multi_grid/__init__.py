@@ -4,11 +4,12 @@
 
 """A security analysis of P grids at once (snapshots of one network) on one union pattern.
 
-Work in progress: docs/dev_notes/multi_network_plan.md. Today only the union numbering (step 0).
+Plan and known limitations: docs/dev_notes/multi_network_plan.md.
 """
 
 from __future__ import annotations
 
+from ._facade import MultiGridContingencyAnalysisGPU
 from ._union import BranchKey, BusKey, GridKeys, GridUnion, grid_keys
 
-__all__ = ["BranchKey", "BusKey", "GridKeys", "GridUnion", "grid_keys"]
+__all__ = ["BranchKey", "BusKey", "GridKeys", "GridUnion", "MultiGridContingencyAnalysisGPU", "grid_keys"]

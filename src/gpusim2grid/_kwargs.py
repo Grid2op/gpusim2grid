@@ -24,9 +24,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
-    from ._gpusim2grid import MatchingAlg, PivotEpsilonAlg, ReorderingAlg
+    from collections.abc import Callable
+
+    from ._gpusim2grid import LinearSolver, MatchingAlg, PivotEpsilonAlg, ReorderingAlg
     from ._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
-    from ._typing import IntLike
+    from ._typing import IntLike, LSGrid
     from .contingency_analysis._scheduling import SchedulingArg
     from .contingency_analysis._strategies import StrategyConditionLike
     from .enums import (
@@ -39,10 +41,12 @@ if TYPE_CHECKING:
         ReorderingAlgorithmLike,
         StrategyLike,
     )
+    from .multi_grid import GridKeys
 
 __all__ = [
     "AcPfKwargs",
     "BatchPowerFlowKwargs",
+    "MultiGridContingencyAnalysisKwargs",
     "ContingencyAnalysisKwargs",
     "InjectionSweepKwargs",
     "ScenarioSweepKwargs",
@@ -153,3 +157,19 @@ class BatchPowerFlowKwargs(_BaseCaseKwargs, _CudssKwargs, _BatchKwargs, total=Fa
     snapshot_jacobian: bool
     gen_v_conflict_tol: float
     batch_size: int | None
+
+
+class MultiGridContingencyAnalysisKwargs(TypedDict, total=False):
+    """``MultiGridContingencyAnalysisGPU(grids, **kwargs)``."""
+
+    keys: Callable[[LSGrid], GridKeys]
+    batch_size: IntLike
+    nb_iter: IntLike
+    tol: float
+    linear_solver: LinearSolverKindLike | LinearSolver | None
+    ir_n_steps: IntLike
+    max_iter_base: IntLike
+    tol_base: float
+    outer_loops: bool
+    outer_loops_backend: OuterLoopsBackendLike
+    device: IntLike

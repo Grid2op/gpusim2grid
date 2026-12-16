@@ -21,6 +21,8 @@ from gpusim2grid import (
     ContingencyAnalysisKwargs,
     InjectionSweepGPU,
     InjectionSweepKwargs,
+    MultiGridContingencyAnalysisGPU,
+    MultiGridContingencyAnalysisKwargs,
     ScenarioSweepGPU,
     ScenarioSweepKwargs,
 )
@@ -34,13 +36,14 @@ CASES: list[tuple[Callable[..., Any], type]] = [
     (ContingencyAnalysisGPU, ContingencyAnalysisKwargs),
     (InjectionSweepGPU, InjectionSweepKwargs),
     (ScenarioSweepGPU, ScenarioSweepKwargs),
+    (MultiGridContingencyAnalysisGPU, MultiGridContingencyAnalysisKwargs),
 ]
 
 
 def _keyword_parameters(entry: Callable[..., Any]) -> set[str]:
-    """Every parameter of ``entry`` but ``self`` / ``cls`` and the grid."""
+    """Every parameter of ``entry`` but ``self`` / ``cls`` and the grid(s)."""
     params = inspect.signature(entry).parameters
-    return {name for name in params if name not in ("self", "cls", "grid")}
+    return {name for name in params if name not in ("self", "cls", "grid", "grids")}
 
 
 @pytest.mark.parametrize(("entry", "kwargs_type"), CASES, ids=lambda c: getattr(c, "__qualname__", str(c)))
@@ -65,6 +68,7 @@ def _unpacks(
     inj: InjectionSweepKwargs,
     ss: ScenarioSweepKwargs,
     bpf: BatchPowerFlowKwargs,
+    mg: MultiGridContingencyAnalysisKwargs,
 ) -> None:
     """Never called: pyright checks every key's value type against the constructor's."""
     AcPfGPU(grid, **acpf)
@@ -72,3 +76,4 @@ def _unpacks(
     InjectionSweepGPU(grid, **inj)
     ScenarioSweepGPU(grid, **ss)
     BatchPowerFlow.from_lsgrid(grid, **bpf)
+    MultiGridContingencyAnalysisGPU([grid], **mg)

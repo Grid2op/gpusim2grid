@@ -275,7 +275,7 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
 
 ## 4. Known limitations (kept up to date: update with every step)
 
-As of step 4 (2026-12-16). "Refused" = a clear error at construction, never a wrong result.
+As of step 4 and the facade (2026-12-16). "Refused" = a clear error at construction, never a wrong result.
 
 **Refused, could come on the same structure**
 
@@ -289,6 +289,7 @@ As of step 4 (2026-12-16). "Refused" = a clear error at construction, never a wr
 | outer-loop and plain grids mixed; distributed and single slack mixed | `merge_ledgers` | probably never needed: one day shares one algorithm |
 | gradients (`keep_final_jacobian`), rows resumed from other rows' points (strategies, actions), per-row targets | the hook | the adjoint store by snapshot; the strategy points by snapshot |
 | physical checks, limit violations, `redistribute_slack`, `direct_base_case_factors`, array (tuple) mode, `keep_outer_trace` | not exposed | step 5 (violations) first; the rest on demand |
+| chunked scheduling, `handle_disconnected_grid=False`, unsolved grids (`init_from_n_powerflow=False`), `nb_iter_per_round > 1` | not exposed by the facade (the session takes them, untested) | a test each against `ContingencyAnalysisGPU` |
 
 **Accepted, worth knowing**
 
@@ -298,9 +299,9 @@ As of step 4 (2026-12-16). "Refused" = a clear error at construction, never a wr
 - **Bus key** = (voltage level, rank of the bus in it): a split shifts the ranks after it, so the
   union grows (a cost, never a result). A key by smallest busbar section would keep it minimal;
   `GridUnion.build(keys=...)` takes one.
-- **No facade, no results in each grid's numbering yet** (step 5): V comes back on the union buses;
-  no flows, no violations. `get_V_results()` downloads every row (~30 GB at 24 snapshots x every
-  branch of a 7k-bus grid): use `get_V_rows(rows)`.
+- **Results: V, statuses, iterations, residuals, the loops' results** (`MultiGridContingencyAnalysisGPU`,
+  per grid in its own numbering; `get_V(p, rows)` downloads only those rows). No flows, no
+  violations yet (step 5).
 - **No speed-up on a full N-1 of a 7k-bus grid** (section 7): the tail rounds go, the work stays.
   The `residual` phase grows by ~1 s, not attributed yet.
 

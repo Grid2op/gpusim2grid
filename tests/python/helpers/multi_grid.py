@@ -197,3 +197,11 @@ def ieee14_standby_svc_series() -> list[Snapshot]:
             raise RuntimeError("a snapshot of the standby-SVC series did not converge")
         out.append(Snapshot(f"standby_{low}_{high}", grid))
     return out
+
+
+def n1_contingencies(grid: LSGrid) -> list[list[int]]:
+    """Every connected branch of ``grid`` alone, in its branch ids (lines then trafos)."""
+    lines = [i for i, el in enumerate(grid.get_lines()) if el.connected_global]
+    n_lines = len(grid.get_lines())
+    trafos = [n_lines + i for i, el in enumerate(grid.get_trafos()) if el.connected_global]
+    return [[b] for b in lines + trafos]
