@@ -9,6 +9,7 @@
 #include <string>
 #include <tuple>
 
+#include "../ledger_extend.hpp"   // reserve_stranded_controller_slots
 #include "../ls2g_bridge.hpp"   // extract_outer_inputs, extract_ledger_data, resolve_scaling_policy
 
 namespace multi_grid {
@@ -59,6 +60,9 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
             V0 = grid.get_V_solver(); Sbus = grid.get_Sbus_solver();
             slack = grid.get_slack_ids_solver_numpy(); pv = grid.get_pv_solver_numpy(); pq = grid.get_pq_solver_numpy();
             ledgers.push_back(extract_ledger_data(grid, presolved_v, tol));
+            // as the contingency analysis' factory: a slot per lone remote regulator, so a row
+            // stranding its group repurposes its voltage row by value (handle_disconnected_grid)
+            reserve_stranded_controller_slots(ledgers.back());
         }
         const int n = static_cast<int>(ybus.back().rows());
         if (n == 0) throw std::invalid_argument("extract_multi_grid_inputs: grid " + std::to_string(p) + " is not solved");

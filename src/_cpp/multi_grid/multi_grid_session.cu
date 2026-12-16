@@ -63,8 +63,6 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
     for (std::size_t p = 0; p < P; ++p) {
         LedgerData L = snapshot_ledger(in_.U, p);
         if (L.outer_loops) refuse(p, "outer loops are step 4 of the multi-grid plan, not supported yet");
-        if (!L.vc_bus.empty() || !L.hvdc_bus1.empty())
-            refuse(p, "VoltageControl / HVDC droop need per-grid tables (step 3b), not supported yet");
         if (!in_.U.ledger.slack_participant_buses.empty())
             L.slack_participant_buses = in_.U.ledger.slack_participant_buses;
         ledgers_.push_back(std::move(L));
@@ -99,6 +97,12 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
             opt_.presolved_v, /*diag_stop_before_state_correction=*/false,
             ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt_.ir_n_steps,
             /*debug_base_case=*/false, s.scaling, s.max_dVa, s.max_dVm);
+    }
+    // every grid's VoltageControl / HVDC droop tables, by snapshot (the driver's own are grid 0's)
+    if (P > 1) {
+        std::vector<const AcPfNrState*> states;
+        for (const auto& b : bases_) states.push_back(b->state_.get());
+        driver_base_->state_->adopt_snapshot_features(states);
     }
     const AcPfNrState& b0 = *driver_base_->state_;
     for (std::size_t p = 0; p < P; ++p) {
