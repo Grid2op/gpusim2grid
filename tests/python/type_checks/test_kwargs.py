@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -25,14 +25,15 @@ from gpusim2grid import (
     ScenarioSweepKwargs,
 )
 from gpusim2grid._typing import LSGrid
-from gpusim2grid.differentiable import BatchPowerFlow
+
+if TYPE_CHECKING:  # needs torch, an optional extra: imported by its own test only
+    from gpusim2grid.differentiable import BatchPowerFlow
 
 CASES: list[tuple[Callable[..., Any], type]] = [
     (AcPfGPU, AcPfKwargs),
     (ContingencyAnalysisGPU, ContingencyAnalysisKwargs),
     (InjectionSweepGPU, InjectionSweepKwargs),
     (ScenarioSweepGPU, ScenarioSweepKwargs),
-    (BatchPowerFlow.from_lsgrid, BatchPowerFlowKwargs),
 ]
 
 
@@ -48,6 +49,13 @@ def test_kwargs_keys_are_the_parameters(entry: Callable[..., Any], kwargs_type: 
     params = _keyword_parameters(entry)
     assert keys == params, f"missing: {sorted(params - keys)}, not a parameter: {sorted(keys - params)}"
     assert not getattr(kwargs_type, "__required_keys__", set()), "every key is optional (total=False)"
+
+
+def test_batch_power_flow_kwargs_keys_are_the_parameters() -> None:
+    pytest.importorskip("torch")
+    from gpusim2grid.differentiable import BatchPowerFlow
+
+    test_kwargs_keys_are_the_parameters(BatchPowerFlow.from_lsgrid, BatchPowerFlowKwargs)
 
 
 def _unpacks(
