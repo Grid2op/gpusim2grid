@@ -26,10 +26,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _merge(grids: list[LSGrid]) -> tuple[GridUnion, dict[str, Any]]:
+def _merge(grids: list[LSGrid], outer: bool = False) -> tuple[GridUnion, dict[str, Any]]:
     union = GridUnion.build(grids)
     maps = [m.tolist() for m in union.solver_to_union]
-    return union, _gpusim2grid._merge_ledgers(grids, maps, union.n_bus)  # pyright: ignore[reportPrivateUsage]
+    return union, _gpusim2grid._merge_ledgers(grids, maps, union.n_bus, outer=outer)  # pyright: ignore[reportPrivateUsage]
+
+
+#: the series merged: (fixture, outer-loop ledgers)
+SERIES = [("ieee14_day", False), ("ieee14_vc_day", False), ("ieee14_vc_outer_day", True)]
 
 
 def _pattern(outer: list[int], inner: list[int]) -> set[tuple[int, int]]:
@@ -54,9 +58,10 @@ def test_one_grid_is_its_own_ledger(ieee14_day, n_copies):
         assert u["absent"][p] == []
 
 
-def test_every_grid_solves_its_own_system(ieee14_day):
-    grids = [s.grid for s in ieee14_day]
-    _, u = _merge(grids)
+@pytest.mark.parametrize(("series", "outer"), SERIES)
+def test_every_grid_solves_its_own_system(request, series, outer):
+    grids = [s.grid for s in request.getfixturevalue(series)]
+    _, u = _merge(grids, outer)
     dim = u["dim_J"]
     union_pattern = _pattern(u["J_outer"], u["J_inner"])
     expected_pattern: set[tuple[int, int]] = set()
@@ -84,6 +89,58 @@ def test_every_grid_solves_its_own_system(ieee14_day):
         assert not mp[np.ix_(row_of, ac)].any() and not mp[np.ix_(ar, col_of)].any()
     # nothing in the union pattern that no grid uses
     assert union_pattern == expected_pattern
+
+
+@pytest.mark.parametrize(("series", "outer"), SERIES)
+def test_every_grid_keeps_its_diagonal(request, series, outer):
+    """Each grid's own pivots (row i, column i) stay on the union's diagonal, so the own LU's
+    static pivots and lightsim2grid's ordering constraints still name the grid's own pairs."""
+    grids = [s.grid for s in request.getfixturevalue(series)]
+    _, u = _merge(grids, outer)
+    assert u["off_diagonal"] == [0] * len(grids)
+    for p in range(len(grids)):
+        assert u["row_of"][p] == u["col_of"][p]
+        # what both lack is pinned on the diagonal
+        has = set(u["row_of"][p])
+        assert [(r, c) for r, c in u["absent"][p] if r not in has and c not in has] == [
+            (k, k) for k in range(u["dim_J"]) if k not in has]
+
+
+@pytest.mark.parametrize(("series", "outer"), SERIES)
+def test_every_grid_keeps_its_ordering_constraints(request, series, outer):
+    grids = [s.grid for s in request.getfixturevalue(series)]
+    _, u = _merge(grids, outer)
+    distinct = u["ord_n_constraints"]
+    per_grid = [g["ord_n_constraints"] for g in u["grids"]]
+    assert max(per_grid) <= distinct <= sum(per_grid)
+
+
+@pytest.mark.parametrize(("series", "outer"), SERIES)
+def test_the_bus_maps_agree_with_every_grid(request, series, outer):
+    grids = [s.grid for s in request.getfixturevalue(series)]
+    _, u = _merge(grids, outer)
+    for g in u["grids"]:
+        for key in ("p_row_of_bus", "q_row_of_bus", "theta_col_of_bus", "vm_col_of_bus"):
+            own = np.asarray(g[key])
+            has = own >= 0
+            assert_array_equal(np.asarray(u[key])[has], own[has])
+
+
+def test_a_group_is_keyed_by_its_controllers(ieee14_vc_day):
+    """The pair's group has a second controller: its custom rows and Q columns are the single
+    remote regulator's plus one, whatever order lightsim2grid gives them in."""
+    by = {s.name: i for i, s in enumerate(ieee14_vc_day)}
+    _, u = _merge([s.grid for s in ieee14_vc_day])
+    one, pair = u["grids"][by["remote"]], u["grids"][by["remote_pair"]]
+    assert one["vc_reg_bus"] == pair["vc_reg_bus"]
+    assert set(one["vc_q_col"]) < set(pair["vc_q_col"])
+    rows_one = {*one["vc_v_rows"], *(r for rs in one["vc_share_rows"] for r in rs)}
+    rows_pair = {*pair["vc_v_rows"], *(r for rs in pair["vc_share_rows"] for r in rs)}
+    assert rows_one < rows_pair
+    assert rows_pair == set(pair["vc_q_col"])   # each custom row on its controller's diagonal
+    # the single regulator's grid pins the second controller's row and column on the diagonal
+    ((extra,),) = [set(pair["vc_q_col"]) - set(one["vc_q_col"])]
+    assert (extra, extra) in u["absent"][by["remote"]]
 
 
 def test_a_bus_split_adds_its_rows_to_the_others_as_absent(ieee14_day):
