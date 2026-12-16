@@ -374,3 +374,12 @@ def test_rerun_reuses_the_driver():
     mg.add_contingencies_by_branch_id([c[:5] for c in ctgs])
     mg.compute()
     assert mg._s.driver_build_counter == 3
+
+
+def test_build_timings(ieee14_day):
+    """The construction's phases, in order, each a wall time."""
+    mg = MultiGridContingencyAnalysisGPU([s.grid for s in ieee14_day[:2]], batch_size=BATCH)
+    t = mg.build_timings
+    assert list(t)[:2] == ["keys and union numbering", "grid inputs and ledger merge"]
+    assert {"base states", "union Ybus", "N states and masks"} <= set(t)
+    assert all(v >= 0 for v in t.values())

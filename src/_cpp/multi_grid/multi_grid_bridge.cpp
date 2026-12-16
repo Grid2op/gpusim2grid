@@ -5,6 +5,7 @@
 #include "multi_grid_bridge.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -188,9 +189,17 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
     if (branch_to_union.size() != grids.size())
         throw std::invalid_argument("make_multi_grid_session: one branch map per grid");
     const bool init = options.init_from_n_powerflow;
+    std::vector<std::pair<std::string, double>> build_ms;
+    auto t_phase = std::chrono::steady_clock::now();
+    auto mark = [&](const char* what) {
+        const auto now = std::chrono::steady_clock::now();
+        build_ms.emplace_back(what, std::chrono::duration<double, std::milli>(now - t_phase).count());
+        t_phase = now;
+    };
     MultiGridInputs in = extract_multi_grid_inputs(grids, solver_to_union, n_union_bus, options.outer_loops,
                                                    /*resume_from_n=*/options.outer_loops && init,
                                                    /*presolved_v=*/init, options.tol_base);
+    mark("grid inputs and ledger merge");
     // the outer loops: each grid's device model, as a single-grid contingency analysis builds it
     // (init_from_n_powerflow: resumed from where its own solve left its loops)
     std::vector<std::shared_ptr<outer::OuterHook>> models;
@@ -199,6 +208,7 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
         opt.resume_from_n = init;
         for (std::size_t p = 0; p < grids.size(); ++p)
             models.push_back(outer::make_device_outer_model(*grids[p], in.own_ledgers[p], opt));
+        mark("outer models");
     }
     std::vector<SnapshotGraph> graphs;
     for (std::size_t p = 0; p < grids.size(); ++p) {
@@ -218,7 +228,12 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
         g.branch_to_union = branch_to_union[p];
         graphs.push_back(std::move(g));
     }
-    return std::make_shared<MultiGridContingencySession>(std::move(in), std::move(graphs), options, std::move(models));
+    mark("graphs, branch data, limits");
+    auto session = std::make_shared<MultiGridContingencySession>(std::move(in), std::move(graphs), options,
+                                                                 std::move(models));
+    build_ms.insert(build_ms.end(), session->build_ms.begin(), session->build_ms.end());
+    session->build_ms = std::move(build_ms);
+    return session;
 }
 
 }  // namespace multi_grid
