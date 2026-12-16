@@ -1,0 +1,194 @@
+# Multi-network security analysis: P grids, one pattern, one batch
+
+Status: **plan, nothing implemented** (branch `feat/multi-network`, 2026-12-16).
+
+## 1. Goal
+
+A security analysis of **P networks at once**: typically the snapshots of one day (every 15 min
+/ hour) of the same grid. Each snapshot has its own topology, injections, set-points and its own
+contingency list, and its N-1 results are **independent** of the other snapshots'. What is shared is
+the work that does not depend on the values: **one Jacobian pattern** (so one cuDSS analysis / one
+own-LU plan), one driver (slots, buffers), and above all **one continuous batch**: the rows of every
+snapshot fill the same slots, so the GPU stays full and the tail is paid once instead of P times.
+
+Measured in gpu-security-analysis (`docs/streaming_series_ideas.md`, French snapshots): consecutive
+snapshots share 99.75-100 % of their buses and branches, but their numbering differs in 15 of 15
+pairs; and reusing the analysis alone saves <= 0.2 s of ~4 s per snapshot (~4 %). So the gain must
+come from **filling one batch across snapshots**, not from the analysis alone, and the measurement
+step (§ 7) must show it.
+
+Not to be confused with `ScenarioSweepGPU`: there every row is a variation of **one** base case.
+Here there are **P base cases**, each solved, each the parent of its own contingencies.
+
+## 2. API (sketch, names to settle)
+
+```python
+mna = MultiGridContingencyAnalysisGPU(
+    grids,                       # Sequence[LSGrid], one per snapshot
+    init_from_n_powerflow=True,  # True: each grid is solved, its V is the N state (checked, not moved)
+                                 # False: the P N states are solved here, on the GPU, in one batch
+    keys=None,                   # how the grids' buses / elements are matched (§ 3.1); default by names
+    **kwargs,                    # the ContingencyAnalysisKwargs that apply (nb_iter, tol, linear_solver, ...)
+)
+mna.add_contingencies_by_branch_id(p, [[b1], [b2, b3], ...])   # per snapshot, in grid p's own branch ids
+mna.compute()                                                   # one run, every snapshot
+r = mna.network(p)               # snapshot p's results, in grid p's own numbering:
+r.V_results                      #   (n_ctg_p, grid p's solver buses), angles on grid p's reference
+r.get_row_status(), r.get_violations(), r.or_amps, ...
+```
+
+- Every contingency of snapshot p starts from p's N state (warm start), as `init_from_n_powerflow`
+  does on one grid ("init from N × P power flows").
+- P = 1 must be exactly `ContingencyAnalysisGPU` (same rows, same results to rounding): the first
+  test of every step.
+- A `MultiGridContingencyAnalysisKwargs` TypedDict comes with it (CLAUDE.md, Typing).
+
+## 3. Design: one union structure, every snapshot keeps its data
+
+### 3.1 Union numbering (keys)
+
+The P grids are matched element by element through a **stable key**, never through position:
+lightsim2grid's solver bus ids are a compact numbering of the *connected* buses
+(`id_me_to_ac_solver`), so the same physical bus has different ids in two snapshots.
+
+- Elements: their names (`LineInfo.name`, `GenInfo.name`, ...; lightsim2grid has whole-grid getters
+  for lines / trafos / substations only, the others through the `*Info` objects).
+- Buses have **no name** in lightsim2grid: key = (substation name, busbar index), from the grid bus
+  id and `nb_max_busbars` (to verify on `init_from_pypowsybl`'s layout, step 0).
+- `keys=` lets a loader supply its own keys (e.g. powsybl ids from the new fast loader) instead.
+
+The union bus set is every key connected in at least one snapshot; branches and injections the same.
+
+### 3.2 Union ledger (one Jacobian pattern)
+
+Each snapshot's ledger is lightsim2grid's own (`extract_ledger_data`), remapped to union bus keys.
+The union ledger indexes every row and column by a key: `P(bus)`, `Q(bus)`, `theta(bus)`, `Vm(bus)`,
+the controllers' `q_col`, VoltageControl rows by group, `slack_absorbed`. Its pattern is the union
+of the P patterns. For snapshot p, a row / column of the union p does not have is **absent**:
+identity row, zero F, by value -- the mechanism `handle_disconnected_grid` and the spare buses
+already use. What exists and covers a difference by value:
+
+| difference between snapshots | covered by |
+|---|---|
+| a bus only in some snapshots (splits, merges, out of service) | spare buses + masks (`extend_ledger_union`, topology actions § 5.2) |
+| a bus PV in one, PQ in another | switchable Vm buses + per-row pins (`add_switchable_vm_buses`) |
+| other slack participants / weights | union of participants (`slack_participant_buses`), weights per slot (`slack_w_stride`) |
+| VoltageControl set-points | `vc_vset_stride` |
+| an HVDC line absent / not in droop | `HVDC_STATUS_TRIPPED` per slot |
+| a controller absent | reserved controller slots + `SlotVcHold` (pinned at 0) |
+
+What is **new**: a merge of P keyed ledgers into one (today's extensions only append to one base
+ledger): union of VoltageControl groups and controllers, of HVDC lines, of slack participants, and,
+for the outer loops (§ 3.5), of the BranchControl columns / rows (keyed by transformer name, ratio
+groups by their members) and the ShuntControl ones (keyed by bus and shunts). A controller sitting
+in different groups in two snapshots: refused in v1. Ordering constraints are cleared (as
+`drop_multislack_augmentation` does).
+
+**Angle reference**: v1 requires one reference bus common to every snapshot (a slack participant
+in all of them; each ledger is moved onto it with `move_reference`, which gives exactly
+lightsim2grid's own ledger for that reference). Results are rotated back to each grid's own
+reference on output (a constant per row). No common candidate -> refused in v1.
+
+### 3.3 Per-snapshot data on the device
+
+The base state keeps **one** structure (Ybus / J patterns, scatter maps, cuDSS analysis, orders)
+and **P value sets**:
+
+| data | today | multi-network |
+|---|---|---|
+| Ybus values, Sbus, N-state V | one vector each | `[P × nnz_Y]`, `[P × n_bus]`, `[P × n_bus]` |
+| slack weights, v_set, hvdc status | one vector, strided per slot | `[P × ...]`, gathered per slot (existing strides) |
+| HVDC droop `p0 k lf1 lf2 r pmax`, VC slopes / sharing weights / held Q | shared, **no stride** | new per-slot stride (kernel arguments) |
+| branch admittances `*_eff`, vn, limits (flows, violations) | driver-level, shared | per snapshot, strided (step 4) |
+| connectivity (DFS tree, masks, stranded groups) | one base graph | one per snapshot (P DFS trees) |
+| `d_J_values_base` | `direct_base_case_factors` | refused |
+
+### 3.4 Rows, base cases and warm start
+
+A row is `(snapshot p, contingency c of p)`. Its slot gets p's Ybus values (a gather by snapshot:
+`launch_gather_groups_to_slots` already does a `[groups × width]` gather), then the contingency's
+patch, computed from **p's own** branch blocks; p's Sbus; p's N-state V.
+
+The N states go through the streamed parent / child mechanism of the strategies (A6,
+`StreamFeed`, one level deep, which is what is needed): the P **N states are parents**, their
+contingencies are children, released when the parent finishes and started from its V
+(`set_v_groups`). Solved grids (`init_from_n_powerflow=True`): the parents are settled at
+construction with the grid's own V after a residual check (P checks), nothing re-solved -- like
+`presolved_v` today. Unsolved grids: the parents are rows of the same batch, solved first.
+
+Reused as is: `RowFeed` / `StreamFeed`, the V-group gather, `SegmentGather`, masks, the tail,
+`own_lu` / cuDSS, the result-row machinery (`RowMap`).
+
+### 3.5 Outer loops (`outer_loops=True`, `outer_loops_backend="device"`, in v1)
+
+v1 runs the loops **on the device only** (`docs/outer_loops_on_device.md`: every loop lightsim2grid
+runs is there, one block per slot deciding, state in slot-major pools); `"host"` is refused in v1.
+Every grid must have been solved with its `NROuter_*` / `NROuterDist_*` algorithm, as today; its
+ledger is the union pattern its loops reserved, and those P outer ledgers are what § 3.2 merges
+(switchable Vm buses, held controllers, BranchControl / ShuntControl, the DistributedSlack
+participants of `NROuterDist_*`). Same requirements as today, by design: `scheduling="continuous"`,
+`nb_iter_per_round=1` (checked at construction and every run).
+
+- **P sets of device tables, built in union indices.** Today one host model (`Ls2gOuterModel`, a
+  copy of the grid) builds the `DeviceTables` (`outer/device_tables.hpp`) and the kernels read them
+  through one `Dev` struct. Here: one host model per snapshot (built from grid p, resumed from grid
+  p's own resume point: frozen buses, switched-on SVCs, hvdc regimes, parked units), each giving its
+  tables, **translated once at construction** from grid p's solver numbering to the union ledger
+  (buses, controller positions, slack buses, BranchControl / ShuntControl indices). The kernels then
+  read the tables of their slot's snapshot (`tables[snapshot_of_slot]`) and need no per-decision
+  translation: they already work in the driver's (union) indices. The slot-major state pools stay
+  one set, shared by every snapshot.
+- **Loads and templates per snapshot.** A row is loaded on the device from a template slot (today:
+  the grid's, or its strategy point's first row); here each snapshot has its own template, captured
+  from its first row loaded through its host model -- the per-point template mechanism the
+  strategies already use. Masked rows load on the device as today (template + masks). The host
+  model is only called for templates, rows the device cannot describe, and the end-of-row exports
+  (`export_points`, results): those exchanges go through the snapshot's index translation.
+- Per snapshot on the device: the grid's taps and shunt susceptances a slot is reset to on load
+  (`bc_restore_kernel`, `sc_restore_kernel` and the tables' pi blocks read one grid's values today).
+- Outputs as today per row (`RowStatus` incl. `OuterFailed` / `OuterUnstable` / `Unrealistic`,
+  `get_outer_results()` with `phase_tap` / `ratio_tap` / `shunt_sections` in grid p's ids).
+- The census (`outer_device_census`) runs per snapshot; one unsupported feature in any snapshot
+  refuses the whole batch at construction, as today.
+
+## 4. Out of scope for v1 (refused with a clear error)
+
+Physical checks, strategies / actions, gradients, `redistribute_slack`, `outer_loops_backend="host"`,
+`direct_base_case_factors`, `reactive_limits_outer_loop` (deprecated anyway), array (tuple) mode, a
+controller changing group between snapshots, no common angle reference. Each can come later on the
+same structure.
+
+## 5. Steps (tests first: each test file red until its step lands)
+
+| step | what | tests (`tests/python/multi_network/`) |
+|---|---|---|
+| 0 | **Fixture + keys.** A series of related snapshots from one pypowsybl network (IEEE 14 / 118 and a node-breaker case): loads scaled, a line out, a bus split, a generator off (PV -> PQ), another slack weight. `NetworkUnion` (Python): union buses / branches / injections by key, per-snapshot index maps. | `test_union_keys.py` (no GPU): maps round-trip, P = 1 identity, split / merge / out-of-service cases |
+| 1 | **Union ledger** (C++, bound for tests): keyed merge of P ledgers on a common reference, absent rows / columns per snapshot. | `test_union_ledger.py` (no GPU): P = 1 and P identical grids = the grid's own ledger (bit-identical), union pattern ⊇ each snapshot's, refusals |
+| 2 | **P base states**: one structure, P value sets; P residual checks (solved grids) or one batch solve (unsolved). | `test_multi_base.py`: each N-state V = lightsim2grid's (solved: bit-identical; unsolved: `solver_atol`) |
+| 3 | **Source + session + facade**: `MultiGridBatch` (gathers by snapshot, per-snapshot patches and connectivity, new strides), `BatchPfDriver<MultiGridBatch>`, the session, `MultiGridContingencyAnalysisGPU`. | `test_multi_network_ca.py`: every row vs lightsim2grid's `ContingencyAnalysisCPP` of its own grid (`init_from_n_powerflow=True`, `solver_atol`); vs P separate `ContingencyAnalysisGPU` runs (`parity_tol("state")`, statuses / iterations equal); P = 1 = `ContingencyAnalysisGPU` |
+| 4 | **Outer loops on the device** (§ 3.5): the outer ledgers' merge (BranchControl / ShuntControl), P host models resumed from their grids, their device tables translated to union indices, the kernels reading their slot's snapshot tables, a template per snapshot, per-snapshot taps / shunts reset. | `test_multi_network_outer.py`: each row vs lightsim2grid's batch on its own grid (`NROuter_KLU`, `init_from_n_powerflow=True`: statuses, outer / Newton iteration counts, decisions, V to `solver_atol`), on grids with the seven loops; vs P separate `ContingencyAnalysisGPU(outer_loops=True, outer_loops_backend="device")` runs (statuses, iterations, decisions identical, V to `parity_tol("state")`); the template check mode (`GPUSIM2GRID_OUTER_DEVICE_CHECK_TEMPLATE=1`) on every snapshot; P = 1 = `ContingencyAnalysisGPU` |
+| 5 | **Results in each grid's numbering**: V (rotated to its reference), flows, `compute_limit_violations` with per-snapshot limits. | `test_multi_network_results.py`: violations as key sets vs lightsim2grid per snapshot |
+| 6 | **Measure**: one run of P snapshots vs P `ContingencyAnalysisGPU` runs, product settings (own_lu, `ir_n_steps=1`, constrained order, outer loops on), P = 24 / 96, wall time and occupancy; state the limits of the measurement. | benchmark, not a test |
+
+Each step is a commit (or a few), the suite and pyright stay green.
+
+## 6. Risks and open points
+
+- **Union fill.** Every row pays the union pattern: if a day's snapshots differ by many
+  substations, the union J may factor slower than each snapshot's own. Step 5 measures it; if it
+  shows, banks of snapshots with similar topology (several unions) are the next step, not one union.
+- **Ledger merge** (step 1) is the hard part: VoltageControl groups keyed across snapshots (by
+  their regulated bus and controllers' names) must give lightsim2grid's own equations for each
+  snapshot once the absent parts are masked. Pinned by comparing, per snapshot, the union system
+  restricted to p with p's own J at its N state.
+- **Outer loops, table translation** (step 4): every index in the device tables (and in the host
+  model's exchanges: templates, exports) must be translated; one missed index silently runs a row on
+  another bus. The comparison with P separate runs, row by row, pins it. The kernels' change from one
+  `Dev` to per-snapshot tables touches the 10 kernels of `device_outer_model.cu` (4000 lines): the
+  tables part and the slot pools part of `Dev` must be split first.
+- Bus key (substation, busbar) to confirm on the pypowsybl loader; the new loader may give better keys.
+- Memory: P value sets are small next to the batch (`[P × nnz_Y]`, P = 96 on a 7k-bus grid: a few MB).
+
+## 7. Questions for the review
+
+1. Step 6 data: which day of snapshots (e.g. `/DSIA/ptfiges/PF_STANWAY`, copied into `tests/assets`)?
