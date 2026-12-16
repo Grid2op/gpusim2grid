@@ -10,6 +10,8 @@ Change Log
   ``src/``, standard on tests, benchmarks and examples; ``tools/generate_stubs.sh`` then ``pyright``).
 - [ADDED] ``ContingencyAnalysisKwargs`` and the other ``*Kwargs`` TypedDicts: the constructors' keyword arguments,
   for a caller building them as a dict (``kw: ContingencyAnalysisKwargs = {...}``).
+- [ADDED] ``MultiGridContingencyAnalysisGPU``: the contingencies of P solved grids (e.g. a day's snapshots) in one
+  GPU batch on their union Jacobian pattern, each row its own grid's; with ``outer_loops=True`` on the device.
 - [FIXED] ``import gpusim2grid`` failed on ``libcudss.so.1`` (RHEL's linker) unless the core library was loaded first:
   ``_gpusim2grid.so`` gets the rpath to PyPI's CUDA libraries too.
 - [FIXED] ``examples/n1_screen.py`` set the read-only ``violation_threshold`` (now a constructor argument there), and
