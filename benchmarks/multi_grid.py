@@ -134,6 +134,7 @@ def main(args: argparse.Namespace) -> None:
           f"compute {1e3 * t_run:.0f} ms ({1e6 * t_run / n_rows:.1f} us / row), rounds {t.n_rounds} "
           f"(tail {t.n_tail_rounds}), occupancy {t.occupancy:.2f}")
     print("  phases (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in _phases(t).items()))
+    print("  build (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in mg.build_timings.items()))
 
     if args.skip_per_grid:
         return

@@ -23,6 +23,8 @@
 
 #include <complex>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Core"
@@ -40,7 +42,7 @@
 #include "multi_grid_inputs.hpp"          // MultiGridInputs
 #include "multi_grid_rows.hpp"            // SnapshotGraph
 
-struct AcPfNrSession;
+struct AcPfNrState;
 namespace outer { class OuterHook; struct RowResult; }
 struct ContingencyBatch;
 template <typename BatchSource> struct BatchPfDriver;
@@ -138,6 +140,9 @@ public:
     // The base state of grid p on the union system: its N state (union numbering).
     CplxVect get_V_base(int p) const;
 
+    // the construction's wall time by phase (ms), the factory's first: where a build goes
+    std::vector<std::pair<std::string, double>> build_ms;
+
     // drivers built so far (a run reusing the last one, same settings and rows, builds none)
     int driver_build_counter() const { return driver_build_counter_; }
 
@@ -151,11 +156,11 @@ private:
     BatchTimings                                 timings_;
     int                                          n_union_bus_ = 0;
     std::vector<SnapshotGraph>                   graphs_;
-    std::vector<std::shared_ptr<AcPfNrSession>>  bases_;
+    std::vector<std::shared_ptr<AcPfNrState>>    bases_;
     // The driver's base state: grid 0's values on the UNION ledger (every grid's equations
     // listed, so a slot of any grid gets all of its rows filled), grid 0's absent pairs pinned.
     LedgerData                                   driver_ledger_;
-    std::shared_ptr<AcPfNrSession>               driver_base_;
+    std::shared_ptr<AcPfNrState>                 driver_base_;
     MultiGridInputs                              in_;
     std::vector<LedgerData>                      ledgers_;               // the grids' ledgers on the union system
     std::vector<int>                             Y_outer_, Y_inner_;     // the union Ybus pattern, RowMajor

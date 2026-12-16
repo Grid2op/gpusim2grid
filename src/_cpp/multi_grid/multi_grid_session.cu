@@ -15,11 +15,12 @@
 
 #include <algorithm>
 #include <map>
+#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
-#include "../acpf_nr.hpp"             // AcPfNrSession
+#include "../acpf_nr_state.cuh"       // AcPfNrState
 #include "../acpf_nr_state.cuh"
 #include "../mask_config_builder.cuh"  // build_mask_config
 #include "multi_grid_outer_hook.hpp"
@@ -60,6 +61,12 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
         throw std::invalid_argument("MultiGridContingencySession: one graph and one ledger per grid");
     n_union_bus_ = in_.n_union_bus;
 
+    auto t_phase = std::chrono::steady_clock::now();
+    auto mark = [&](const char* what) {
+        const auto now = std::chrono::steady_clock::now();
+        build_ms.emplace_back(what, std::chrono::duration<double, std::milli>(now - t_phase).count());
+        t_phase = now;
+    };
     // ---- the grids' ledgers on the union system: every one lists the union's slack
     //      participants (a weight 0 where it has none), so every base state has the same
     //      participant table and the slots take their grid's weights over it
@@ -80,6 +87,7 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
             refuse(p, "its Newton step scaling differs from grid 0's");
     }
 
+    mark("ledgers on the union");
     // ---- step 2: each grid's base state on the union system (with the outer loops, the grid's state
     //      as its loops left it, as the contingency analysis' outer factory: not checked)
     const int base_iter = opt.outer_loops ? 1 : opt.max_iter_base;
@@ -88,12 +96,14 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
                                                       : static_cast<eigen_real_type>(opt.tol_base);
     for (std::size_t p = 0; p < P; ++p) {
         const SnapshotInputs& s = in_.snaps[p];
-        bases_.push_back(std::make_shared<AcPfNrSession>(
-            s.Ybus, s.V0, s.Sbus, s.slack, RealVect::Ones(s.slack.size()), s.pv, s.pq,
+        // base_case_only, as the contingency analysis' base state: presolved with lightsim2grid's
+        // state, no cuDSS context (an ANALYSIS each, ~35 ms on a 7k-bus grid, for nothing)
+        bases_.push_back(std::make_shared<AcPfNrState>(
+            s.Ybus, s.V0, s.Sbus, s.pv, s.pq,
             base_iter, base_tol, opt.device, &ledgers_[p],
             presolved, /*diag_stop_before_state_correction=*/false,
             ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt.ir_n_steps,
-            /*debug_base_case=*/false, s.scaling, s.max_dVa, s.max_dVm));
+            /*debug_base_case=*/false, /*base_case_only=*/true, s.scaling, s.max_dVa, s.max_dVm));
     }
     {
         driver_ledger_ = in_.U.ledger;
@@ -109,27 +119,28 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
         driver_ledger_.switchable_vm_buses = std::move(sw);
         const SnapshotInputs& s = in_.snaps[0];
         const bool own_base = P == 1 && driver_ledger_.switchable_vm_buses == ledgers_[0].switchable_vm_buses;
-        driver_base_ = own_base ? bases_[0] : std::make_shared<AcPfNrSession>(
-            s.Ybus, s.V0, s.Sbus, s.slack, RealVect::Ones(s.slack.size()), s.pv, s.pq,
+        driver_base_ = own_base ? bases_[0] : std::make_shared<AcPfNrState>(
+            s.Ybus, s.V0, s.Sbus, s.pv, s.pq,
             base_iter, base_tol, opt.device, &driver_ledger_,
             presolved, /*diag_stop_before_state_correction=*/false,
             ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt.ir_n_steps,
-            /*debug_base_case=*/false, s.scaling, s.max_dVa, s.max_dVm);
+            /*debug_base_case=*/false, /*base_case_only=*/true, s.scaling, s.max_dVa, s.max_dVm);
     }
     // every grid's VoltageControl / HVDC droop tables, by snapshot (the driver's own are grid 0's)
     if (P > 1) {
         std::vector<const AcPfNrState*> states;
-        for (const auto& b : bases_) states.push_back(b->state_.get());
-        driver_base_->state_->adopt_snapshot_features(states);
+        for (const auto& b : bases_) states.push_back(b.get());
+        driver_base_->adopt_snapshot_features(states);
     }
-    const AcPfNrState& b0 = *driver_base_->state_;
+    const AcPfNrState& b0 = *driver_base_;
     for (std::size_t p = 0; p < P; ++p) {
-        const AcPfNrState& b = *bases_[p]->state_;
+        const AcPfNrState& b = *bases_[p];
         if (b.n_slack != b0.n_slack || b.h_slack_bus != b0.h_slack_bus || b.slack_col != b0.slack_col)
             refuse(p, "its distributed slack's participant table differs from grid 0's on the union system");
         if (b.dim_J != b0.dim_J) refuse(p, "its system is not the union system");
     }
 
+    mark("base states");
     // ---- the union Ybus pattern (RowMajor, the base states' order) and every grid's values
     nnz_Y_ = in_.nnz_Y;
     for (std::size_t p = 0; p < P; ++p) {
@@ -151,6 +162,7 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
                 throw std::logic_error("MultiGridContingencySession: the base state's Ybus order is not the union pattern's");
     }
 
+    mark("union Ybus");
     // ---- the rows / columns each grid lacks, pinned: the union of every grid's pairs
     std::map<std::pair<int, int>, int> pin_of;
     for (std::size_t p = 0; p < P; ++p) {
@@ -172,10 +184,11 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
             pin_[p * pin_row_.size() + static_cast<size_t>(pin_of.at({L.absent_rows[k], L.absent_cols[k]}))] = 1;
     }
 
+    mark("pinned pairs");
     // ---- the N states (every row of grid p starts from its own) and the grids' configs
     dev_->d_V_groups.resize(P * static_cast<size_t>(n_union_bus_));
     for (std::size_t p = 0; p < P; ++p) {
-        const AcPfNrState& b = *bases_[p]->state_;
+        const AcPfNrState& b = *bases_[p];
         b.cs.synchronize();
         cudaMemcpy(thrust::raw_pointer_cast(dev_->d_V_groups.data()) + p * static_cast<size_t>(n_union_bus_),
                    thrust::raw_pointer_cast(b.d_V_base.data()), sizeof(cudaComplexType) * static_cast<size_t>(n_union_bus_),
@@ -196,6 +209,7 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
         dev_->cfg.push_back(std::move(cfg));
     }
 
+    mark("N states and masks");
     // ---- step 4: the outer loops, one device model per grid behind the composite hook
     if (opt.outer_loops) {
         if (outer_models.size() != P) throw std::invalid_argument("MultiGridContingencySession: one outer model per grid");
@@ -206,11 +220,12 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
     } else if (!outer_models.empty()) {
         throw std::invalid_argument("MultiGridContingencySession: outer models without outer_loops");
     }
+    if (opt.outer_loops) mark("outer hook");
 }
 
 MultiGridContingencySession::~MultiGridContingencySession() = default;
 
-int MultiGridContingencySession::dim_J() const { return driver_base_->state_->dim_J; }
+int MultiGridContingencySession::dim_J() const { return driver_base_->dim_J; }
 
 void MultiGridContingencySession::set_contingencies(const std::vector<std::vector<std::vector<int>>>& branch_ids)
 {
@@ -280,7 +295,7 @@ BatchTimings MultiGridContingencySession::run()
     source.slot_sbus_ = true;
 
     multi_grid::SnapshotSlots& sn = source.snaps_;
-    const AcPfNrState& b0 = *driver_base_->state_;
+    const AcPfNrState& b0 = *driver_base_;
     sn.n_snap = static_cast<int>(P);
     sn.n_bus = n_union_bus_;
     sn.nnz_Y = nnz_Y_;
@@ -298,7 +313,7 @@ BatchTimings MultiGridContingencySession::run()
     if (b0.slack_col >= 0 && b0.n_slack > 0) {
         sn.n_slack = b0.n_slack;
         for (std::size_t p = 0; p < P; ++p) {
-            const auto& w = bases_[p]->state_->h_slack_w;
+            const auto& w = bases_[p]->h_slack_w;
             sn.h_w.insert(sn.h_w.end(), w.begin(), w.end());
         }
     }
@@ -312,7 +327,7 @@ BatchTimings MultiGridContingencySession::run()
     solver_.reset();
     const SnapshotInputs& s0 = in_.snaps[0];
     solver_ = std::make_unique<BatchPfDriver<ContingencyBatch>>(
-        *driver_base_->state_, std::move(source), static_cast<int>(rows_.size()), used, opt.nb_iter,
+        *driver_base_, std::move(source), static_cast<int>(rows_.size()), used, opt.nb_iter,
         ContingencySolverType::DirectRefactorEvery, /*refactor_period=*/1,
         ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt.ir_n_steps,
         s0.scaling, s0.max_dVa, s0.max_dVm, opt.scheduling, opt.nb_iter_per_round, opt.tol,
@@ -535,7 +550,10 @@ std::vector<int> MultiGridContingencySession::get_row_status() const
 CplxVect MultiGridContingencySession::get_V_base(int p) const
 {
     if (p < 0 || p >= n_snapshots()) throw std::out_of_range("MultiGridContingencySession::get_V_base: no such grid");
-    return bases_[static_cast<size_t>(p)]->get_v();
+    const AcPfNrState& b = *bases_[static_cast<size_t>(p)];
+    CplxVect out(b.n_bus);
+    b.copy_V_to_host(out);
+    return out;
 }
 
 }  // namespace multi_grid

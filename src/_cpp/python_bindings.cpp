@@ -3771,6 +3771,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
                           if (v < 1) throw std::invalid_argument("violation_capacity must be >= 1");
                           s.opt.violation_capacity = v;
                       })
+        .def_property_readonly("build_ms", [](const MGS& s) { return s.build_ms; },
+                               "The construction's wall time by phase: (phase, ms) pairs, in order.")
         .def_property_readonly("driver_build_counter", &MGS::driver_build_counter,
                                "Drivers built so far: a compute() reusing the last one builds none.")
         .def("get_violations", &MGS::get_violations,

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -106,8 +107,10 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             raise ValueError("a multi-grid batch runs the outer loops on the device only "
                              f"(outer_loops_backend='device'), not {backend.value!r}")
         self._grids: tuple[LSGrid, ...] = tuple(grids)
+        t0 = time.perf_counter()
         self._union = GridUnion.build(self._grids, keys)
         self._branch_key_set: frozenset[BranchKey] = frozenset(self._union.branch_keys)
+        t_union = 1e3 * (time.perf_counter() - t0)
         self._s = _cpp._multi_grid_session(  # pyright: ignore[reportPrivateUsage]  # this facade's binding
             list(self._grids), [m.tolist() for m in self._union.solver_to_union],
             [m.tolist() for m in self._union.branch_to_union], self._union.n_bus,
@@ -132,8 +135,17 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self._names: list[tuple[BranchKey, ...]] | None = None      # add_contingencies_by_name's
         self._row0: IntArray | None = None      # [P + 1] each grid's first row, once contingencies are set
         self._timings: BatchTimings | None = None
+        self._build_timings: dict[str, float] = {"keys and union numbering": t_union,
+                                                  **dict(self._s.build_ms)}
 
     # ---- the grids
+    @property
+    def build_timings(self) -> dict[str, float]:
+        """The construction's wall time (ms) by phase, in order: the keys and union numbering
+        (Python), each grid's inputs and the ledgers' merge, its outer model, its graph, branch data
+        and limits, then the union system's base states, Ybus, pins, N states and outer hook."""
+        return dict(self._build_timings)
+
     @property
     def union(self) -> GridUnion:
         """The grids' union numbering (``solver_to_union[p]``: grid p's solver bus -> union bus)."""
