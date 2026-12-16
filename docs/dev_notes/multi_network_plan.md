@@ -53,8 +53,16 @@ lightsim2grid's solver bus ids are a compact numbering of the *connected* buses
 
 - Elements: their names (`LineInfo.name`, `GenInfo.name`, ...; lightsim2grid has whole-grid getters
   for lines / trafos / substations only, the others through the `*Info` objects).
-- Buses have **no name** in lightsim2grid: key = (substation name, busbar index), from the grid bus
-  id and `nb_max_busbars` (to verify on `init_from_pypowsybl`'s layout, step 0).
+- Buses have **no name** in lightsim2grid: key = (substation name, local bus index), read off the grid
+  bus id (`init_from_pypowsybl`: id = (local - 1) · n_vl + voltage level, the substation names being
+  the voltage level ids, `_aux_add_buses.py`). The local index is the bus' position in its voltage
+  level in *that* snapshot's bus view, so after a split or a merge the same electrical bus may get
+  another index.
+- **Matching never decides correctness, only the union's size**: each snapshot's data is placed on
+  its own union indices consistently, so a bus matched to the "wrong" union bus only costs fill (more
+  union entries), never a wrong result. v1 matches by (substation, local index); a better matching
+  (by the elements a bus carries, or the new loader's keys) is an optimisation, measured by the
+  union's size.
 - `keys=` lets a loader supply its own keys (e.g. powsybl ids from the new fast loader) instead.
 
 The union bus set is every key connected in at least one snapshot; branches and injections the same.
