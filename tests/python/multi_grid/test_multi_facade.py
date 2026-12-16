@@ -383,3 +383,19 @@ def test_build_timings(ieee14_day):
     assert list(t)[:2] == ["keys and union numbering", "grid inputs and ledger merge"]
     assert {"base states", "union Ybus", "N states and masks"} <= set(t)
     assert all(v >= 0 for v in t.values())
+
+
+def test_nb_iter_per_round(ieee14_day):
+    """Rounds of several Newton iterations: every grid's rows are its own analysis' with the same
+    nb_iter_per_round (statuses, iterations, V)."""
+    grids = [s.grid for s in ieee14_day[:3]]
+    ctgs = [n1_contingencies(g) for g in grids]
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.nb_iter_per_round = 3
+    mg.add_contingencies_by_branch_id(ctgs)
+    mg.compute()
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        own = _own(grid, c, nb_iter=NB_ITER, tol=TOL, nb_iter_per_round=3)
+        _same_as_own(mg, own, p, len(c))
+    one = _own(grids[0], ctgs[0], nb_iter=NB_ITER, tol=TOL)
+    assert (np.asarray(one.get_row_iterations()) != mg.get_row_iterations(0)).any(), "no effect"
