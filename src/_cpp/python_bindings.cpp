@@ -3672,6 +3672,55 @@ PYBIND11_MODULE(_gpusim2grid, m)
 
     // Test hook (multi-grid step 2): one base session per grid, each on the union system
     // (the union Ybus pattern, the union Jacobian pattern, its absent rows pinned).
+    // Multi-grid contingency analysis (docs/dev_notes/multi_network_plan.md, step 3 v1):
+    // P solved grids' contingencies in one batch on their union system. Experimental: the
+    // public facade comes with the outer loops (step 4).
+    pybind11::class_<multi_grid::MultiGridContingencySession,
+                     std::shared_ptr<multi_grid::MultiGridContingencySession>>(
+        m, "_MultiGridContingencySession",
+        "P solved grids' contingency analyses in ONE batch, every grid on the union system "
+        "of their Jacobians (multi_grid/), each row its own grid's contingency. Results on the "
+        "union numbering; rows grid by grid.")
+        .def("set_contingencies", &multi_grid::MultiGridContingencySession::set_contingencies,
+             pybind11::arg("branch_ids"),
+             "branch_ids[p][c]: the branches (grid p's own ids, lines then trafos) its contingency c trips")
+        .def("run", &multi_grid::MultiGridContingencySession::run, pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def_property_readonly("n_snapshots", &multi_grid::MultiGridContingencySession::n_snapshots)
+        .def_property_readonly("n_bus", &multi_grid::MultiGridContingencySession::n_bus)
+        .def_property_readonly("dim_J", &multi_grid::MultiGridContingencySession::dim_J)
+        .def_property_readonly("n_rows", &multi_grid::MultiGridContingencySession::n_rows)
+        .def("row_snapshot", &multi_grid::MultiGridContingencySession::row_snapshot)
+        .def("disconnected", &multi_grid::MultiGridContingencySession::disconnected)
+        .def("masked_buses", &multi_grid::MultiGridContingencySession::masked_buses)
+        .def("get_V_results", &multi_grid::MultiGridContingencySession::get_V_results)
+        .def("get_residuals", &multi_grid::MultiGridContingencySession::get_residuals)
+        .def("get_row_iterations", &multi_grid::MultiGridContingencySession::get_row_iterations)
+        .def("get_row_status", &multi_grid::MultiGridContingencySession::get_row_status)
+        .def("get_V_base", &multi_grid::MultiGridContingencySession::get_V_base, pybind11::arg("p"));
+
+    m.def("_multi_grid_session",
+        [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,
+           const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, int batch_size, int nb_iter,
+           double tol, BatchScheduling scheduling, int nb_iter_per_round, bool handle_disconnected_grid,
+           LinearSolver linear_solver, int ir_n_steps, bool presolved_v, int max_iter_base, double tol_base,
+           int device) {
+            std::vector<const ls2g::LSGrid*> grids;
+            for (const pybind11::object& g : grids_py) grids.push_back(&g.cast<const ls2g::LSGrid&>());
+            multi_grid::MultiGridOptions o;
+            o.batch_size = batch_size; o.nb_iter = nb_iter; o.tol = tol; o.scheduling = scheduling;
+            o.nb_iter_per_round = nb_iter_per_round; o.handle_disconnected_grid = handle_disconnected_grid;
+            o.linear_solver = linear_solver; o.ir_n_steps = ir_n_steps; o.presolved_v = presolved_v;
+            o.max_iter_base = max_iter_base; o.tol_base = tol_base; o.device = device;
+            return multi_grid::make_multi_grid_session(grids, solver_to_union, branch_to_union, n_union_bus, o);
+        },
+        pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("branch_to_union"),
+        pybind11::arg("n_union_bus"), pybind11::arg("batch_size") = 2048, pybind11::arg("nb_iter") = 30,
+        pybind11::arg("tol") = 1e-8, pybind11::arg("scheduling") = BatchScheduling::Continuous,
+        pybind11::arg("nb_iter_per_round") = 1, pybind11::arg("handle_disconnected_grid") = true,
+        pybind11::arg("linear_solver") = LinearSolver::Cudss, pybind11::arg("ir_n_steps") = 0,
+        pybind11::arg("presolved_v") = true, pybind11::arg("max_iter_base") = 30,
+        pybind11::arg("tol_base") = 1e-8, pybind11::arg("device") = -1);
+
     m.def("_multi_grid_base_sessions",
         [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,
            int n_union_bus, bool outer, bool presolved_v, int max_iter, double tol, int device) {

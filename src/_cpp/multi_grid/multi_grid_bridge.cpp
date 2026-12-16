@@ -120,4 +120,28 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
     return out;
 }
 
+std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
+    const std::vector<const ls2g::LSGrid*>& grids, const std::vector<std::vector<int>>& solver_to_union,
+    const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, const MultiGridOptions& options)
+{
+    if (branch_to_union.size() != grids.size())
+        throw std::invalid_argument("make_multi_grid_session: one branch map per grid");
+    MultiGridInputs in = extract_multi_grid_inputs(grids, solver_to_union, n_union_bus, /*outer=*/false,
+                                                   /*resume_from_n=*/false, options.presolved_v, options.tol_base);
+    std::vector<SnapshotGraph> graphs;
+    for (std::size_t p = 0; p < grids.size(); ++p) {
+        const ls2g::LSGrid& grid = *grids[p];
+        SnapshotGraph g;
+        g.Ybus = grid.get_Ybus_solver();
+        const BranchData bd = extract_branch_data(grid, static_cast<int>(g.Ybus.rows()));
+        g.branch_from = bd.branch_from;
+        g.branch_to = bd.branch_to;
+        g.yff_eff = bd.yff_eff; g.yft_eff = bd.yft_eff; g.ytf_eff = bd.ytf_eff; g.ytt_eff = bd.ytt_eff;
+        g.solver_to_union = solver_to_union[p];
+        g.branch_to_union = branch_to_union[p];
+        graphs.push_back(std::move(g));
+    }
+    return std::make_shared<MultiGridContingencySession>(std::move(in), std::move(graphs), options);
+}
+
 }  // namespace multi_grid

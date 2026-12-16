@@ -243,6 +243,13 @@ struct NrIterBuffers {
     const int*             d_oc_pin_row   = nullptr;   // [n_oc_pin] Q row of each switchable bus
     const int*             d_oc_pin_diag  = nullptr;   // [n_oc_pin] nnz pos of (q_row, vm_col)
     const unsigned char*   d_oc_pin       = nullptr;   // [actual_batch * n_oc_pin] 1: PV
+    // A multi-grid batch (multi_grid/snapshot_slots.cuh): the rows / columns of the union
+    // system a slot's snapshot does not have, identity-pinned (row zeroed, 1 on its diagonal
+    // partner, F = 0) -- the union of every snapshot's pairs, flagged per slot. 0: one grid.
+    int                    n_sn_pin       = 0;
+    const int*             d_sn_pin_row   = nullptr;   // [n_sn_pin] J row
+    const int*             d_sn_pin_diag  = nullptr;   // [n_sn_pin] nnz pos of its diagonal partner
+    const unsigned char*   d_sn_pin       = nullptr;   // [actual_batch * n_sn_pin] 1: absent in the slot's snapshot
     bool                   vc_may_hold    = false;
     const cuda_real_type*  d_oc_held_q    = nullptr;   // [actual_batch * n_vc_ctrl] NaN: not held
     const unsigned char*   d_oc_plan_held = nullptr;   // [actual_batch * n_vc_ctrl]
@@ -532,6 +539,10 @@ inline void nr_apply_F_masks(const NrIterBuffers& buf,
         oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_oc_pin, BS), BS, 0, cs>>>(
             nullptr, buf.d_F, buf.d_oc_pin, buf.d_oc_pin_row, buf.d_oc_pin_diag,
             buf.d_J_outer_mask, buf.n_oc_pin, nnz_J, dim_J, batch);
+    if (buf.n_sn_pin > 0)
+        oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_sn_pin, BS), BS, 0, cs>>>(
+            nullptr, buf.d_F, buf.d_sn_pin, buf.d_sn_pin_row, buf.d_sn_pin_diag,
+            buf.d_J_outer_mask, buf.n_sn_pin, nnz_J, dim_J, batch);
     nr_apply_bus_mask(buf, nnz_J, dim_J, batch, cs);
 }
 
@@ -544,6 +555,10 @@ inline void nr_apply_J_masks(const NrIterBuffers& buf,
         oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_oc_pin, BS), BS, 0, cs>>>(
             buf.d_J_values, nullptr, buf.d_oc_pin, buf.d_oc_pin_row, buf.d_oc_pin_diag,
             buf.d_J_outer_mask, buf.n_oc_pin, nnz_J, dim_J, batch);
+    if (buf.n_sn_pin > 0)
+        oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_sn_pin, BS), BS, 0, cs>>>(
+            buf.d_J_values, nullptr, buf.d_sn_pin, buf.d_sn_pin_row, buf.d_sn_pin_diag,
+            buf.d_J_outer_mask, buf.n_sn_pin, nnz_J, dim_J, batch);
     nr_apply_bus_mask(buf, nnz_J, dim_J, batch, cs);
 }
 
