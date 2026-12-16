@@ -14,7 +14,9 @@
 //   * its Sbus row (every slot has its own Sbus);
 //   * its distributed slack's weights over the union participants (slack_w_stride);
 //   * the union rows / columns it does not have, identity-pinned through the per-slot pin
-//     flags of NrIterBuffers::d_sn_pin.
+//     flags of NrIterBuffers::d_sn_pin;
+//   * its index (NrIterBuffers::d_slot_snap): the row of the VoltageControl / HVDC droop
+//     tables it reads (AcPfNrState::adopt_snapshot_features).
 // The N-state voltages a row starts from go through ContingencyBatch::set_v_groups (the
 // snapshot is the row's group). A phantom slot (row -1) takes snapshot 0's.
 // Host data set before the source is handed to its driver, uploaded by upload().
@@ -82,6 +84,7 @@ struct SnapshotSlots {
     thrust::device_vector<cuda_real_type>  d_w, d_w_batch;
     thrust::device_vector<int>             d_pin_row, d_pin_diag;
     thrust::device_vector<unsigned char>   d_pin, d_pin_batch;
+    thrust::device_vector<int>             d_iota, d_slot_snap;   // [n_snap] 0..P-1; [capacity] each slot's snapshot
 
     bool active() const { return n_snap > 0; }
 
@@ -107,6 +110,10 @@ struct SnapshotSlots {
     {
         if (!active()) return;
         upload_h2d(d_snap_of_active, h_snap_of_active.data(), h_snap_of_active.size(), cs);
+        std::vector<int> iota(static_cast<size_t>(n_snap));
+        for (int p = 0; p < n_snap; ++p) iota[static_cast<size_t>(p)] = p;
+        upload_h2d(d_iota, iota.data(), iota.size(), cs);
+        d_slot_snap.assign(static_cast<size_t>(batch_capacity), 0);
         upload_h2d(d_Ybus, h_Ybus.data(), h_Ybus.size(), cs);
         upload_h2d(d_Sbus, h_Sbus.data(), h_Sbus.size(), cs);
         if (!h_w.empty()) {
@@ -139,10 +146,12 @@ struct SnapshotSlots {
         sn_chk_cuda(cudaGetLastError(), "Sbus rows");
     }
 
-    // The loaded slots' slack weights and pin flags.
+    // The loaded slots' snapshot, slack weights and pin flags.
     void load(const SlotLoadView& L, cudaStream_t cs)
     {
         if (!active()) return;
+        launch_gather_snapshot_rows(thrust::raw_pointer_cast(d_slot_snap.data()),
+                                    thrust::raw_pointer_cast(d_iota.data()), snap_of_active(), L, 1, cs);
         if (!h_w.empty())
             launch_gather_snapshot_rows(thrust::raw_pointer_cast(d_w_batch.data()),
                                         thrust::raw_pointer_cast(d_w.data()), snap_of_active(), L, n_slack, cs);
@@ -155,6 +164,7 @@ struct SnapshotSlots {
     void move_slots(const SlotMoveView& M, cudaStream_t cs)
     {
         if (!active()) return;
+        launch_move_slot_rows(thrust::raw_pointer_cast(d_slot_snap.data()), 1, M, cs);
         if (!d_w_batch.empty()) launch_move_slot_rows(thrust::raw_pointer_cast(d_w_batch.data()), n_slack, M, cs);
         if (!d_pin_batch.empty()) launch_move_slot_rows(thrust::raw_pointer_cast(d_pin_batch.data()), n_pin, M, cs);
     }
@@ -162,6 +172,7 @@ struct SnapshotSlots {
     void fill(NrIterBuffers& buf, const int* d_J_outer) const
     {
         if (!active()) return;
+        buf.d_slot_snap = thrust::raw_pointer_cast(d_slot_snap.data());
         if (!h_w.empty()) {
             buf.d_slack_w      = thrust::raw_pointer_cast(d_w_batch.data());
             buf.slack_w_stride = n_slack;

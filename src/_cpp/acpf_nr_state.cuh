@@ -425,6 +425,18 @@ struct AcPfNrState {
     int                                   n_hold_vcp = 0, n_hold_jov = 0;
 
     // -------------------------------------------------------------------------
+    // A multi-grid batch's driver base (multi_grid/multi_grid_session.cu): the
+    // VoltageControl / HVDC droop tables of every snapshot's base state, each
+    // [n_snapshots x n_max] padded with inert entries (rows / positions -1, values
+    // 0), n_* the max over the snapshots; the batch kernels read the row of their
+    // slot's snapshot (NrIterBuffers::d_slot_snap), and the driver zeroes the
+    // positions fill_J does not overwrite before every fill (a slot keeps no other
+    // snapshot's stamps). This state's own single-system solve is unusable after.
+    // -------------------------------------------------------------------------
+    bool multi_snapshot_features = false;
+    void adopt_snapshot_features(const std::vector<const AcPfNrState*>& snaps);
+
+    // -------------------------------------------------------------------------
     // Ybus CSR (device, complex cuda_real_type)
     // -------------------------------------------------------------------------
     thrust::device_vector<int>             d_Ybus_outer;   // size n_bus+1

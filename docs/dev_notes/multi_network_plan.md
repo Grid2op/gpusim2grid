@@ -207,6 +207,30 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
 - The census (`outer_device_census`) runs per snapshot; one unsupported feature in any snapshot
   refuses the whole batch at construction, as today.
 
+### 3.6 Step 3 as built (2026-12-16)
+
+- **No new source type**: `ContingencyBatch` gains a multi-grid constructor (rows snapshot by
+  snapshot, masks given) and a `multi_grid::SnapshotSlots` part (`multi_grid/snapshot_slots.cuh`)
+  gathering each slot's snapshot Ybus values, Sbus row, slack weights, absent-pair pin flags and
+  snapshot index; the N-state starts are its V groups. `MultiGridContingencySession`
+  (`multi_grid/multi_grid_session.{hpp,cu}`) builds the P base states, the rows and one driver.
+- **Connectivity in each grid's own numbering** (`multi_grid_rows.{hpp,cpp}`): on the union, the
+  buses a grid lacks are isolated nodes and every row would fall back to a BFS; on its own graph the
+  check is exactly a single-grid session's. Rows then go to the union numbering.
+- **The driver's base state is grid 0's values on the UNION ledger** (grid 0's absent pairs pinned):
+  the residual / Jacobian fills list the base state's equations, and on grid 0's own ledger a slot of
+  another grid had its extra rows (a split bus, a bus turned PQ) left at 0 -- found by the parity test.
+- **Feature tables** (`AcPfNrState::adopt_snapshot_features`): the driver base's VoltageControl /
+  HVDC droop tables become `[P x n_max]`, padded with inert entries (rows / positions -1); eight
+  kernels read `slot_snap[b] * n + e` (`NrIterBuffers::d_slot_snap`, nullptr = one grid), and the
+  positions fill_J does not overwrite are zeroed before every fill. Held / holding controllers and
+  frozen hvdc lines are refused (outer loops, step 4).
+- **Stranded groups**: each grid's ledger gets `reserve_stranded_controller_slots` as in the
+  contingency analysis' factory, so a row stranding a group recovers it the same way.
+- Pinned: every row = its own grid's `ContingencyAnalysisGPU` (status, iterations, masks, V to
+  `parity_tol("state")`) on the IEEE 14 series with and without VoltageControl, and both mixed in one
+  batch of 12 grids (`tests/python/multi_grid/test_multi_batch.py`).
+
 ## 4. Out of scope for v1 (refused with a clear error)
 
 Physical checks, strategies / actions, gradients, `redistribute_slack`, `outer_loops_backend="host"`,

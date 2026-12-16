@@ -2180,3 +2180,84 @@ const std::vector<int>& AcPfNrState::own_lu_perm(ReorderingAlg alg) const
                                                  up ? *up : std::vector<int>{});
     return own_lu_perms_.emplace(static_cast<int>(alg), std::move(perm)).first->second;
 }
+
+// =============================================================================
+// AcPfNrState::adopt_snapshot_features -- see the header
+// =============================================================================
+namespace {
+
+// dst = [snaps.size() x n_max]: row p the n_p entries of snapshot p's member, then `pad`.
+template <typename T>
+void pad_rows(thrust::device_vector<T>& dst, const std::vector<const AcPfNrState*>& snaps,
+              thrust::device_vector<T> AcPfNrState::* member, int AcPfNrState::* count_of,
+              int n_max, T pad, const char* what)
+{
+    const size_t P = snaps.size();
+    thrust::device_vector<T> out(P * static_cast<size_t>(n_max), pad);
+    for (size_t p = 0; p < P; ++p) {
+        const thrust::device_vector<T>& src = snaps[p]->*member;
+        const int n = snaps[p]->*count_of;
+        if (n == 0) continue;
+        if (static_cast<int>(src.size()) < n)
+            throw std::logic_error(std::string("adopt_snapshot_features: ") + what + " shorter than its count");
+        cudaMemcpy(thrust::raw_pointer_cast(out.data()) + p * static_cast<size_t>(n_max),
+                   thrust::raw_pointer_cast(src.data()), sizeof(T) * static_cast<size_t>(n), cudaMemcpyDeviceToDevice);
+    }
+    dst.swap(out);
+}
+
+}  // namespace
+
+void AcPfNrState::adopt_snapshot_features(const std::vector<const AcPfNrState*>& snaps)
+{
+    if (snaps.empty()) throw std::invalid_argument("adopt_snapshot_features: no snapshot");
+    int n_h = 0, n_c = 0, n_g = 0, n_s = 0, n_f = 0;
+    for (const AcPfNrState* b : snaps) {
+        if (b->dim_J != dim_J || b->nnz_J != nnz_J)
+            throw std::invalid_argument("adopt_snapshot_features: a snapshot off this state's system");
+        if (b->has_vc_held || b->vc_may_hold || b->n_hvdc_frz > 0)
+            throw std::invalid_argument("adopt_snapshot_features: held / holding controllers and frozen hvdc "
+                                        "lines are not supported in a multi-grid batch yet");
+        b->cs.synchronize();
+        n_h = std::max(n_h, b->n_hvdc);
+        n_c = std::max(n_c, b->n_vc_ctrl);
+        n_g = std::max(n_g, b->n_vc_grp);
+        n_s = std::max(n_s, b->n_vc_share);
+        n_f = std::max(n_f, b->n_vc_feat);
+    }
+    using S = AcPfNrState;
+    const cuda_real_type z = 0;
+    pad_rows(d_hvdc_bus1, snaps, &S::d_hvdc_bus1, &S::n_hvdc, n_h, 0, "hvdc bus1");
+    pad_rows(d_hvdc_bus2, snaps, &S::d_hvdc_bus2, &S::n_hvdc, n_h, 0, "hvdc bus2");
+    pad_rows(d_hvdc_status, snaps, &S::d_hvdc_status, &S::n_hvdc, n_h, 0, "hvdc status");
+    for (auto m : {&S::d_hvdc_p0, &S::d_hvdc_k, &S::d_hvdc_lf1, &S::d_hvdc_lf2, &S::d_hvdc_r,
+                   &S::d_hvdc_pmax12, &S::d_hvdc_pmax21})
+        pad_rows(this->*m, snaps, m, &S::n_hvdc, n_h, z, "hvdc parameter");
+    for (auto m : {&S::d_hvdc_prow1, &S::d_hvdc_prow2, &S::d_hvdc_h11, &S::d_hvdc_h12, &S::d_hvdc_h21, &S::d_hvdc_h22})
+        pad_rows(this->*m, snaps, m, &S::n_hvdc, n_h, -1, "hvdc row / position");
+    pad_rows(d_vc_qrow, snaps, &S::d_vc_qrow, &S::n_vc_ctrl, n_c, -1, "vc q row");
+    pad_rows(d_vc_qcol, snaps, &S::d_vc_qcol, &S::n_vc_ctrl, n_c, -1, "vc q col");
+    pad_rows(d_vc_slope, snaps, &S::d_vc_slope, &S::n_vc_ctrl, n_c, z, "vc slope");
+    pad_rows(d_vc_reg_bus, snaps, &S::d_vc_reg_bus, &S::n_vc_grp, n_g, 0, "vc regulated bus");
+    pad_rows(d_vc_vrow, snaps, &S::d_vc_vrow, &S::n_vc_grp, n_g, -1, "vc voltage row");
+    pad_rows(d_vc_grp_start, snaps, &S::d_vc_grp_start, &S::n_vc_grp, n_g, 0, "vc group start");
+    pad_rows(d_vc_grp_count, snaps, &S::d_vc_grp_count, &S::n_vc_grp, n_g, 0, "vc group count");
+    pad_rows(d_vc_vset, snaps, &S::d_vc_vset, &S::n_vc_grp, n_g, z, "vc set-point");
+    pad_rows(d_vc_sh_row, snaps, &S::d_vc_sh_row, &S::n_vc_share, n_s, -1, "vc sharing row");
+    pad_rows(d_vc_sh_first, snaps, &S::d_vc_sh_first, &S::n_vc_share, n_s, 0, "vc sharing first");
+    pad_rows(d_vc_sh_other, snaps, &S::d_vc_sh_other, &S::n_vc_share, n_s, 0, "vc sharing other");
+    pad_rows(d_vc_sh_wfirst, snaps, &S::d_vc_sh_wfirst, &S::n_vc_share, n_s, z, "vc sharing weight");
+    pad_rows(d_vc_sh_wother, snaps, &S::d_vc_sh_wother, &S::n_vc_share, n_s, z, "vc sharing weight");
+    pad_rows(d_vc_feat_pos, snaps, &S::d_vc_feat_pos, &S::n_vc_feat, n_f, -1, "vc feature position");
+    pad_rows(d_vc_feat_val, snaps, &S::d_vc_feat_val, &S::n_vc_feat, n_f, z, "vc feature value");
+    n_hvdc = n_h;
+    n_vc_ctrl = n_c;
+    n_vc_grp = n_g;
+    n_vc_share = n_s;
+    n_vc_feat = n_f;
+    h_hvdc_status.clear();
+    d_hvdc_id.clear();
+    h_hvdc_id.clear();
+    d_vc_q.assign(static_cast<size_t>(n_c), z);
+    multi_snapshot_features = true;
+}

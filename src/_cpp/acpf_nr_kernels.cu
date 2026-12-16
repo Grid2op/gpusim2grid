@@ -273,7 +273,9 @@ __global__ void vc_stranded_vrow_kernel(
     const int*            __restrict__ d_str_grp,
     int n_ctrl,
     int dim_J,
-    int n_entries)
+    int n_entries,
+    int n_grp,
+    const int* __restrict__ slot_snap)
 {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n_entries) return;
@@ -282,7 +284,8 @@ __global__ void vc_stranded_vrow_kernel(
     // F_v = Q_first (pin the first controller's reactive injection to 0; the
     // group's sharing rows pin the others);
     // residual d_F = -F_v (custom row: assign), replacing vc_vrow_kernel's.
-    d_F[slot * dim_J + d_vc_vrow[g]] = -d_vc_q[slot * n_ctrl + d_vc_grp_start[g]];
+    const ptrdiff_t t = (slot_snap ? static_cast<ptrdiff_t>(slot_snap[slot]) * n_grp : 0) + g;
+    d_F[slot * dim_J + d_vc_vrow[t]] = -d_vc_q[slot * n_ctrl + d_vc_grp_start[t]];
 }
 
 // =============================================================================
@@ -978,7 +981,8 @@ __global__ void fill_slack_feature_kernel(
     int w_stride,
     int n_slack,
     int nnz_J,
-    int actual_batch)
+    int actual_batch,
+    const int* __restrict__ slot_snap)
 {
     // tid/b widened to ptrdiff_t; see fill_J_kernel's own note -- this kernel
     // is also reused for VC feature stamping (fill_slack_feature_kernel is
@@ -989,7 +993,10 @@ __global__ void fill_slack_feature_kernel(
     const ptrdiff_t b   = tid / n_slack;
     const int       k   = static_cast<int>(tid % n_slack);
     if (b >= actual_batch) return;
-    d_J_values[b * nnz_J + d_slack_feat_pos[k]] = d_slack_w[b * w_stride + k];
+    const ptrdiff_t t = (slot_snap ? static_cast<ptrdiff_t>(slot_snap[b]) * n_slack : 0) + k;
+    const int pos = d_slack_feat_pos[t];
+    if (pos < 0) return;   // a padding entry of a multi-grid table
+    d_J_values[b * nnz_J + pos] = d_slack_w[w_stride ? b * w_stride + k : t];
 }
 
 __global__ void init_slack_absorbed_kernel(
@@ -1048,29 +1055,31 @@ __global__ void hvdc_adjust_mismatch_kernel(
     int n_hvdc,
     int n_bus,
     int dim_J,
-    int actual_batch)
+    int actual_batch,
+    const int* __restrict__ slot_snap)
 {
     // tid/b widened to ptrdiff_t; see fill_J_kernel's own note.
     const ptrdiff_t tid = static_cast<ptrdiff_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const ptrdiff_t b   = tid / n_hvdc;
     const int       e   = static_cast<int>(tid % n_hvdc);
     if (b >= actual_batch) return;
+    const ptrdiff_t t = (slot_snap ? static_cast<ptrdiff_t>(slot_snap[b]) * n_hvdc : 0) + e;
 
-    const cudaComplexType V1 = d_V[b * n_bus + bus1[e]];
-    const cudaComplexType V2 = d_V[b * n_bus + bus2[e]];
+    const cudaComplexType V1 = d_V[b * n_bus + bus1[t]];
+    const cudaComplexType V2 = d_V[b * n_bus + bus2[t]];
     const cuda_real_type th1 = CudaFunHelper::my_atan2(
         CudaFunHelper::my_cuCimag(V1), CudaFunHelper::my_cuCreal(V1));
     const cuda_real_type th2 = CudaFunHelper::my_atan2(
         CudaFunHelper::my_cuCimag(V2), CudaFunHelper::my_cuCreal(V2));
-    const cuda_real_type raw = p0[e] + k[e] * (th1 - th2);
+    const cuda_real_type raw = p0[t] + k[t] * (th1 - th2);
 
     cuda_real_type p1_flow, p2_flow;
-    hvdc_flows_pu(status[b * status_stride + e], raw, lf1[e], lf2[e], r[e], pmax12[e], pmax21[e],
+    hvdc_flows_pu(status[status_stride ? b * status_stride + e : t], raw, lf1[t], lf2[t], r[t], pmax12[t], pmax21[t],
                   p1_flow, p2_flow);
 
     // mis(bus) += p_flow  ⇒  residual d_F[p_row] -= p_flow
-    if (prow1[e] >= 0) atomic_add_real(&d_F[b * dim_J + prow1[e]], -p1_flow);
-    if (prow2[e] >= 0) atomic_add_real(&d_F[b * dim_J + prow2[e]], -p2_flow);
+    if (prow1[t] >= 0) atomic_add_real(&d_F[b * dim_J + prow1[t]], -p1_flow);
+    if (prow2[t] >= 0) atomic_add_real(&d_F[b * dim_J + prow2[t]], -p2_flow);
 }
 
 __global__ void hvdc_fill_feature_kernel(
@@ -1092,41 +1101,43 @@ __global__ void hvdc_fill_feature_kernel(
     int n_hvdc,
     int n_bus,
     int nnz_J,
-    int actual_batch)
+    int actual_batch,
+    const int* __restrict__ slot_snap)
 {
     // tid/b widened to ptrdiff_t; see fill_J_kernel's own note.
     const ptrdiff_t tid = static_cast<ptrdiff_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const ptrdiff_t b   = tid / n_hvdc;
     const int       e   = static_cast<int>(tid % n_hvdc);
     if (b >= actual_batch) return;
-    if (status[b * status_stride + e] != 0) return;   // saturated: constant injection, zero slopes
+    const ptrdiff_t t = (slot_snap ? static_cast<ptrdiff_t>(slot_snap[b]) * n_hvdc : 0) + e;
+    if (status[status_stride ? b * status_stride + e : t] != 0) return;   // saturated: constant injection, zero slopes
 
-    const cudaComplexType V1 = d_V[b * n_bus + bus1[e]];
-    const cudaComplexType V2 = d_V[b * n_bus + bus2[e]];
+    const cudaComplexType V1 = d_V[b * n_bus + bus1[t]];
+    const cudaComplexType V2 = d_V[b * n_bus + bus2[t]];
     const cuda_real_type th1 = CudaFunHelper::my_atan2(
         CudaFunHelper::my_cuCimag(V1), CudaFunHelper::my_cuCreal(V1));
     const cuda_real_type th2 = CudaFunHelper::my_atan2(
         CudaFunHelper::my_cuCimag(V2), CudaFunHelper::my_cuCreal(V2));
-    const cuda_real_type raw = p0[e] + k[e] * (th1 - th2);
+    const cuda_real_type raw = p0[t] + k[t] * (th1 - th2);
     const cuda_real_type one = static_cast<cuda_real_type>(1.);
     const bool side1_ctrl = raw >= static_cast<cuda_real_type>(0.);
     // Exact derivative of hvdc_recv_pu w.r.t. the controller flow |raw|:
     //   recv = (1-lf_recv)·(line_in - r·line_in²),  line_in = (1-lf_ctrl)·|raw|
     //   recv' = (1-lf_recv)(1-lf_ctrl)·(1 - 2·r·line_in)
-    const cuda_real_type lf_ctrl = side1_ctrl ? lf1[e] : lf2[e];
+    const cuda_real_type lf_ctrl = side1_ctrl ? lf1[t] : lf2[t];
     const cuda_real_type line_in = (one - lf_ctrl) * (side1_ctrl ? raw : -raw);
     const cuda_real_type recv_slope =
-        (one - lf1[e]) * (one - lf2[e]) * (one - static_cast<cuda_real_type>(2.) * r[e] * line_in);
+        (one - lf1[t]) * (one - lf2[t]) * (one - static_cast<cuda_real_type>(2.) * r[t] * line_in);
     // dp1 = dp_side1/dtheta1, dp2 = dp_side2/dtheta1; d/dtheta2 = -d/dtheta1.
     // Controller side: p = ±raw, slope ±k. Receiving side: p = -recv(|raw|),
     // and d|raw|/dtheta1 = ±k, so its slope is ∓k·recv'.
-    const cuda_real_type dp1 = side1_ctrl ?  k[e] :  k[e] * recv_slope;
-    const cuda_real_type dp2 = side1_ctrl ? -k[e] * recv_slope : -k[e];
+    const cuda_real_type dp1 = side1_ctrl ?  k[t] :  k[t] * recv_slope;
+    const cuda_real_type dp2 = side1_ctrl ? -k[t] * recv_slope : -k[t];
 
-    if (h11[e] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h11[e]],  dp1);
-    if (h12[e] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h12[e]], -dp1);
-    if (h21[e] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h21[e]],  dp2);
-    if (h22[e] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h22[e]], -dp2);
+    if (h11[t] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h11[t]],  dp1);
+    if (h12[t] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h12[t]], -dp1);
+    if (h21[t] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h21[t]],  dp2);
+    if (h22[t] >= 0) atomic_add_real(&d_J_values[b * nnz_J + h22[t]], -dp2);
 }
 
 // =============================================================================
@@ -1139,7 +1150,8 @@ __global__ void vc_adjust_mismatch_kernel(
     const cuda_real_type* __restrict__ d_vc_qoff,
     int n_ctrl,
     int dim_J,
-    int actual_batch)
+    int actual_batch,
+    const int* __restrict__ slot_snap)
 {
     // tid/b widened to ptrdiff_t; see fill_J_kernel's own note.
     const ptrdiff_t tid = static_cast<ptrdiff_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1148,8 +1160,11 @@ __global__ void vc_adjust_mismatch_kernel(
     if (b >= actual_batch) return;
     // mis(c.bus) -= i·(Q_c - q_off_c)  ⇒  residual d_F[q_row] += Q_c - q_off_c: a held
     // controller's frozen output is already in Sbus
-    const cuda_real_type off = d_vc_qoff ? d_vc_qoff[j] : cuda_real_type(0);
-    atomic_add_real(&d_F[b * dim_J + d_vc_qrow[j]], d_vc_q[b * n_ctrl + j] - off);
+    const ptrdiff_t t = (slot_snap ? static_cast<ptrdiff_t>(slot_snap[b]) * n_ctrl : 0) + j;
+    const int qrow = d_vc_qrow[t];
+    if (qrow < 0) return;   // a padding entry of a multi-grid table
+    const cuda_real_type off = d_vc_qoff ? d_vc_qoff[t] : cuda_real_type(0);
+    atomic_add_real(&d_F[b * dim_J + qrow], d_vc_q[b * n_ctrl + j] - off);
 }
 
 __global__ void vc_vrow_kernel(
@@ -1167,25 +1182,30 @@ __global__ void vc_vrow_kernel(
     int n_ctrl,
     int n_bus,
     int dim_J,
-    int actual_batch)
+    int actual_batch,
+    const int* __restrict__ slot_snap)
 {
     // tid/b widened to ptrdiff_t; see fill_J_kernel's own note.
     const ptrdiff_t tid = static_cast<ptrdiff_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const ptrdiff_t b   = tid / n_grp;
     const int       g   = static_cast<int>(tid % n_grp);
     if (b >= actual_batch) return;
+    const ptrdiff_t snap = slot_snap ? static_cast<ptrdiff_t>(slot_snap[b]) : 0;
+    const ptrdiff_t t = snap * n_grp + g;
+    const int vrow = d_vc_vrow[t];
+    if (vrow < 0) return;   // a padding entry of a multi-grid table
 
-    const cudaComplexType Vr = d_V[b * n_bus + d_vc_reg_bus[g]];
+    const cudaComplexType Vr = d_V[b * n_bus + d_vc_reg_bus[t]];
     const cuda_real_type vm  = CudaFunHelper::my_cuCabs(Vr);
     cuda_real_type slope_term = static_cast<cuda_real_type>(0.);
-    const int first = d_vc_grp_start[g], cnt = d_vc_grp_count[g];
+    const int first = d_vc_grp_start[t], cnt = d_vc_grp_count[t];
     for (int off = 0; off < cnt; ++off) {
         const int j = first + off;
-        slope_term += d_vc_slope[j] * d_vc_q[b * n_ctrl + j];
+        slope_term += d_vc_slope[snap * n_ctrl + j] * d_vc_q[b * n_ctrl + j];
     }
     // F_v = Vm(reg) + Σ s_c·Q_c − v_set ;  residual d_F = −F_v (custom row: assign)
-    const cuda_real_type vset = d_vc_vset[b * vset_stride + g];
-    d_F[b * dim_J + d_vc_vrow[g]] = -(vm + slope_term - vset);
+    const cuda_real_type vset = d_vc_vset[vset_stride ? b * vset_stride + g : t];
+    d_F[b * dim_J + vrow] = -(vm + slope_term - vset);
 }
 
 __global__ void vc_share_kernel(
@@ -1199,17 +1219,21 @@ __global__ void vc_share_kernel(
     int n_share,
     int n_ctrl,
     int dim_J,
-    int actual_batch)
+    int actual_batch,
+    const int* __restrict__ slot_snap)
 {
     // tid/b widened to ptrdiff_t; see fill_J_kernel's own note.
     const ptrdiff_t tid = static_cast<ptrdiff_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const ptrdiff_t b   = tid / n_share;
     const int       s   = static_cast<int>(tid % n_share);
     if (b >= actual_batch) return;
-    const cuda_real_type q_first = d_vc_q[b * n_ctrl + d_sh_first[s]];
-    const cuda_real_type q_other = d_vc_q[b * n_ctrl + d_sh_other[s]];
+    const ptrdiff_t t = (slot_snap ? static_cast<ptrdiff_t>(slot_snap[b]) * n_share : 0) + s;
+    const int row = d_sh_row[t];
+    if (row < 0) return;   // a padding entry of a multi-grid table
+    const cuda_real_type q_first = d_vc_q[b * n_ctrl + d_sh_first[t]];
+    const cuda_real_type q_other = d_vc_q[b * n_ctrl + d_sh_other[t]];
     // F_k = w_1·Q_{k+1} − w_{k+1}·Q_1 ;  residual d_F = −F_k (custom row: assign)
-    d_F[b * dim_J + d_sh_row[s]] = -(d_sh_wfirst[s] * q_other - d_sh_wother[s] * q_first);
+    d_F[b * dim_J + row] = -(d_sh_wfirst[t] * q_other - d_sh_wother[t] * q_first);
 }
 
 __global__ void vc_apply_step_kernel(
@@ -1218,14 +1242,18 @@ __global__ void vc_apply_step_kernel(
     const int*            __restrict__ d_vc_qcol,
     int n_ctrl,
     int dim_J,
-    int actual_batch)
+    int actual_batch,
+    const int* __restrict__ slot_snap)
 {
     // tid/b widened to ptrdiff_t; see fill_J_kernel's own note.
     const ptrdiff_t tid = static_cast<ptrdiff_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const ptrdiff_t b   = tid / n_ctrl;
     const int       j   = static_cast<int>(tid % n_ctrl);
     if (b >= actual_batch) return;
-    d_vc_q[b * n_ctrl + j] += d_dx[b * dim_J + d_vc_qcol[j]];
+    const ptrdiff_t t = (slot_snap ? static_cast<ptrdiff_t>(slot_snap[b]) * n_ctrl : 0) + j;
+    const int qcol = d_vc_qcol[t];
+    if (qcol < 0) return;   // a padding entry of a multi-grid table
+    d_vc_q[b * n_ctrl + j] += d_dx[b * dim_J + qcol];
 }
 
 // =============================================================================

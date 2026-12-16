@@ -1495,7 +1495,7 @@ NrIterBuffers BatchPfDriver<BatchSource>::_make_nr_buffers()
         thrust::raw_pointer_cast(d_slack_absorbed_batch.data()),
         // ---- HVDC angle-droop (all shared on base) ----
         base.n_hvdc,
-        /*zero_J_before_fill=*/(base.n_hvdc > 0),
+        /*zero_J_before_fill=*/(base.n_hvdc > 0 || base.multi_snapshot_features),
         thrust::raw_pointer_cast(base.d_hvdc_bus1.data()),
         thrust::raw_pointer_cast(base.d_hvdc_bus2.data()),
         thrust::raw_pointer_cast(base.d_hvdc_status.data()),

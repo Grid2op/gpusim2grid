@@ -111,10 +111,43 @@ def test_one_grid_is_its_own_analysis(ieee14_day):
     assert_allclose(np.nan_to_num(v), np.nan_to_num(v_own), rtol=0, atol=parity_tol("state"))
 
 
-def test_vc_grids_are_refused_until_step_3b(ieee14_vc_day):
-    grids = [s.grid for s in ieee14_vc_day]
-    union = GridUnion.build(grids)
-    with pytest.raises(ValueError, match="step 3b"):
-        _gpusim2grid._multi_grid_session(  # pyright: ignore[reportPrivateUsage]
-            grids, [m.tolist() for m in union.solver_to_union], [m.tolist() for m in union.branch_to_union],
-            union.n_bus)
+@pytest.mark.parametrize("series", ["ieee14_vc_day", "ieee14_day"])
+def test_voltage_control_grids(request, series):
+    """Remote regulation, two controllers sharing a group, a grid without any group, a group's
+    generator off: each grid's groups are its own (per-snapshot tables), and a row stranding
+    a group recovers it as its own analysis does."""
+    grids = [s.grid for s in request.getfixturevalue(series)]
+    ctgs = [_n1(g) for g in grids]
+    union, session = _multi(grids, ctgs)
+    n_rows = sum(len(c) for c in ctgs)
+    status = np.asarray(session.get_row_status())
+    iters = np.asarray(session.get_row_iterations())
+    v = np.asarray(session.get_V_results()).reshape(n_rows, union.n_bus)
+    snap = np.asarray(session.row_snapshot())
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        rows = np.flatnonzero(snap == p)
+        st_own, it_own, v_own = _own_analysis(grid, c)
+        assert_array_equal(status[rows], st_own, err_msg=f"grid {p}")
+        assert_array_equal(iters[rows], it_own, err_msg=f"grid {p}")
+        v_p = v[rows][:, union.solver_to_union[p]]
+        assert_array_equal(np.isnan(v_p), np.isnan(v_own), err_msg=f"grid {p}: masked buses")
+        assert_allclose(np.nan_to_num(v_p), np.nan_to_num(v_own), rtol=0, atol=parity_tol("state"),
+                        err_msg=f"grid {p}")
+
+
+def test_mixed_series_one_batch(ieee14_day, ieee14_vc_day):
+    """Grids with and without groups, split buses and remote regulators, all in one batch."""
+    grids = [s.grid for s in ieee14_day] + [s.grid for s in ieee14_vc_day]
+    ctgs = [_n1(g) for g in grids]
+    union, session = _multi(grids, ctgs)
+    n_rows = sum(len(c) for c in ctgs)
+    v = np.asarray(session.get_V_results()).reshape(n_rows, union.n_bus)
+    snap = np.asarray(session.row_snapshot())
+    status = np.asarray(session.get_row_status())
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        rows = np.flatnonzero(snap == p)
+        st_own, _, v_own = _own_analysis(grid, c)
+        assert_array_equal(status[rows], st_own, err_msg=f"grid {p}")
+        v_p = v[rows][:, union.solver_to_union[p]]
+        assert_allclose(np.nan_to_num(v_p), np.nan_to_num(v_own), rtol=0, atol=parity_tol("state"),
+                        err_msg=f"grid {p}")
