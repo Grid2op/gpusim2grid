@@ -122,29 +122,33 @@ struct CtlOut {
 };
 struct Widths { int pin, ctrl, grp, hvdc, sbus, vr; };
 
+// one block per listed slot, its threads over the entries (a thread per slot walked every union
+// entry alone, strided across threads: ~1 ms a launch on a 7k-bus grid)
 __global__ void translate_controls_kernel(const int* __restrict__ idx, const int* __restrict__ slots, int n_p,
                                           CtlIn in, Widths wp, CtlOut out, Widths wu,
                                           const int* __restrict__ pinmap, const int* __restrict__ bus_map)
 {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = blockIdx.x;
     if (j >= n_p) return;
     const long long s = slots[j];
     const long long i = idx[j];
+    const int t0 = threadIdx.x, nt = blockDim.x;
     if (out.pin != nullptr) {
-        for (int k = 0; k < wu.pin; ++k) out.pin[s * wu.pin + k] = 0;
-        for (int k = 0; k < wp.pin; ++k) out.pin[s * wu.pin + pinmap[k]] = in.pin[s * wp.pin + k];
+        for (int k = t0; k < wu.pin; k += nt) out.pin[s * wu.pin + k] = 0;
+        __syncthreads();   // the zeros before the snapshot's own pins
+        for (int k = t0; k < wp.pin; k += nt) out.pin[s * wu.pin + pinmap[k]] = in.pin[s * wp.pin + k];
     }
     if (out.held_q != nullptr)
-        for (int k = 0; k < wu.ctrl; ++k)
+        for (int k = t0; k < wu.ctrl; k += nt)
             out.held_q[s * wu.ctrl + k] = k < wp.ctrl ? in.held_q[s * wp.ctrl + k] : nan("");
     if (out.plan_held != nullptr)
-        for (int k = 0; k < wu.ctrl; ++k)
+        for (int k = t0; k < wu.ctrl; k += nt)
             out.plan_held[s * wu.ctrl + k] = k < wp.ctrl ? in.plan_held[s * wp.ctrl + k] : 0;
     if (out.v_set != nullptr)
-        for (int k = 0; k < wu.grp; ++k) out.v_set[s * wu.grp + k] = k < wp.grp ? in.v_set[s * wp.grp + k] : 0.;
+        for (int k = t0; k < wu.grp; k += nt) out.v_set[s * wu.grp + k] = k < wp.grp ? in.v_set[s * wp.grp + k] : 0.;
     if (out.hvdc != nullptr)
-        for (int k = 0; k < wu.hvdc; ++k) out.hvdc[s * wu.hvdc + k] = k < wp.hvdc ? in.hvdc[s * wp.hvdc + k] : 0;
-    for (int e = 0; e < wu.sbus; ++e) {
+        for (int k = t0; k < wu.hvdc; k += nt) out.hvdc[s * wu.hvdc + k] = k < wp.hvdc ? in.hvdc[s * wp.hvdc + k] : 0;
+    for (int e = t0; e < wu.sbus; e += nt) {
         const long long o = i * wu.sbus + e;
         out.ds_slot[o] = static_cast<int>(s);
         if (e < wp.sbus) {
@@ -157,7 +161,7 @@ __global__ void translate_controls_kernel(const int* __restrict__ idx, const int
             out.ds_bus[o] = -1; out.ds_p[o] = 0.; out.ds_q[o] = 0.;
         }
     }
-    for (int e = 0; e < wu.vr; ++e) {
+    for (int e = t0; e < wu.vr; e += nt) {
         const long long o = i * wu.vr + e;
         out.vr_slot[o] = static_cast<int>(s);
         if (e < wp.vr) {
@@ -570,7 +574,7 @@ void MultiGridOuterHook::write_controls(int n, const int* d_slots, const Control
         const Widths wp{n_pin_[p], n_ctrl_[p], n_grp_[p], n_hvdc_[p], sbus_blk_[p], vr_blk_[p]};
         const CtlIn in{tp.pin, tp.held_q, tp.plan_held, tp.v_set, tp.hvdc, tp.ds_slot, tp.ds_bus, tp.ds_p, tp.ds_q,
                        tp.vr_slot, tp.vr_bus, tp.vr_vm};
-        translate_controls_kernel<<<blocks(n_p), BS, 0, cs>>>(d_idx, d_sl, n_p, in, wp, out, wu,
+        translate_controls_kernel<<<n_p, BS, 0, cs>>>(d_idx, d_sl, n_p, in, wp, out, wu,
                                                                raw(d_->pinmap) + d_->pinmap_off[p],
                                                                raw(d_->bus_map) + d_->bus_off[p]);
         check_cuda(cudaGetLastError(), "write_controls: translate");
