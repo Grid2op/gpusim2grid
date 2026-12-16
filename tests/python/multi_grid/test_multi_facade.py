@@ -9,6 +9,7 @@ V to ``parity_tol("state")``, the loops' results with ``outer_loops=True``)."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -17,6 +18,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from gpusim2grid import ContingencyAnalysisGPU, MultiGridContingencyAnalysisGPU, _gpusim2grid
 from gpusim2grid._typing import LSGrid
+from gpusim2grid.multi_grid import GridKeys, grid_keys
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.multi_grid import n1_contingencies
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
@@ -106,7 +108,7 @@ def test_misuse_is_refused(ieee14_day):
         mg.get_row_status()
     with pytest.raises(ValueError, match="one contingency list per grid"):
         mg.add_contingencies_by_branch_id([n1_contingencies(grids[0])])
-    with pytest.raises(RuntimeError, match="add_contingencies_by_branch_id"):
+    with pytest.raises(RuntimeError, match="no contingency"):
         mg.compute()
     mg.add_contingencies_by_branch_id([n1_contingencies(g) for g in grids])
     mg.compute()
@@ -114,6 +116,12 @@ def test_misuse_is_refused(ieee14_day):
         mg.get_V(2)
     with pytest.raises(ValueError, match="outer_loops"):
         mg.get_outer_results()
+    with pytest.raises(ValueError, match="add_contingencies_by_name"):
+        mg.get_row_status(across=True)
+    with pytest.raises(ValueError, match="continuous"):
+        mg.scheduling = "chunked"
+    with pytest.raises(ValueError, match="batch_size"):
+        mg.batch_size = 0
 
 
 @needs_outer_loops
@@ -142,3 +150,138 @@ def test_host_backend_is_refused(ieee14_outer_day):
     grids = [s.grid for s in ieee14_outer_day[:2]]
     with pytest.raises(ValueError, match="device"):
         MultiGridContingencyAnalysisGPU(grids, outer_loops=True, outer_loops_backend="host")
+
+
+def test_init_from_n_powerflow_false(ieee14_day, solver_atol):
+    """The grids' N states solved on the GPU: each grid's rows are still its own analysis' rows,
+    built with the same flag."""
+    grids = [s.grid for s in ieee14_day[:3]]
+    ctgs = [n1_contingencies(g) for g in grids]
+    mg = MultiGridContingencyAnalysisGPU(grids, init_from_n_powerflow=False, batch_size=BATCH,
+                                         nb_iter=NB_ITER, tol=TOL)
+    assert not mg.init_from_n_powerflow
+    mg.add_contingencies_by_branch_id(ctgs)
+    mg.compute()
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        own = _own(grid, c, nb_iter=NB_ITER, tol=TOL, init_from_n_powerflow=False)
+        _same_as_own(mg, own, p, len(c))
+        # the N state solved from the grid's own (KLU) one stays there
+        v_grid = np.asarray(grid.get_V())[np.asarray(grid.id_ac_solver_to_me())]
+        assert_allclose(mg.get_V_n(p), v_grid, rtol=0, atol=solver_atol)
+
+
+@needs_outer_loops
+def test_outer_loops_from_default_controls(ieee14_outer_day):
+    """init_from_n_powerflow=False with the outer loops: every row starts from its grid's default
+    controls, as its own analysis built with that flag."""
+    grids = [s.grid for s in ieee14_outer_day]
+    ctgs = [n1_contingencies(g) for g in grids]
+    tol = TOL_MVA / grids[0].get_sn_mva()
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=MAX_IT, tol=tol,
+                                         outer_loops=True, init_from_n_powerflow=False)
+    mg.add_contingencies_by_branch_id(ctgs)
+    mg.compute()
+    differs = 0
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        own = _own(grid, c, nb_iter=MAX_IT, tol=tol, outer_loops=True, outer_loops_backend="device",
+                   init_from_n_powerflow=False)
+        _same_as_own(mg, own, p, len(c))
+        mine = [(r.status, r.nb_outer_iterations, r.nb_nr_iterations) for r in mg.get_outer_results(p)]
+        own_res = [r for r in own.get_outer_results() if r is not None]
+        assert mine == [(r.status, r.nb_outer_iterations, r.nb_nr_iterations) for r in own_res]
+        resumed = _own(grid, c, nb_iter=MAX_IT, tol=tol, outer_loops=True, outer_loops_backend="device",
+                       init_from_n_powerflow=True)
+        resumed_res = [r for r in resumed.get_outer_results() if r is not None]
+        differs += int(any(a.nb_outer_iterations != b.nb_outer_iterations
+                           for a, b in zip(own_res, resumed_res, strict=True)))
+    assert differs > 0, "the flag changed nothing on these grids: nothing compared"
+
+
+def _rename_line(grid_to_rename: int, line: int, name: str) -> Callable[[LSGrid], GridKeys]:
+    """Keys of the default kind, grid ``grid_to_rename``'s line ``line`` named ``name``: as if that
+    grid had another branch there (and lacked the original one)."""
+    calls = {"n": 0}
+
+    def keys(grid: LSGrid) -> GridKeys:
+        k = grid_keys(grid)
+        p = calls["n"]
+        calls["n"] += 1
+        if p != grid_to_rename:
+            return k
+        lines = list(k.lines)
+        lines[line] = name
+        return GridKeys(buses=k.buses, lines=tuple(lines), trafos=k.trafos)
+    return keys
+
+
+def test_contingencies_by_name(ieee14_day):
+    """The same contingencies for every grid by branch name: rows line up across the grids, each
+    the grid's own row of that branch; a branch a grid lacks is not tripped there."""
+    grids = [s.grid for s in ieee14_day[:3]]
+    lines = list(grids[0].get_line_names())
+    trafos = list(grids[0].get_trafo_names())
+    mg = MultiGridContingencyAnalysisGPU(grids, keys=_rename_line(1, 0, "ONLY_IN_GRID_1"),
+                                         batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    names: list[list[Any]] = [[lines[0]], [lines[2], trafos[0]], [("trafo", trafos[1])], ["ONLY_IN_GRID_1"]]
+    mg.add_contingencies_by_name(names)
+    assert mg.n_contingencies == 4
+    n_lines = len(lines)
+    # grid 1 lacks lines[0] (renamed) and only it has ONLY_IN_GRID_1 (its line 0)
+    assert mg.get_contingencies(0) == [[0], [2, n_lines], [n_lines + 1], []]
+    assert mg.get_contingencies(1) == [[], [2, n_lines], [n_lines + 1], [0]]
+    mg.compute()
+    by_id = MultiGridContingencyAnalysisGPU(grids, keys=_rename_line(1, 0, "ONLY_IN_GRID_1"),
+                                            batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    by_id.add_contingencies_by_branch_id([mg.get_contingencies(p) for p in range(3)])
+    by_id.compute()
+    assert_array_equal(mg.get_row_status(), by_id.get_row_status())
+    assert_array_equal(mg.get_row_iterations(across=True), by_id.get_row_iterations().reshape(3, 4))
+    assert mg.get_residuals(across=True).shape == (3, 4)
+    for p in range(3):
+        assert_allclose(np.nan_to_num(mg.get_V(p)), np.nan_to_num(by_id.get_V(p)), rtol=0,
+                        atol=parity_tol("state"))
+    v = mg.get_V_across(1)
+    assert v.shape == (3, mg.union.n_bus)
+    for p in range(3):
+        assert_array_equal(v[p, mg.union.solver_to_union[p]], mg.get_V(p, rows=[1])[0])
+        assert np.isnan(v[p, ~mg.union.present(p)]).all()
+    with pytest.raises(KeyError, match="no grid"):
+        mg.add_contingencies_by_name([["NOT_A_BRANCH"]])
+    with pytest.raises(IndexError):
+        mg.get_V_across(4)
+
+
+def test_add_all_n1_contingencies(ieee14_day):
+    grids = [s.grid for s in ieee14_day[:3]]
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.add_all_n1_contingencies()
+    for p, g in enumerate(grids):
+        assert mg.get_contingencies(p) == n1_contingencies(g)
+    with pytest.raises(ValueError, match="add_contingencies_by_name"):
+        _ = mg.n_contingencies
+
+
+def test_settings_are_mutable(ieee14_day):
+    """The run settings take effect on the next compute(), as a facade built with them."""
+    grids = [s.grid for s in ieee14_day[:3]]
+    ctgs = [n1_contingencies(g) for g in grids]
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.add_contingencies_by_branch_id(ctgs)
+    mg.compute()
+    mg.nb_iter = 3
+    mg.tol = 1e-10
+    mg.batch_size = 7
+    mg.linear_solver = "own_lu"
+    mg.own_lu_tail = {"decrease_step_size": 2}
+    mg.compute()
+    fresh = MultiGridContingencyAnalysisGPU(grids, batch_size=7, nb_iter=3, tol=1e-10, linear_solver="own_lu",
+                                            own_lu_tail={"decrease_step_size": 2})
+    fresh.add_contingencies_by_branch_id(ctgs)
+    fresh.compute()
+    assert_array_equal(mg.get_row_status(), fresh.get_row_status())
+    assert_array_equal(mg.get_row_iterations(), fresh.get_row_iterations())
+    assert (mg.get_row_iterations() <= 3).all()
+    report = mg.effective_options()
+    assert report["linear_solver"].value == "own_lu"
+    assert report["own_lu_tail.decrease_step_size"].origin == "argument"
+    assert mg.timings.to_dict()["options"]

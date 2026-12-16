@@ -163,11 +163,16 @@ class MultiGridContingencyAnalysisKwargs(TypedDict, total=False):
     """``MultiGridContingencyAnalysisGPU(grids, **kwargs)``."""
 
     keys: Callable[[LSGrid], GridKeys]
+    init_from_n_powerflow: bool
     batch_size: IntLike
     nb_iter: IntLike
-    tol: float
+    tol: float | None
     linear_solver: LinearSolverKindLike | LinearSolver | None
     ir_n_steps: IntLike
+    linear_solver_options: OwnLuOptionsArg
+    diagnostics: DiagnosticsArg
+    cudss_tail: CudssTailArg
+    own_lu_tail: OwnLuTailArg
     max_iter_base: IntLike
     tol_base: float
     outer_loops: bool

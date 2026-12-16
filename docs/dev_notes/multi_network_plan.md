@@ -275,7 +275,8 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
 
 ## 4. Known limitations (kept up to date: update with every step)
 
-As of step 4 and the facade (2026-12-16). "Refused" = a clear error at construction, never a wrong result.
+As of step 4 and the facade (2026-12-16; `init_from_n_powerflow`, the run options and the
+contingencies by name the night after). "Refused" = a clear error at construction, never a wrong result.
 
 **Refused, could come on the same structure**
 
@@ -289,7 +290,11 @@ As of step 4 and the facade (2026-12-16). "Refused" = a clear error at construct
 | outer-loop and plain grids mixed; distributed and single slack mixed | `merge_ledgers` | probably never needed: one day shares one algorithm |
 | gradients (`keep_final_jacobian`), rows resumed from other rows' points (strategies, actions), per-row targets | the hook | the adjoint store by snapshot; the strategy points by snapshot |
 | physical checks, limit violations, `redistribute_slack`, `direct_base_case_factors`, array (tuple) mode, `keep_outer_trace` | not exposed | step 5 (violations) first; the rest on demand |
-| chunked scheduling, `handle_disconnected_grid=False`, unsolved grids (`init_from_n_powerflow=False`), `nb_iter_per_round > 1` | not exposed by the facade (the session takes them, untested) | a test each against `ContingencyAnalysisGPU` |
+| chunked scheduling, `handle_disconnected_grid=False` | not exposed by the facade (the session takes them, untested) | a test each against `ContingencyAnalysisGPU` |
+| `nb_iter_per_round > 1` (plain Newton) | taken by the facade, untested | a test against `ContingencyAnalysisGPU` |
+| `calibrate_tail_cudss` | refused (`NotImplementedError`) | measure on one grid's `ContingencyAnalysisGPU` (the union system is that size) |
+| contingencies tripping elements other than branches (generators, loads, shunts, HVDC...) | not exposed | `ContingencyBatch`'s element trips per snapshot |
+| reruns build a new driver (one ANALYSIS per `compute()`) | the session | the other sessions' hot path (same settings and rows: solve again) |
 
 **Accepted, worth knowing**
 

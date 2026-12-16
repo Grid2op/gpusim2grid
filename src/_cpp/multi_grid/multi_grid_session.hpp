@@ -34,6 +34,8 @@
 #include "../contingency/row_status.hpp"  // BatchScheduling
 #include "../linear_solver.hpp"
 #include "../own_lu_config.hpp"
+#include "../diagnostics.hpp"
+#include "../contingency/tail_config.hpp"
 #include "multi_grid_inputs.hpp"          // MultiGridInputs
 #include "multi_grid_rows.hpp"            // SnapshotGraph
 
@@ -44,10 +46,15 @@ template <typename BatchSource> struct BatchPfDriver;
 
 namespace multi_grid {
 
+// Construction time: max_iter_base, tol_base, init_from_n_powerflow, handle_disconnected_grid,
+// device, outer_loops. The rest is read at every run() (MultiGridContingencySession::opt).
 struct MultiGridOptions {
     int             max_iter_base = 30;
     double          tol_base = 1e-8;           // the base states' residual check, pu
-    bool            presolved_v = true;        // the grids are solved: their V is the N state
+    // the grids' own V is their N state (trusted, as ContingencyAnalysisGPU's flag), else each
+    // grid's N state is solved on the GPU from it; with the outer loops, every row resumes from
+    // where its grid's own solve left its loops, else starts from the grid's default controls
+    bool            init_from_n_powerflow = true;
     int             batch_size = 2048;
     int             nb_iter = 30;              // Newton budget of a row
     double          tol = 1e-8;                // a row's convergence, pu
@@ -56,6 +63,8 @@ struct MultiGridOptions {
     bool            handle_disconnected_grid = true;
     LinearSolver    linear_solver = LinearSolver::Cudss;
     OwnLuConfig     own_lu = OwnLuConfig{};
+    DiagnosticsConfig diagnostics = DiagnosticsConfig{};
+    TailConfig      tail = TailConfig{};
     int             ir_n_steps = 0;
     int             device = -1;
     bool            outer_loops = false;       // every grid's outer loops, on the device (step 4)
@@ -80,6 +89,20 @@ public:
 
     BatchTimings run();
 
+    // The options a run reads (see MultiGridOptions): mutable between runs, the next run() takes them.
+    MultiGridOptions opt;
+
+    // The run options report (docs/dev_notes/run_options.md), as the other batch sessions
+    BatchTimings get_timings() const { return timings_; }
+    void set_run_options(std::vector<OptionRecord> records, std::vector<std::string> warnings)
+    {
+        timings_.options = std::move(records);
+        timings_.options_warnings = std::move(warnings);
+    }
+    LinearSolverApplied get_linear_solver_applied() const;
+    TailApplied get_tail_applied() const;
+    std::vector<DiagnosticEntry> collect_diagnostics();
+
     int n_snapshots() const { return static_cast<int>(graphs_.size()); }
     int n_bus() const { return n_union_bus_; }
     int dim_J() const;
@@ -99,7 +122,7 @@ public:
     CplxVect get_V_base(int p) const;
 
 private:
-    MultiGridOptions                             opt_;
+    BatchTimings                                 timings_;
     int                                          n_union_bus_ = 0;
     std::vector<SnapshotGraph>                   graphs_;
     std::vector<std::shared_ptr<AcPfNrSession>>  bases_;
