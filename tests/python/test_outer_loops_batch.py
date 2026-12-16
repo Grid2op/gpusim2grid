@@ -553,15 +553,57 @@ def test_contingency_analysis_robust_mode_releases_remote_controller(init_from_n
         assert nb_released > conv.sum() // 2
 
 
-def test_contingency_analysis_outer_failure_is_divergence():
+def _failure_kind(status):
+    """The GRID record lightsim2grid (>= 1.3.2, PR #314) gives a row its outer loops gave up on"""
+    return {UNREALISTIC: "UNREALISTIC_STATE", OUTER_FAILED: "OUTER_LOOP_FAILED",
+            OUTER_UNSTABLE: "DIVERGENCE"}[int(status)]
+
+
+def assert_outer_failure_records(grid, status, rec_ls, rec_gpu, atol):
+    """A rejected row's records say why, as lightsim2grid's batch: one GRID record (nan value
+    and limit) of the row's cause, then for UNREALISTIC one BUS record per bus outside the
+    realistic band -- the same buses (gpusim2grid numbers them as the solver, lightsim2grid as
+    the grid), voltage and crossed bound in kV. A lightsim2grid older than PR #314 says
+    DIVERGENCE alone: there the BUS records are checked against the band only."""
+    from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
+    kind = _failure_kind(status)
+    head, buses = rec_gpu[0], rec_gpu[1:]
+    assert head.element_type == ViolationElementType.GRID and head.violation_type.name == kind, rec_gpu
+    assert np.isnan(head.value) and np.isnan(head.limit), rec_gpu
+    assert all(b.element_type == ViolationElementType.BUS
+               and b.violation_type == LimitViolationType.UNREALISTIC_STATE for b in buses), rec_gpu
+    assert (len(buses) > 0) == (kind == "UNREALISTIC_STATE"), rec_gpu
+    params = grid.get_outer_loop_driver_params()
+    to_me = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
+    vn = np.asarray(grid.get_bus_vn_kv(), dtype=float)
+    for b in buses:
+        v_n = vn[to_me[b.element_id]]
+        bound = params.max_realistic_voltage if b.value > params.max_realistic_voltage * v_n \
+            else params.min_realistic_voltage
+        assert b.limit == bound * v_n, b
+        assert not (params.min_realistic_voltage * v_n <= b.value <= params.max_realistic_voltage * v_n), b
+    assert np.isnan(rec_ls[0].value) and np.isnan(rec_ls[0].limit), rec_ls
+    if not hasattr(type(rec_ls[0].violation_type), "UNREALISTIC_STATE"):
+        assert len(rec_ls) == 1 and rec_ls[0].violation_type.name == "DIVERGENCE", rec_ls
+        return
+    assert rec_ls[0].violation_type.name == kind and len(rec_ls) == len(rec_gpu), (rec_ls, rec_gpu)
+    ls = sorted((int(r.element_id), r.value, r.limit) for r in rec_ls[1:])
+    gpu = sorted((int(to_me[r.element_id]), r.value, r.limit) for r in buses)
+    assert [b for b, _, _ in ls] == [b for b, _, _ in gpu], (ls, gpu)
+    for (b, v_ls, l_ls), (_, v_gpu, l_gpu) in zip(ls, gpu):
+        assert l_gpu == l_ls, (b, l_gpu, l_ls)
+        np.testing.assert_allclose(v_gpu / vn[b], v_ls / vn[b], rtol=0, atol=atol, err_msg=str(b))
+
+
+def test_contingency_analysis_outer_failure_is_divergence(solver_atol):
     """A row the outer loops reject (here UNREALISTIC: the realistic band just under the
     base case's lowest voltage; OUTER_FAILED / OUTER_UNSTABLE take the same path) solved its
-    last inner powerflow, but get_violations gives it one GRID/DIVERGENCE entry, value =
-    limit = nan, as lightsim2grid's batch does -- and no violation counted, no truncation,
-    not converged(), though its last state is above every bus limit"""
+    last inner powerflow, but get_violations gives it lightsim2grid's records of why
+    (assert_outer_failure_records: UNREALISTIC_STATE and the buses outside the band, not the
+    violations of that state) -- and no violation counted, no truncation, not converged(),
+    though its last state is above every bus limit"""
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
     from gpusim2grid import ContingencyAnalysisGPU
-    from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
     grid = _case14()
     params = grid.get_outer_loop_driver_params()
     params.min_realistic_voltage = float(np.abs(grid.get_V()).min()) - 0.005
@@ -596,17 +638,15 @@ def test_contingency_analysis_outer_failure_is_divergence():
             assert counts["high_voltage"][i] > 0, i   # the limits bite
             assert converged[i], i
         if status[i] in (OUTER_FAILED, OUTER_UNSTABLE, UNREALISTIC):
-            assert len(v_ls[i]) == 1 and f"{v_ls[i][0].violation_type}".endswith("DIVERGENCE"), i
-            assert np.isnan(v_ls[i][0].value) and np.isnan(v_ls[i][0].limit), i
-            assert len(v_gpu[i]) == 1, i
-            el = v_gpu[i][0]
-            assert el.violation_type == LimitViolationType.DIVERGENCE, i
-            assert el.element_type == ViolationElementType.GRID, i
-            assert np.isnan(el.value) and np.isnan(el.limit), i
+            assert_outer_failure_records(grid, status[i], v_ls[i], v_gpu[i], solver_atol)
             # the totals, the truncation flag and converged() say the same: no state to check
             assert all(counts[k][i] == 0 for k in ("low_voltage", "high_voltage", "current")), (i, counts)
             assert not truncated[i], i
             assert not converged[i], i
+    # the buses are lightsim2grid's OuterRowResult.unrealistic_voltages too
+    res = ca.get_outer_results()
+    for i in np.flatnonzero(status == UNREALISTIC):
+        assert [u.bus_id for u in res[i].unrealistic_voltages] == [r.element_id for r in v_gpu[i][1:]], i
 
 
 @pytest.mark.parametrize("init_from_n", [False, True])

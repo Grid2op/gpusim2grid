@@ -20,6 +20,7 @@
 #ifndef GPUSIM2GRID_OUTER_HOOK_HPP
 #define GPUSIM2GRID_OUTER_HOOK_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <limits>
@@ -51,6 +52,7 @@ struct Layout {
     // magnitude is a Newton unknown and whose nominal voltage is at least the
     // check's threshold. A switchable bus is a candidate only while PQ in its slot.
     std::vector<int> realistic_bus;
+    std::vector<double> realistic_vn_kv;   // their nominal voltages (kV), realistic_bus' order
     double min_realistic_v = 0.5;
     double max_realistic_v = 2.;
     // Around a distributed-slack Newton (NROuterDist_*): the buses with an entry in the
@@ -159,6 +161,15 @@ struct RowOverrides {
     std::vector<double> storage_slack_w;
 };
 
+// A bus the realistic-voltage check rejected (lightsim2grid's UnrealisticVoltage): its
+// magnitude and the bound it crossed, pu; `bus` the SOLVER bus.
+struct UnrealisticVoltage {
+    int    bus = -1;
+    double vm_pu = 0.;
+    double limit_pu = 0.;
+    double vn_kv = 0.;   // the bus' nominal voltage
+};
+
 // Mirrors lightsim2grid's OuterRowResult (BaseBatchSweep.hpp).
 struct RowResult {
     int  status = -1;            // OuterLoopStatus: 0 STABLE, 1 UNSTABLE, 2 FAILED; -1 never ran
@@ -206,11 +217,30 @@ struct RowResult {
     std::vector<int>    gen_p_fixed;
     std::vector<int>    gen_p_slope_gen, gen_p_slope_row;
     std::vector<double> gen_p_slope_coeff;
+    // the buses that made the row UNREALISTIC (empty otherwise), filled from
+    // OuterHook::unrealistic_voltages by the session bindings
+    std::vector<UnrealisticVoltage> unrealistic_voltages;
 };
 
 class OuterHook {
 public:
     virtual ~OuterHook() = default;
+
+    // The buses an UNREALISTIC row was rejected for, at the state it was rejected in: the
+    // driver reads them off the slot as the row leaves it (only it holds that V and the
+    // pins), the model never sees them. Reset with every run.
+    void reset_unrealistic_voltages(int n_rows) {
+        unrealistic_v_.assign(static_cast<size_t>(std::max(n_rows, 0)), {});
+    }
+    void set_unrealistic_voltages(int row, std::vector<UnrealisticVoltage> v) {
+        if (row >= 0 && static_cast<size_t>(row) < unrealistic_v_.size())
+            unrealistic_v_[static_cast<size_t>(row)] = std::move(v);
+    }
+    const std::vector<UnrealisticVoltage>& unrealistic_voltages(int row) const {
+        static const std::vector<UnrealisticVoltage> none;
+        return row >= 0 && static_cast<size_t>(row) < unrealistic_v_.size()
+            ? unrealistic_v_[static_cast<size_t>(row)] : none;
+    }
 
     virtual const Layout& layout() const = 0;
     // Whether the next runs need each row's adjoint terms (RowResult::pq_buses ...
@@ -272,6 +302,9 @@ public:
     virtual void set_diagnostics(const DiagnosticsConfig& diag) { (void)diag; }
     // The run's diagnostics (counters and times since the last take, then reset).
     virtual void take_diagnostics(std::vector<DiagnosticEntry>& out) { (void)out; }
+
+private:
+    std::vector<std::vector<UnrealisticVoltage>> unrealistic_v_;
 };
 
 }  // namespace outer

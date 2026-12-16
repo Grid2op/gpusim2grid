@@ -1067,6 +1067,7 @@ Ls2gOuterModel::Ls2gOuterModel(const ls2g::LSGrid& grid, const LedgerData& ledge
             const int me = to_me[b].cast_int();
             if (me < 0 || vn_kv(me) < params_.min_nominal_voltage_realistic_check) continue;
             layout_.realistic_bus.push_back(b);
+            layout_.realistic_vn_kv.push_back(static_cast<double>(vn_kv(me)));
         }
     }
     layout_.min_realistic_v = params_.min_realistic_voltage;

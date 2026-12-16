@@ -61,7 +61,7 @@ from ..contingency_analysis._slack_redistribution import (
     SlackRedistributionEngineMixin,
     SlackRedistributionFacadeMixin,
 )
-from ..contingency_analysis._scheduling import (OUTER_FAILURE_STATUSES, SchedulingEngineMixin, outer_failure_rows,
+from ..contingency_analysis._scheduling import (SchedulingEngineMixin, outer_failure_rows, outer_failure_violations,
                                                 SchedulingFacadeMixin)
 from ..injection_sweep import _normalize_device, _DeviceBuffer
 
@@ -471,9 +471,11 @@ class _ScenarioSweepSolver(PhysicalChecksEngineMixin, SlackRedistributionEngineM
         GRID/NOT_SIMULATED entry (value=limit=nan -- the solver was never
         invoked, there is no residual to report); a non-converged one gets a
         single GRID/DIVERGENCE entry instead (value=residual, limit=tol), and
-        one the outer loops gave up on (``RowStatus.OUTER_FAILED``,
-        ``OUTER_UNSTABLE``, ``UNREALISTIC``) a GRID/DIVERGENCE entry with
-        value=limit=nan, as lightsim2grid.
+        one the outer loops gave up on says why, as lightsim2grid's (PR #314):
+        ``RowStatus.UNREALISTIC`` a GRID/UNREALISTIC_STATE entry followed by
+        one BUS/UNREALISTIC_STATE entry per bus outside the realistic band,
+        ``OUTER_FAILED`` a GRID/OUTER_LOOP_FAILED one, ``OUTER_UNSTABLE`` a
+        GRID/DIVERGENCE one (GRID value=limit=nan).
         Otherwise the records of a scenario come type after type -- CURRENT,
         then LOW_VOLTAGE, then HIGH_VOLTAGE -- each type holding its (at most
         violation_capacity) most severe violations, most severe first.
@@ -494,12 +496,11 @@ class _ScenarioSweepSolver(PhysicalChecksEngineMixin, SlackRedistributionEngineM
         stride = len(etype) // max(len(counts), 1)
         status = self._s.get_row_status()
         unsupported = self._s.get_batch_unsupported_reasons()
+        failed = outer_failure_violations(self._s, range(len(counts)), status)
         out = []
         for c, cnt in enumerate(counts):
-            if c < len(status) and int(status[c]) in OUTER_FAILURE_STATUSES:
-                out.append([LimitViolation(ViolationElementType.GRID, -1, 0,
-                                            LimitViolationType.DIVERGENCE,
-                                            float('nan'), float('nan'))])
+            if c in failed:
+                out.append(failed[c])
                 continue
             if cnt < 0:
                 # Pre-check (graph connectivity) dropped this scenario before

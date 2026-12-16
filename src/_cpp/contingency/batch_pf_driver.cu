@@ -2156,6 +2156,44 @@ void BatchPfDriver<BatchSource>::_oc_write_controls_device(outer::DeviceOuterHoo
 }
 
 template <typename BatchSource>
+void BatchPfDriver<BatchSource>::_oc_record_unrealistic(int slot, int row, const NrIterBuffers& buf)
+{
+    // lightsim2grid's find_unrealistic_voltages on the state the row was rejected in, which
+    // only the slot holds: the buses oc_unrealistic_kernel checks (a Vm unknown, nominal
+    // voltage above the check's threshold) not pinned PV in that solve, outside the band. A
+    // rare event (the row leaves for good), so a synchronous copy of one slot is fine.
+    const outer::Layout& Lo = outer_hook_->layout();
+    if (Lo.realistic_bus.empty()) return;
+    const int n_bus = base.n_bus;
+    std::vector<cudaComplexType> V(static_cast<size_t>(n_bus));
+    CHK_CUDA_BPF(cudaMemcpyAsync(V.data(), buf.d_V + static_cast<ptrdiff_t>(slot) * n_bus,
+                                 V.size() * sizeof(cudaComplexType), cudaMemcpyDeviceToHost, cs));
+    const size_t n_pin = Lo.pin_bus.size();
+    std::vector<unsigned char> pin(n_pin, 0);
+    if (n_pin > 0)
+        CHK_CUDA_BPF(cudaMemcpyAsync(pin.data(), thrust::raw_pointer_cast(d_oc_pin_.data()) + slot * n_pin,
+                                     n_pin * sizeof(unsigned char), cudaMemcpyDeviceToHost, cs));
+    cs.synchronize();
+    std::vector<outer::UnrealisticVoltage> out;
+    for (size_t c = 0; c < Lo.realistic_bus.size(); ++c) {
+        const int b = Lo.realistic_bus[c];
+        const auto it = std::lower_bound(Lo.pin_bus.begin(), Lo.pin_bus.end(), b);
+        if (it != Lo.pin_bus.end() && *it == b && pin[static_cast<size_t>(it - Lo.pin_bus.begin())])
+            continue;   // PV in that solve: not an unknown
+        const double vm = static_cast<double>(CudaFunHelper::my_cuCabs(V[static_cast<size_t>(b)]));
+        if (vm >= Lo.min_realistic_v && vm <= Lo.max_realistic_v) continue;
+        outer::UnrealisticVoltage u;
+        u.bus = b;
+        u.vm_pu = vm;
+        // a NaN magnitude fails both comparisons: reported against the lower bound
+        u.limit_pu = vm > Lo.max_realistic_v ? Lo.max_realistic_v : Lo.min_realistic_v;
+        u.vn_kv = c < Lo.realistic_vn_kv.size() ? Lo.realistic_vn_kv[c] : std::nan("");
+        out.push_back(u);
+    }
+    outer_hook_->set_unrealistic_voltages(row, std::move(out));
+}
+
+template <typename BatchSource>
 void BatchPfDriver<BatchSource>::_oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download)
 {
     const outer::Layout& Lo = outer_hook_->layout();
@@ -3174,6 +3212,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         if (keep_outer_adjoint_) _oa_alloc();
         hook->set_keep_adjoint(keep_outer_adjoint_);
         hook->begin(S, n_contingencies);
+        hook->reset_unrealistic_voltages(n_contingencies);
         t.t_oc_load += TimingEntry{0., ms_since(t_l0)};
     }
 
@@ -3436,6 +3475,10 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             t.t_oc_decide += TimingEntry{0., std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_g1).count()};
         }
+        if (hook != nullptr)
+            for (int s = 0; s < S; ++s)
+                if (h_evict()[s] >= 0 && leave_st[static_cast<size_t>(s)] == RowStatus::Unrealistic)
+                    _oc_record_unrealistic(s, _orig_row(h_evict()[s]), buf);
         for (int s = 0; s < S; ++s) {
             const int a = h_evict()[s];
             if (a < 0) continue;

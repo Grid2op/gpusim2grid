@@ -1248,6 +1248,8 @@ private:
     void _oc_write_controls(const std::vector<int>& slots, bool reload_sbus);
     // the converged slots `slots` gathered to the host; returns the row stride
     void _oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download = true);
+    // The buses an UNREALISTIC row leaving `slot` was rejected for, handed to the hook.
+    void _oc_record_unrealistic(int slot, int row, const NrIterBuffers& buf);
     void _oc_write_controls_device(outer::DeviceOuterHook* dev, const std::vector<int>& slots, bool reload_sbus);
 
     // Building blocks shared by the chunked and the continuous schedules (see

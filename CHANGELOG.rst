@@ -8,6 +8,8 @@ Change Log
 - [FIXED] ``get_violations_n`` checks the limits the batch checks (``set_limits``' if given), not always the grid's.
 - [FIXED] ``get_violations_n``: a transformer the grid's outer loops moved has its current at the tap they settled on
   (``get_outer_trafo_admittances``), not the grid's tap (0.125 kA instead of 0.221 kA on a phase shifter).
+- [IMPROVED] A row the outer loops give up on says why, as lightsim2grid 1.3.2 (PR #314): ``UNREALISTIC_STATE`` with the
+  buses outside the realistic band, or ``OUTER_LOOP_FAILED``, instead of ``DIVERGENCE``.
 
 [0.4.0] 2026-12-04
 --------------------

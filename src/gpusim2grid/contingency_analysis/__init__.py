@@ -33,7 +33,7 @@ from ._physical_checks import PhysicalChecksEngineMixin, PhysicalChecksFacadeMix
 from ._slack_redistribution import SlackRedistributionEngineMixin, SlackRedistributionFacadeMixin
 from ._reactive_limits import ReactiveLimitsStatus
 from ._scheduling import (RowStatus, OUTER_FAILURE_STATUSES, SchedulingEngineMixin, SchedulingFacadeMixin,
-                          outer_failure_rows)
+                          outer_failure_rows, outer_failure_violations)
 
 def _normalize_device(device):
     """Normalize a device specifier to an int for the C++ ctor.
@@ -625,9 +625,11 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         NOT_SIMULATED entry (value=limit=nan -- the solver was never
         invoked, there is no residual to report); a non-converged one gets a
         single GRID/DIVERGENCE entry instead (value=residual, limit=tol), and
-        one the outer loops gave up on (``RowStatus.OUTER_FAILED``,
-        ``OUTER_UNSTABLE``, ``UNREALISTIC``) a GRID/DIVERGENCE entry with
-        value=limit=nan, as lightsim2grid.
+        one the outer loops gave up on says why, as lightsim2grid's (PR #314):
+        ``RowStatus.UNREALISTIC`` a GRID/UNREALISTIC_STATE entry followed by
+        one BUS/UNREALISTIC_STATE entry per bus outside the realistic band,
+        ``OUTER_FAILED`` a GRID/OUTER_LOOP_FAILED one, ``OUTER_UNSTABLE`` a
+        GRID/DIVERGENCE one (GRID value=limit=nan).
         Otherwise the records of a contingency come type after type -- CURRENT,
         then LOW_VOLTAGE, then HIGH_VOLTAGE -- each type holding its (at most
         violation_capacity) most severe violations, most severe first.
@@ -650,14 +652,14 @@ class _ContingencyAnalysisSolver(PhysicalChecksEngineMixin, SlackRedistributionE
         stride = len(etype) // max(len(counts), 1)
         status = self._s.get_row_status()
         unsupported = self._s.get_batch_unsupported_reasons()
+        picked = range(len(counts)) if rows is None else [int(c) for c in rows]
+        failed = outer_failure_violations(self._s, picked, status)
         out = []
-        for c in (range(len(counts)) if rows is None else rows):
+        for c in picked:
             c = int(c)
             cnt = int(counts[c])
-            if c < len(status) and int(status[c]) in OUTER_FAILURE_STATUSES:
-                out.append([LimitViolation(ViolationElementType.GRID, -1, 0,
-                                            LimitViolationType.DIVERGENCE,
-                                            float('nan'), float('nan'))])
+            if c in failed:
+                out.append(failed[c])
                 continue
             if cnt < 0:
                 # Pre-check (graph connectivity) dropped this contingency

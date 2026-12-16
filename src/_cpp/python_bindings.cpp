@@ -1725,8 +1725,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
       .value("Continuous", BatchScheduling::Continuous,
              "batch_size slots; a row leaves as soon as it converged (residual < tol), "
              "diverged or used its nb_iter budget, and its slot is refilled at once.");
+  pybind11::class_<outer::UnrealisticVoltage>(m, "OuterUnrealisticVoltage",
+      "A bus the realistic-voltage check rejected (lightsim2grid's UnrealisticVoltage).")
+      .def_readonly("bus_id", &outer::UnrealisticVoltage::bus, "the SOLVER bus")
+      .def_readonly("vm_pu", &outer::UnrealisticVoltage::vm_pu)
+      .def_readonly("limit_pu", &outer::UnrealisticVoltage::limit_pu, "the bound it crossed")
+      .def_readonly("vn_kv", &outer::UnrealisticVoltage::vn_kv, "the bus' nominal voltage");
   pybind11::class_<outer::RowResult>(m, "OuterRowResult",
       "The outcome of one row's outer loops (lightsim2grid's OuterRowResult).")
+      .def_readonly("unrealistic_voltages", &outer::RowResult::unrealistic_voltages,
+                    "the buses that made the row UNREALISTIC, at the state it was rejected in")
       .def_readonly("status", &outer::RowResult::status,
                     "OuterLoopStatus: 0 STABLE, 1 UNSTABLE (max_outer_iterations), 2 FAILED; -1 never ran")
       .def_readonly("unrealistic_state", &outer::RowResult::unrealistic)
@@ -2028,12 +2036,24 @@ PYBIND11_MODULE(_gpusim2grid, m)
          "(n_rows,) int: Newton iterations each row ran in the last run().")
     .def_property_readonly("has_outer_model", &ContingencyAnalysisSession::has_outer_model,
                    "Whether the outer loops (lightsim2grid's NROuter_* ones) decide on every row.")
+    .def("get_outer_unrealistic_voltages", [](const ContingencyAnalysisSession& s, const std::vector<int>& rows) {
+            const outer::OuterHook* m = s.outer_model();
+            std::vector<std::vector<outer::UnrealisticVoltage>> out;
+            for (int r : rows) out.push_back(m != nullptr ? m->unrealistic_voltages(r)
+                                                         : std::vector<outer::UnrealisticVoltage>());
+            return out;
+        }, pybind11::arg("rows"),
+        "Per listed row (original order), the buses its outer loops rejected it for "
+        "(RowStatus.UNREALISTIC; empty otherwise, and without outer loops).")
     .def("get_outer_results", [](const ContingencyAnalysisSession& s) {
             const outer::OuterHook* m = s.outer_model();
             if (m == nullptr)
                 throw std::runtime_error("no outer loops on this session");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) {
+                out.push_back(m->row_result(r));
+                out.back().unrealistic_voltages = m->unrealistic_voltages(r);
+            }
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
@@ -2512,7 +2532,10 @@ PYBIND11_MODULE(_gpusim2grid, m)
             if (m == nullptr)
                 throw std::runtime_error("no outer loops on this session");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) {
+                out.push_back(m->row_result(r));
+                out.back().unrealistic_voltages = m->unrealistic_voltages(r);
+            }
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
@@ -3113,13 +3136,25 @@ PYBIND11_MODULE(_gpusim2grid, m)
         "every transformer the outer loops left off the grid's taps in a row of the last run(), "
         "at its final taps (lightsim2grid's get_outer_trafo_admittances): what that row's flows "
         "are computed with")
+    .def("get_outer_unrealistic_voltages", [](const ScenarioSweepSession& s, const std::vector<int>& rows) {
+            const outer::OuterHook* m = s.outer_model();
+            std::vector<std::vector<outer::UnrealisticVoltage>> out;
+            for (int r : rows) out.push_back(m != nullptr ? m->unrealistic_voltages(r)
+                                                         : std::vector<outer::UnrealisticVoltage>());
+            return out;
+        }, pybind11::arg("rows"),
+        "Per listed row (original order), the buses its outer loops rejected it for "
+        "(RowStatus.UNREALISTIC; empty otherwise, and without outer loops).")
     .def("get_outer_results", [](const ScenarioSweepSession& s) {
             const outer::OuterHook* m = s.outer_model();
             if (m == nullptr)
                 throw std::runtime_error("ScenarioSweepSession: no outer loops (build the session "
                                          "with _make_ss_outer_session_from_lsgrid)");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) {
+                out.push_back(m->row_result(r));
+                out.back().unrealistic_voltages = m->unrealistic_voltages(r);
+            }
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "

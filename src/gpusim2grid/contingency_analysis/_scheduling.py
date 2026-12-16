@@ -100,6 +100,36 @@ def outer_failure_rows(session, n_rows):
     return out
 
 
+def outer_failure_violations(session, rows, status):
+    """{row: list[LimitViolation]} for the rows of ``rows`` the outer loops gave up on
+    (OUTER_FAILURE_STATUSES), why, as lightsim2grid's batch says it (PR #314): an
+    ``UNREALISTIC`` row one GRID / UNREALISTIC_STATE record followed by one BUS record per bus
+    outside the realistic band (value its voltage, limit the bound it crossed, kV; element_id
+    the solver bus), an ``OUTER_FAILED`` row one GRID / OUTER_LOOP_FAILED, an ``OUTER_UNSTABLE``
+    row (its loops ran out of outer iterations) one GRID / DIVERGENCE. GRID values are nan."""
+    from ._limit_violations import LimitViolation, LimitViolationType, ViolationElementType
+
+    failed = [int(r) for r in rows
+              if int(r) < len(status) and int(status[int(r)]) in OUTER_FAILURE_STATUSES]
+    if not failed:
+        return {}
+    unreal = [r for r in failed if int(status[r]) == RowStatus.UNREALISTIC]
+    buses = dict(zip(unreal, session.get_outer_unrealistic_voltages(unreal))) if unreal else {}
+    nan = float("nan")
+    kind = {RowStatus.UNREALISTIC: LimitViolationType.UNREALISTIC_STATE,
+            RowStatus.OUTER_FAILED: LimitViolationType.OUTER_LOOP_FAILED,
+            RowStatus.OUTER_UNSTABLE: LimitViolationType.DIVERGENCE}
+    out = {}
+    for r in failed:
+        rec = [LimitViolation(ViolationElementType.GRID, -1, 0, kind[RowStatus(int(status[r]))], nan, nan)]
+        rec += [LimitViolation(ViolationElementType.BUS, int(u.bus_id), 0,
+                               LimitViolationType.UNREALISTIC_STATE,
+                               float(u.vm_pu * u.vn_kv), float(u.limit_pu * u.vn_kv))
+                for u in buses.get(r, ())]
+        out[r] = rec
+    return out
+
+
 def default_tol():
     """Per unit: 1e-8 in double precision; 1e-3 in an FP32 build, whose
     residual floor is around 1e-4 already on case118 (with a tighter tol the
