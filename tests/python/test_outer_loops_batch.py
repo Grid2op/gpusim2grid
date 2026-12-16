@@ -910,6 +910,49 @@ def test_phase_control_current_violations_at_the_moved_tap():
         assert got[0] == pytest.approx(ref[0], rel=1e-8)
 
 
+@pytest.mark.parametrize("cls_name", ["ContingencyAnalysisGPU", "ScenarioSweepGPU"])
+def test_phase_control_violations_n_at_the_moved_tap(cls_name):
+    """get_violations_n reads a shifter the grid's outer loops moved at the tap its solve
+    settled on (lightsim2grid's get_outer_trafo_admittances), as lightsim2grid's own batch
+    (its PR #331): it read the grid's own tap, 0.125 kA where the solve has 0.221 kA. Then
+    set_violation_increase_thresholds compares with that current: a row that leaves the
+    shifter as the base case has it does not report it again."""
+    from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
+    import gpusim2grid
+    from conftest import parity_tol
+    grid, pst = _pst("ACTIVE_POWER_CONTROL")
+    res_a1_ka = grid.get_trafos()[pst].res_a1_ka
+    lim = np.full(len(grid.get_trafos()), np.nan)
+    lim[pst] = 0.5 * res_a1_ka   # violated in "n" and on every row
+    grid.set_trafo_current_limit_side1(lim)
+    obj = getattr(gpusim2grid, cls_name)(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
+                                         tol=1e-10 / grid.get_sn_mva(), compute_limit_violations=True)
+    pick = lambda vs: [x.value for x in vs if int(x.element_id) == pst and x.element_type.name == "TRAFO"
+                       and x.violation_type.name == "CURRENT" and x.side == 1]
+    ls = ScenarioSweepCPP(grid)
+    ls.change_algorithm(OUTER)
+    ls.compute_limit_violations = True
+    ls.modify_load_p(np.asarray(grid.get_load_target_p())[None, :])
+    ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
+    ref = pick(ls.get_violations_n())
+    got = pick(obj.get_violations_n())
+    assert len(got) == len(ref) == 1, (got, ref)
+    assert got[0] == pytest.approx(res_a1_ka, rel=parity_tol("state"))
+    assert got[0] == pytest.approx(ref[0], rel=parity_tol("state"))
+
+    # a row equal to the base case: the shifter's current is its "n" one, not 5 % worse
+    obj.set_violation_increase_thresholds(flow_prop=0.05, flow_abs=np.inf)
+    if cls_name == "ContingencyAnalysisGPU":
+        obj.add_contingencies_by_branch_id([[]])
+    else:
+        obj.set_injections_from_elements(
+            np.asarray(grid.get_load_target_p())[None, :],
+            np.array([l.target_q_mvar for l in grid.get_loads()], dtype=float)[None, :],
+            np.array([g.target_p_mw for g in grid.get_generators()])[None, :])
+    obj.compute(batch_size=1)
+    assert pick(obj.get_violations()[0]) == []
+
+
 
 # --------------------------------------------------------------------------------------
 # TransformerVoltageControl: a ratio tap changer's ratio a Newton unknown (BranchControl's

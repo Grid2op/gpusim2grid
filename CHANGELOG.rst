@@ -6,6 +6,8 @@ Change Log
 - [ADDED] ``set_violation_increase_thresholds`` on ``ContingencyAnalysisGPU`` / ``ScenarioSweepGPU`` (lightsim2grid
   PR #331): a violation the base case has is reported only when worse by a margin. Applied in the kernel, before counts and capacity.
 - [FIXED] ``get_violations_n`` checks the limits the batch checks (``set_limits``' if given), not always the grid's.
+- [FIXED] ``get_violations_n``: a transformer the grid's outer loops moved has its current at the tap they settled on
+  (``get_outer_trafo_admittances``), not the grid's tap (0.125 kA instead of 0.221 kA on a phase shifter).
 
 [0.4.0] 2026-12-04
 --------------------

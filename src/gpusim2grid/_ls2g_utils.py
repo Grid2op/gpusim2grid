@@ -256,6 +256,26 @@ class InjectionElements:
     gen_p_base: np.ndarray = None
 
 
+def with_outer_trafo_admittances(grid, n_lines, yff, yft, ytf, ytt):
+    """``(yff, yft, ytf, ytt)`` (lines-then-trafos) with every transformer the outer loops of
+    the grid's last solve left at another tap than the grid's at the pi block it has there
+    (``LSGrid.get_outer_trafo_admittances``): what that solve's flows are computed with, so
+    what a current computed from its voltages (``grid.get_V_solver()``) must use. The block
+    replaces the effective one whatever the branch's ends, as lightsim2grid's own check
+    (``check_current_violations``). Copies; the inputs themselves when no tap moved."""
+    ids, blocks = grid.get_outer_trafo_admittances()
+    ids = np.asarray(ids, dtype=np.int64)
+    if ids.size == 0:
+        return yff, yft, ytf, ytt
+    blocks = np.asarray(blocks)
+    out = []
+    for k, y in enumerate((yff, yft, ytf, ytt)):
+        y = np.array(y, dtype=complex)
+        y[int(n_lines) + ids] = blocks[:, k]
+        out.append(y)
+    return tuple(out)
+
+
 def extract_injection_elements(grid, n_bus):
     """Snapshot the load/generator -> solver-bus wiring of a *solved* grid.
 

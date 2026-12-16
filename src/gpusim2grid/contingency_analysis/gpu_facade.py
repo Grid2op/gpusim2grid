@@ -36,6 +36,7 @@ from . import (
 from .._ls2g_utils import (
     extract_grid_arrays,
     extract_branch_data,
+    with_outer_trafo_admittances,
     grid_from_pandapower,
     _validate_precision,
 )
@@ -1755,6 +1756,9 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         branch_args, _, _ = extract_branch_data(grid)
         branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva = branch_args
         V_n = grid.get_V_solver()
+        # a transformer the grid's outer loops moved: its current at the tap V was solved with
+        yff_eff, yft_eff, ytf_eff, ytt_eff = with_outer_trafo_admittances(
+            grid, n_lines, yff_eff, yft_eff, ytf_eff, ytt_eff)
 
         def compute_n(vmin: np.ndarray | None, vmax: np.ndarray | None,
                       a1: np.ndarray | None, a2: np.ndarray | None) -> list:
