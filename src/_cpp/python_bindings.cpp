@@ -3693,6 +3693,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def("disconnected", &multi_grid::MultiGridContingencySession::disconnected)
         .def("masked_buses", &multi_grid::MultiGridContingencySession::masked_buses)
         .def("get_V_results", &multi_grid::MultiGridContingencySession::get_V_results)
+        .def("get_V_rows", &multi_grid::MultiGridContingencySession::get_V_rows, pybind11::arg("rows"),
+             "The voltages of those rows only (len(rows) x n_bus, union numbering).")
         .def("get_residuals", &multi_grid::MultiGridContingencySession::get_residuals)
         .def("get_row_iterations", &multi_grid::MultiGridContingencySession::get_row_iterations)
         .def("get_row_status", &multi_grid::MultiGridContingencySession::get_row_status)

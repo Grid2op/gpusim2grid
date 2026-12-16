@@ -84,6 +84,7 @@ public:
     std::vector<std::vector<int>> masked_buses() const;        // per row, union buses
 
     CplxVect get_V_results() const;                            // n_rows x n_bus (union), row-major
+    CplxVect get_V_rows(const std::vector<int>& rows) const;   // those rows only, len(rows) x n_bus
     RealVect get_residuals() const;
     std::vector<int> get_row_iterations() const;
     std::vector<int> get_row_status() const;

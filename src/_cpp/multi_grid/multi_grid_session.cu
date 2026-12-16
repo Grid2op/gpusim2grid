@@ -162,7 +162,20 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
         cudaMemcpy(thrust::raw_pointer_cast(dev_->d_V_groups.data()) + p * static_cast<size_t>(n_union_bus_),
                    thrust::raw_pointer_cast(b.d_V_base.data()), sizeof(cudaComplexType) * static_cast<size_t>(n_union_bus_),
                    cudaMemcpyDeviceToDevice);
-        dev_->cfg.push_back(build_mask_config(b, &ledgers_[p]));
+        MaskConfig cfg = build_mask_config(b, &ledgers_[p]);
+        // its angle reference: a bus whose theta column it lacks (the union gives one to a bus
+        // another grid solves; a hard slack, or a bus the grid does not have -- not its own,
+        // own_mask_config drops those)
+        {
+            const std::vector<int>& absent = ledgers_[p].absent_cols;
+            std::vector<char> is_absent(static_cast<size_t>(b.dim_J), 0);
+            for (int c : absent) is_absent[static_cast<size_t>(c)] = 1;
+            for (int u = 0; u < n_union_bus_; ++u) {
+                const int c = b.h_theta_col_of_bus[static_cast<size_t>(u)];
+                if (c >= 0 && is_absent[static_cast<size_t>(c)]) cfg.is_reference_bus[static_cast<size_t>(u)] = 1;
+            }
+        }
+        dev_->cfg.push_back(std::move(cfg));
     }
 }
 
@@ -273,6 +286,22 @@ CplxVect MultiGridContingencySession::get_V_results() const
     const Eigen::Index n = static_cast<Eigen::Index>(solver_->n_contingencies) * n_union_bus_;
     CplxVect out(n);
     solver_->download_into(out.data(), static_cast<size_t>(n), solver_->d_V_results);
+    return out;
+}
+
+CplxVect MultiGridContingencySession::get_V_rows(const std::vector<int>& rows) const
+{
+    if (!solver_) throw std::runtime_error("MultiGridContingencySession: call run() first");
+    solver_->cs.synchronize();
+    const int n_rows = static_cast<int>(solver_->n_contingencies);
+    CplxVect out(static_cast<Eigen::Index>(rows.size()) * n_union_bus_);
+    static_assert(sizeof(cudaComplexType) == sizeof(eigen_cplx_type), "complex layouts differ");
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] < 0 || rows[i] >= n_rows) throw std::out_of_range("get_V_rows: a row out of range");
+        cudaMemcpy(out.data() + i * static_cast<size_t>(n_union_bus_),
+                   thrust::raw_pointer_cast(solver_->d_V_results.data()) + static_cast<size_t>(rows[i]) * n_union_bus_,
+                   sizeof(cudaComplexType) * static_cast<size_t>(n_union_bus_), cudaMemcpyDeviceToHost);
+    }
     return out;
 }
 

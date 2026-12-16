@@ -35,8 +35,9 @@ def _grid(path: str, params: Any, nb_iter: int, tol_mva: float, algo: str) -> LS
     grid, v0 = load(path, params)
     if grid.ac_pf(v0, nb_iter, tol_mva).size == 0:
         raise RuntimeError(f"{path}: the outer 'n' solve did not converge")
+    v = np.asarray(grid.get_V(), dtype=complex)   # before the switch: it resets the solver
     grid.change_algorithm(algo)
-    if grid.ac_pf(np.asarray(grid.get_V(), dtype=complex), nb_iter, tol_mva).size == 0:
+    if grid.ac_pf(v, nb_iter, tol_mva).size == 0:
         raise RuntimeError(f"{path}: the {algo} 'n' solve did not converge")
     return grid
 
@@ -72,8 +73,11 @@ def main(args: argparse.Namespace) -> None:
         t_comp += time.perf_counter() - t0
         rounds += ca.timings.n_rounds
         tail += ca.timings.n_tail_rounds
+        # V of a sample of rows only: all of them is ~30 GB at 24 snapshots of a 7k-bus grid
+        sample = np.arange(0, len(c), args.check_every)
         seq.append((np.asarray(ca.get_row_status()), np.asarray(ca.get_row_iterations()),
-                    ca.V_results.to_numpy().reshape(len(c), -1)))
+                    ca.V_results.to_numpy().reshape(len(c), -1)[sample].copy()))
+        del ca
     print(f"one analysis per grid: {n_rows} rows, build {1e3 * t_build:.0f} ms, "
           f"compute {1e3 * t_comp:.0f} ms "
           f"({1e6 * t_comp / n_rows:.1f} us / row), rounds {rounds} (tail {tail})")
@@ -102,7 +106,6 @@ def main(args: argparse.Namespace) -> None:
     # ---- the same rows?
     status = np.asarray(session.get_row_status())
     iters = np.asarray(session.get_row_iterations())
-    v = np.asarray(session.get_V_results()).reshape(n_rows, union.n_bus)
     snap = np.asarray(session.row_snapshot())
     n_status = n_iter = 0
     dv = 0.
@@ -110,11 +113,18 @@ def main(args: argparse.Namespace) -> None:
         rows = np.flatnonzero(snap == p)
         n_status += int((status[rows] != st).sum())
         n_iter += int((iters[rows] != it).sum())
-        vp = v[rows][:, union.solver_to_union[p]]
+        picked = rows[np.arange(0, len(rows), args.check_every)].tolist()
+        vp = np.asarray(session.get_V_rows(picked)).reshape(len(picked), union.n_bus)
+        vp = vp[:, union.solver_to_union[p]]
+        # a row's angles are known up to the bus its reference pins
+        ok = np.isfinite(vp) & np.isfinite(vo)
+        rot = np.where(ok, vo * np.conj(np.where(ok, vp, 0)), 0).sum(axis=1)
+        vp = vp * np.exp(1j * np.angle(rot))[:, None]
         both = np.isfinite(vp) & np.isfinite(vo)
         if both.any():
             dv = max(dv, float(np.abs(vp[both] - vo[both]).max()))
-    print(f"rows differing: status {n_status}, iterations {n_iter}; max |dV| {dv:.2e} pu")
+    print(f"rows differing: status {n_status}, iterations {n_iter} (all rows); "
+          f"max |dV| {dv:.2e} pu (every {args.check_every}th row)")
 
 
 if __name__ == "__main__":
@@ -126,4 +136,5 @@ if __name__ == "__main__":
     ap.add_argument("--batch_size", type=int, default=2048)
     ap.add_argument("--linear_solver", default="own_lu", choices=["own_lu", "cudss"])
     ap.add_argument("--ir_n_steps", type=int, default=1)
+    ap.add_argument("--check_every", type=int, default=50, help="V compared on every n-th row of each grid")
     main(ap.parse_args())
