@@ -38,6 +38,7 @@
 #include "multi_grid_rows.hpp"            // SnapshotGraph
 
 struct AcPfNrSession;
+namespace outer { class OuterHook; struct RowResult; }
 struct ContingencyBatch;
 template <typename BatchSource> struct BatchPfDriver;
 
@@ -57,14 +58,18 @@ struct MultiGridOptions {
     OwnLuConfig     own_lu = OwnLuConfig{};
     int             ir_n_steps = 0;
     int             device = -1;
+    bool            outer_loops = false;       // every grid's outer loops, on the device (step 4)
 };
 
 struct MultiGridDeviceData;
+class MultiGridOuterHook;
 
 class MultiGridContingencySession {
 public:
+    // outer_models[p]: grid p's device outer model (options.outer_loops), built from its own grid
     MultiGridContingencySession(MultiGridInputs inputs, std::vector<SnapshotGraph> graphs,
-                                const MultiGridOptions& options);
+                                const MultiGridOptions& options,
+                                std::vector<std::shared_ptr<outer::OuterHook>> outer_models = {});
     ~MultiGridContingencySession();
     MultiGridContingencySession(const MultiGridContingencySession&) = delete;
     MultiGridContingencySession& operator=(const MultiGridContingencySession&) = delete;
@@ -88,6 +93,8 @@ public:
     RealVect get_residuals() const;
     std::vector<int> get_row_iterations() const;
     std::vector<int> get_row_status() const;
+    // with the outer loops, each row's (lightsim2grid's OuterRowResult, grid p's own ids)
+    std::vector<outer::RowResult> get_outer_results() const;
     // The base state of grid p on the union system: its N state (union numbering).
     CplxVect get_V_base(int p) const;
 
@@ -109,6 +116,8 @@ private:
     std::vector<unsigned char>                   pin_;                   // [P x n_pin] 1: absent in that grid
     std::vector<int>                             snap_of_row_;
     std::vector<Contingency>                     rows_;
+    std::vector<std::vector<int>>                own_branches_;          // per row, its grid's own branch ids
+    std::shared_ptr<MultiGridOuterHook>          outer_;
     std::unique_ptr<MultiGridDeviceData>         dev_;
     std::unique_ptr<BatchPfDriver<ContingencyBatch>> solver_;
 };

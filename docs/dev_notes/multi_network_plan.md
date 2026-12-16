@@ -240,6 +240,39 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   `parity_tol("state")`) on the IEEE 14 series with and without VoltageControl, and both mixed in one
   batch of 12 grids (`tests/python/multi_grid/test_multi_batch.py`).
 
+### 3.7 Step 4 as built (2026-12-16)
+
+- **`MultiGridOuterHook`** (`multi_grid/multi_grid_outer_hook.{hpp,cu}`): one unchanged device model per
+  grid (`make_device_outer_model`, resumed from its own solve: `init_from_n_powerflow`), behind the
+  `OuterHook` + `DeviceOuterHook` the driver talks to. Union `Layout`: the driver ledger's switchable
+  buses (every grid's, sorted), the grids' watched / realistic buses mapped and merged, the largest
+  controller / group / hvdc counts. Each batched call downloads its slot list (one small sync),
+  splits it by the slot's snapshot (`slot_snap_`, kept by `load_rows` / `move_slots`), and:
+  `decide` translates the gathered rows into each model's layout (6 watched-bus blocks through its
+  map, its controllers = the union row's first ones, slack_absorbed / unrealistic) and merges
+  next / status back; `write_controls` lets each model write in its widths and translates into the
+  union's rows (pins through its map, 0 elsewhere; held Q / plan-held / v_set / hvdc padded inert;
+  the Sbus-correction and |V|-reset blocks with buses mapped, `-1` padding); `export_points` reuses
+  `decide`'s translated rows. A free slot loaded with the base case (row -1) is snapshot 0's, as the
+  snapshot slots load it.
+- **Driver side**: the VoltageControl hold kernels (`vc_hold_fill_J_kernel`, `vc_hold_rows_kernel`)
+  read the slot's snapshot tables (`d_vch_*`, `d_vc_weight` padded by `adopt_snapshot_features`,
+  `d_vch_rowpos` concatenated with shifted offsets). The unrealistic-voltage candidates are the
+  union's: a candidate a grid lacks sits at 1 pu (absent), one it holds PV at its set-point, both
+  inside the band, so no per-snapshot mask is needed.
+- **Held controllers** (a standby SVC VoltageMonitoring keeps seated at Q = 0, a regulator
+  `set_hold_frozen_regulators` holds): their outputs are a `[P x n_ctrl]` table
+  (`AcPfNrState::d_vc_qoff`, 0 for a grid holding none), read by snapshot like the other tables;
+  a loaded slot starts from its own grid's row (`ContingencyBatch::gather_by_snapshot`).
+- **Refused in v1**: the host backend, `NROuterDist_*` (per-slot slack weights), BranchControl /
+  ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients,
+  strategy resume points.
+- Pinned in `tests/python/multi_grid/test_multi_outer.py`: every row = its grid's own
+  `ContingencyAnalysisGPU(outer_loops=True, outer_loops_backend="device")` row (status, Newton
+  iterations, the loops' status / outer and Newton counts, V on converged rows), on IEEE 14
+  topology variants with tight reactive limits (cuDSS, and own LU whose tail moves rows between
+  slots), on the remote-regulator series and on a standby-SVC series (held controllers).
+
 ## 4. Out of scope for v1 (refused with a clear error)
 
 Physical checks, strategies / actions, gradients, `redistribute_slack`, `outer_loops_backend="host"`,
@@ -293,3 +326,20 @@ contingencies, **12.7 s of compute** (50 us each) plus 2.7 s of facade builds; o
 Newton rounds and 0.87 s cold session builds (0.57 s cuDSS analysis); **316 of the 618 rounds are
 tail rounds** (the batch emptying at the end of each snapshot) -- what one multi-grid batch removes
 23 times out of 24.
+
+**Measured with steps 3-4 (2026-12-16, GPU 1, same settings, `benchmarks/multi_grid.py --all_branches
+[--outer_loops]`):** every row identical to its grid's own analysis (statuses, Newton and outer
+iteration counts; V within 3e-10 pu plain, 3e-12 pu with the outer loops, every 50th row checked).
+
+| 24 hours, 252 786 rows | one analysis per grid | one multi-grid batch |
+|---|---|---|
+| plain Newton (NR_KLU): build / compute | 2.6-3.3 s / 7.9-8.0 s, 288 rounds (95 tail) | 1.7 s / 7.5 s, 229 rounds (6 tail) |
+| outer loops (device): build / compute | 2.9 s / 12.4-12.6 s, 618 rounds (316 tail) | 1.9 s / 12.8 s, 361 rounds (13 tail) |
+
+The tail rounds go, but the time stays: own LU's tail already shrinks each grid's batch to its live
+rows, so those rounds cost little, and the work (refactorize 4.5 s, solve 2.9 s, J fill 0.8 s, the
+loops' decisions 0.85 s) is the same row-iterations either way. The composite hook costs ~0.2 s
+(`oc_controls` 34 -> 187 ms, `oc_decide` 807 -> 858 ms); `residual` grows 1.45 -> 2.46 s (its timer
+waits on queued GPU work: not attributed yet). With every branch of a 7k-bus grid each snapshot
+already fills five batches; the batch should pay where a snapshot fills few (a short list per grid,
+or smaller grids).

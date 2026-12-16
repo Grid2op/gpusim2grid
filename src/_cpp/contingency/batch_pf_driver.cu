@@ -10,6 +10,8 @@
 // =============================================================================
 
 #include "batch_pf_driver.cuh"
+
+#include <type_traits>
 #include "batch_sources/contingency_batch.cuh"
 #include "batch_sources/injection_batch.cuh"
 #include "batch_sources/scenario_sweep_batch.cuh"
@@ -2176,7 +2178,15 @@ void BatchPfDriver<BatchSource>::_init_slot_state(const NrIterBuffers& buf, cons
             <<<(L.n + BS - 1) / BS, BS, 0, cs>>>(
             thrust::raw_pointer_cast(d_slack_absorbed_batch.data()),
             buf.d_Sbus, buf.sbus_stride, base.n_bus, L.d_slot, L.n);
-    if (base.has_vc_held) {
+    if (base.has_vc_held && base.multi_snapshot_features) {
+        // a multi-grid batch: each slot's own grid's frozen outputs ([P x n_vc_ctrl])
+        bool done = false;
+        if constexpr (std::is_same_v<BatchSource, ContingencyBatch>)
+            done = source_.gather_by_snapshot(thrust::raw_pointer_cast(d_vc_q_batch.data()),
+                                              thrust::raw_pointer_cast(base.d_vc_qoff.data()),
+                                              base.n_vc_ctrl, L, cs);
+        if (!done) throw std::logic_error("_init_slot_state: per-snapshot held outputs without snapshot slots");
+    } else if (base.has_vc_held) {
         launch_gather_rows_to_slots(thrust::raw_pointer_cast(d_vc_q_batch.data()),
                                     static_cast<const cuda_real_type*>(nullptr),
                                     thrust::raw_pointer_cast(base.d_vc_qoff.data()),

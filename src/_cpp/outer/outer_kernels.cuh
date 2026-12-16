@@ -50,7 +50,9 @@ __global__ void vc_hold_fill_J_kernel(
     const int*            __restrict__ d_rowpos,     // flat, grp_count entries per sharing row
     const int*            __restrict__ d_grp_start,
     const int*            __restrict__ d_grp_count,
-    int n_ctrl, int n_grp, int nnz_J, int batch);
+    int n_ctrl, int n_grp, int nnz_J, int batch,
+    // a multi-grid batch: each slot's snapshot, the tables [n_snapshots x n] (nullptr: one grid)
+    const int* slot_snap = nullptr);
 
 // One thread per (slot, group): the voltage row and the sharing rows' residuals.
 __global__ void vc_hold_rows_kernel(
@@ -69,7 +71,9 @@ __global__ void vc_hold_rows_kernel(
     const int*             __restrict__ d_sh_row,     // [n_ctrl] -1 for a first controller
     const int*             __restrict__ d_grp_start,
     const int*             __restrict__ d_grp_count,
-    int n_ctrl, int n_grp, int n_bus, int dim_J, int batch);
+    int n_ctrl, int n_grp, int n_bus, int dim_J, int batch,
+    // a multi-grid batch: each slot's snapshot, the tables [n_snapshots x n] (nullptr: one grid)
+    const int* slot_snap = nullptr);
 
 // One thread per (listed slot, watched bus): V, V.conj(Ibus) and Sbus there, as
 // cuda_real_type, out[i * stride + {0..5} * n_watch + w]; then the slot's

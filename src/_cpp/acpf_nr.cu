@@ -2215,9 +2215,9 @@ void AcPfNrState::adopt_snapshot_features(const std::vector<const AcPfNrState*>&
     for (const AcPfNrState* b : snaps) {
         if (b->dim_J != dim_J || b->nnz_J != nnz_J)
             throw std::invalid_argument("adopt_snapshot_features: a snapshot off this state's system");
-        if (b->has_vc_held || b->vc_may_hold || b->n_hvdc_frz > 0)
-            throw std::invalid_argument("adopt_snapshot_features: held / holding controllers and frozen hvdc "
-                                        "lines are not supported in a multi-grid batch yet");
+        if (b->n_bc > 0 || b->n_sc > 0)
+            throw std::invalid_argument("adopt_snapshot_features: BranchControl / ShuntControl are not supported "
+                                        "in a multi-grid batch yet");
         b->cs.synchronize();
         n_h = std::max(n_h, b->n_hvdc);
         n_c = std::max(n_c, b->n_vc_ctrl);
@@ -2250,6 +2250,57 @@ void AcPfNrState::adopt_snapshot_features(const std::vector<const AcPfNrState*>&
     pad_rows(d_vc_sh_wother, snaps, &S::d_vc_sh_wother, &S::n_vc_share, n_s, z, "vc sharing weight");
     pad_rows(d_vc_feat_pos, snaps, &S::d_vc_feat_pos, &S::n_vc_feat, n_f, -1, "vc feature position");
     pad_rows(d_vc_feat_val, snaps, &S::d_vc_feat_val, &S::n_vc_feat, n_f, z, "vc feature value");
+    // the hold formulation (outer loops): its J positions and rows by snapshot too; d_vch_rowpos is
+    // every snapshot's list end to end, each snapshot's offsets shifted to its part
+    bool hold = false;
+    for (const AcPfNrState* b : snaps) hold = hold || b->vc_may_hold;
+    if (hold) {
+        for (const AcPfNrState* b : snaps)
+            if (b->n_vc_ctrl > 0 && !b->vc_may_hold)
+                throw std::invalid_argument("adopt_snapshot_features: every grid holds its controllers, or none");
+        pad_rows(d_vch_slope_pos, snaps, &S::d_vch_slope_pos, &S::n_vc_ctrl, n_c, -1, "vc hold slope position");
+        pad_rows(d_vch_sh_row, snaps, &S::d_vch_sh_row, &S::n_vc_ctrl, n_c, -1, "vc hold sharing row");
+        pad_rows(d_vc_weight, snaps, &S::d_vc_weight, &S::n_vc_ctrl, n_c, z, "vc weight");
+        pad_rows(d_vch_vm_pos, snaps, &S::d_vch_vm_pos, &S::n_vc_grp, n_g, -1, "vc hold vm position");
+        std::vector<int> off_all(snaps.size() * static_cast<size_t>(n_c), -1), pos_all;
+        for (size_t p = 0; p < snaps.size(); ++p) {
+            const AcPfNrState& b = *snaps[p];
+            if (b.n_vc_ctrl == 0) continue;
+            std::vector<int> off(b.d_vch_rowpos_off.size()), pos(b.d_vch_rowpos.size());
+            thrust::copy(b.d_vch_rowpos_off.begin(), b.d_vch_rowpos_off.end(), off.begin());
+            thrust::copy(b.d_vch_rowpos.begin(), b.d_vch_rowpos.end(), pos.begin());
+            const int shift = static_cast<int>(pos_all.size());
+            for (int j = 0; j < b.n_vc_ctrl && static_cast<size_t>(j) < off.size(); ++j)
+                if (off[static_cast<size_t>(j)] >= 0)
+                    off_all[p * static_cast<size_t>(n_c) + static_cast<size_t>(j)] = off[static_cast<size_t>(j)] + shift;
+            pos_all.insert(pos_all.end(), pos.begin(), pos.end());
+        }
+        if (pos_all.empty()) pos_all.push_back(-1);
+        d_vch_rowpos_off.assign(off_all.begin(), off_all.end());
+        d_vch_rowpos.assign(pos_all.begin(), pos_all.end());
+        vc_may_hold = true;
+    }
+    // held controllers (set_hold_frozen_regulators): each grid's frozen outputs, 0 for a grid
+    // holding none (its model never plan-holds one: qoff only offsets the mismatch there)
+    bool held = false;
+    for (const AcPfNrState* b : snaps) held = held || b->has_vc_held;
+    if (held) {
+        std::vector<cuda_real_type> q(snaps.size() * static_cast<size_t>(n_c), z);
+        for (size_t p = 0; p < snaps.size(); ++p) {
+            const AcPfNrState& b = *snaps[p];
+            if (!b.has_vc_held) continue;
+            std::vector<cuda_real_type> h(b.d_vc_qoff.size());
+            thrust::copy(b.d_vc_qoff.begin(), b.d_vc_qoff.end(), h.begin());
+            for (int j = 0; j < b.n_vc_ctrl && static_cast<size_t>(j) < h.size(); ++j)
+                q[p * static_cast<size_t>(n_c) + static_cast<size_t>(j)] = h[static_cast<size_t>(j)];
+        }
+        d_vc_qoff.assign(q.begin(), q.end());
+        has_vc_held = true;
+        h_vc_held.clear();
+        h_vc_q_held.clear();
+    } else {
+        has_vc_held = false;
+    }
     n_hvdc = n_h;
     n_vc_ctrl = n_c;
     n_vc_grp = n_g;

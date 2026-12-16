@@ -3693,6 +3693,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def("disconnected", &multi_grid::MultiGridContingencySession::disconnected)
         .def("masked_buses", &multi_grid::MultiGridContingencySession::masked_buses)
         .def("get_V_results", &multi_grid::MultiGridContingencySession::get_V_results)
+        .def("get_outer_results", &multi_grid::MultiGridContingencySession::get_outer_results,
+             "With the outer loops, each row's OuterRowResult (its grid's own ids).")
         .def("get_V_rows", &multi_grid::MultiGridContingencySession::get_V_rows, pybind11::arg("rows"),
              "The voltages of those rows only (len(rows) x n_bus, union numbering).")
         .def("get_residuals", &multi_grid::MultiGridContingencySession::get_residuals)
@@ -3705,10 +3707,14 @@ PYBIND11_MODULE(_gpusim2grid, m)
            const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, int batch_size, int nb_iter,
            double tol, BatchScheduling scheduling, int nb_iter_per_round, bool handle_disconnected_grid,
            LinearSolver linear_solver, int ir_n_steps, bool presolved_v, int max_iter_base, double tol_base,
-           int device) {
+           int device, bool outer_loops, const std::string& outer_loops_backend) {
+            if (outer_loops && outer_loops_backend != "device")
+                throw std::invalid_argument("a multi-grid batch runs the outer loops on the device only "
+                                            "(outer_loops_backend='device'), not '" + outer_loops_backend + "'");
             std::vector<const ls2g::LSGrid*> grids;
             for (const pybind11::object& g : grids_py) grids.push_back(&g.cast<const ls2g::LSGrid&>());
             multi_grid::MultiGridOptions o;
+            o.outer_loops = outer_loops;
             o.batch_size = batch_size; o.nb_iter = nb_iter; o.tol = tol; o.scheduling = scheduling;
             o.nb_iter_per_round = nb_iter_per_round; o.handle_disconnected_grid = handle_disconnected_grid;
             o.linear_solver = linear_solver; o.ir_n_steps = ir_n_steps; o.presolved_v = presolved_v;
@@ -3721,7 +3727,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
         pybind11::arg("nb_iter_per_round") = 1, pybind11::arg("handle_disconnected_grid") = true,
         pybind11::arg("linear_solver") = LinearSolver::Cudss, pybind11::arg("ir_n_steps") = 0,
         pybind11::arg("presolved_v") = true, pybind11::arg("max_iter_base") = 30,
-        pybind11::arg("tol_base") = 1e-8, pybind11::arg("device") = -1);
+        pybind11::arg("tol_base") = 1e-8, pybind11::arg("device") = -1, pybind11::arg("outer_loops") = false,
+        pybind11::arg("outer_loops_backend") = "device");
 
     m.def("_multi_grid_base_sessions",
         [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,

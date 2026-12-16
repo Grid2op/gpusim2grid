@@ -161,6 +161,14 @@ struct SnapshotSlots {
         sn_chk_cuda(cudaGetLastError(), "slack weights / pins");
     }
 
+    // dst[slot] = table[snapshot of the slot's row] for the loaded slots ([P x width] table)
+    template <typename T>
+    void gather_by_snapshot(T* dst, const T* table, int width, const SlotLoadView& L, cudaStream_t cs) const
+    {
+        launch_gather_snapshot_rows(dst, table, snap_of_active(), L, width, cs);
+        sn_chk_cuda(cudaGetLastError(), "rows by snapshot");
+    }
+
     void move_slots(const SlotMoveView& M, cudaStream_t cs)
     {
         if (!active()) return;

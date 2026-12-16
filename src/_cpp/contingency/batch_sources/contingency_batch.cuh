@@ -65,6 +65,16 @@ inline double cb_ms_since(const std::chrono::steady_clock::time_point& start)
 
 struct ContingencyBatch {
 
+    // A multi-grid batch: dst[slot] = table[the slot's snapshot] ([P x width] table) for
+    // the loaded slots; false (nothing done) otherwise.
+    template <typename T>
+    bool gather_by_snapshot(T* dst, const T* table, int width, const SlotLoadView& L, cudaStream_t cs) const
+    {
+        if (!snaps_.active()) return false;
+        snaps_.gather_by_snapshot(dst, table, width, L, cs);
+        return true;
+    }
+
     // -------------------------------------------------------------------------
     // sbus_stride = 0  → fill_FP/FQ kernels treat d_Sbus as a single-system
     // shared (n_bus,) buffer, the historic contingency behaviour. Only when the
