@@ -138,9 +138,16 @@ and **P value sets**:
 | Ybus values, Sbus, N-state V | one vector each | `[P × nnz_Y]`, `[P × n_bus]`, `[P × n_bus]` |
 | slack weights, v_set, hvdc status | one vector, strided per slot | `[P × ...]`, gathered per slot (existing strides) |
 | HVDC droop `p0 k lf1 lf2 r pmax`, VC slopes / sharing weights / held Q | shared, **no stride** | new per-slot stride (kernel arguments) |
+| VoltageControl / HVDC *structure* (groups, controllers, rows, J positions) | one set | per-snapshot padded tables `[P × n_max]`, each snapshot's own entries in its own ledger order, a per-slot snapshot index (`d_slot_snap`) in every feature kernel; built from the P base states of step 2 (each already holds its tables on the union pattern) |
 | branch admittances `*_eff`, vn, limits (flows, violations) | driver-level, shared | per snapshot, strided (step 4) |
 | connectivity (DFS tree, masks, stranded groups) | one base graph | one per snapshot (P DFS trees) |
 | `d_J_values_base` | `direct_base_case_factors` | refused |
+| a snapshot's absent rows (step 1) | -- | identity rows of the mask stream, every slot of that snapshot |
+| J positions only other snapshots' features write | -- | zeroed before each fill (`d_J_unmapped_pos` with zeroing always on): a slot reused across snapshots must not keep another snapshot's feature values |
+
+Step 2 measured (24 real snapshots): every snapshot's residual on the union system equals its
+own session's to 7e-12, its absent rows at 0; the 24 base states build in 1.25 s on the union
+(1.28 s on their own systems).
 
 ### 3.4 Rows, base cases and warm start
 
@@ -168,15 +175,25 @@ ledger is the union pattern its loops reserved, and those P outer ledgers are wh
 participants of `NROuterDist_*`). Same requirements as today, by design: `scheduling="continuous"`,
 `nb_iter_per_round=1` (checked at construction and every run).
 
-- **P sets of device tables, built in union indices.** Today one host model (`Ls2gOuterModel`, a
-  copy of the grid) builds the `DeviceTables` (`outer/device_tables.hpp`) and the kernels read them
-  through one `Dev` struct. Here: one host model per snapshot (built from grid p, resumed from grid
-  p's own resume point: frozen buses, switched-on SVCs, hvdc regimes, parked units), each giving its
-  tables, **translated once at construction** from grid p's solver numbering to the union ledger
-  (buses, controller positions, slack buses, BranchControl / ShuntControl indices). The kernels then
-  read the tables of their slot's snapshot (`tables[snapshot_of_slot]`) and need no per-decision
-  translation: they already work in the driver's (union) indices. The slot-major state pools stay
-  one set, shared by every snapshot.
+- **v1: P models behind one composite hook (decided 2026-12-16, after steps 1-2).** The device
+  model talks to the driver through two boundaries only: the gathered rows of the slots leaving a
+  round (`decide`, `export_points`: `d_gather`, the driver's `oc_gather` layout over
+  `Layout::watch_bus` and the controllers) and the per-slot control arrays it writes
+  (`write_controls`: `ControlTargets`, rows of `Layout` widths) -- plus `load_rows` / `move_slots`
+  by slot. So v1 keeps **one unchanged model per snapshot** (built from grid p, resumed from its
+  own resume point) behind a `MultiGridOuterHook` implementing both `OuterHook` and
+  `DeviceOuterHook`: its `Layout` is the union's (switchable buses and watched buses: the union of
+  the snapshots', mapped; controllers, groups, hvdc entries: the largest count, each snapshot in
+  its own ledger order -- the per-snapshot tables of § 3.3 index them the same way); each call
+  splits the listed slots by snapshot (one partition kernel), translates the gathered rows into
+  model p's layout and the controls it writes back into the union's (one kernel each way, index
+  maps built at construction), and calls model p on its share. Each snapshot therefore runs
+  exactly its own model, by construction (the parity with P separate runs is the test). The
+  host backend comes for free through the per-slot `OuterHook` half. Cost: P launches more per
+  call -- a few ms per round at P = 24, to be measured; P = 96 may need the native form below.
+- **Native form (later, if the composite's launches show):** P sets of device tables translated
+  once to union indices, the kernels reading `tables[snapshot_of_slot]`, one set of slot pools.
+  `Dev` must then be split into tables and pools (10 kernels, `device_outer_model.cu`).
 - **Loads and templates per snapshot.** A row is loaded on the device from a template slot (today:
   the grid's, or its strategy point's first row); here each snapshot has its own template, captured
   from its first row loaded through its host model -- the per-point template mechanism the
@@ -234,3 +251,12 @@ snapshot every 15 minutes: P = 96 (P = 24: the full hours). Source
 `/DIA2/ptfiges/PF_STANWAY/2024/05/20/PtFige-20240520-HHMM-enrichi.arc.xz` (5-minute steps, 288 a
 day); copied into the git-ignored `claude_data/multi_grid/ptfige_20240520/` (234 MB). The benchmark
 takes the directory as an argument; nothing of it is committed.
+
+**Baseline measured (2026-12-16, GPU 1, RTX PRO 6000 Blackwell):** today's path one snapshot after
+the other, `ContingencyAnalysisGPU(outer_loops=True, outer_loops_backend="device", linear_solver="own_lu",
+ir_n_steps=1)`, batch 2048, warm start from N, `handle_disconnected_grid`, the full N-1 on every closed
+line and transformer of the 24 full hours (`benchmarks/outer_loops.py --all_branches`): 252 786
+contingencies, **12.7 s of compute** (50 us each) plus 2.7 s of facade builds; of the compute, 9.0 s
+Newton rounds and 0.87 s cold session builds (0.57 s cuDSS analysis); **316 of the 618 rounds are
+tail rounds** (the batch emptying at the end of each snapshot) -- what one multi-grid batch removes
+23 times out of 24.
