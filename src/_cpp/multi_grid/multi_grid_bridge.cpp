@@ -209,6 +209,11 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
         g.branch_from = bd.branch_from;
         g.branch_to = bd.branch_to;
         g.yff_eff = bd.yff_eff; g.yft_eff = bd.yft_eff; g.ytf_eff = bd.ytf_eff; g.ytt_eff = bd.ytt_eff;
+        g.bus_vn_kv = bd.bus_vn_kv;
+        g.sn_mva = bd.sn_mva;
+        const LimitData ld = extract_limits(grid, static_cast<int>(g.Ybus.rows()));
+        g.bus_vmin_kv = ld.bus_vmin_kv; g.bus_vmax_kv = ld.bus_vmax_kv;
+        g.limit_a1_ka = ld.limit_a1_ka; g.limit_a2_ka = ld.limit_a2_ka;
         g.solver_to_union = solver_to_union[p];
         g.branch_to_union = branch_to_union[p];
         graphs.push_back(std::move(g));

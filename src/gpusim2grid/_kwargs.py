@@ -173,6 +173,10 @@ class MultiGridContingencyAnalysisKwargs(TypedDict, total=False):
     diagnostics: DiagnosticsArg
     cudss_tail: CudssTailArg
     own_lu_tail: OwnLuTailArg
+    compute_limit_violations: bool
+    violation_tol: float
+    violation_rel_tol: float
+    violation_capacity: IntLike
     max_iter_base: IntLike
     tol_base: float
     outer_loops: bool

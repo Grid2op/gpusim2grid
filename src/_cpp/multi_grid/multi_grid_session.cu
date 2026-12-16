@@ -256,6 +256,19 @@ BatchTimings MultiGridContingencySession::run()
         check_continuous_scheduling(ContingencySolverType::DirectRefactorEvery, opt.nb_iter,
                                     opt.nb_iter_per_round, opt.tol);
 
+    // the last driver again when nothing it was built with changed (set_contingencies drops it):
+    // each continuous solve() reloads every slot from the source's rows, as
+    // ContingencyAnalysisSession's hot runs; not with the outer loops (cold there too)
+    const BatchDriverConfig cfg = _current_config();
+    if (solver_ && !outer_ && cfg == driver_cfg_) {
+        solver_->mark_reused(/*hot=*/true);
+        solver_->nb_iter_ = opt.nb_iter;
+        solver_->nb_iter_per_round_ = opt.nb_iter_per_round;
+        solver_->tol_ = opt.tol;
+        solver_->tail_ = opt.tail;
+        return _solve();
+    }
+
     std::vector<Contingency> rows = rows_;   // the source resolves its own copy
     std::vector<const MaskConfig*> cfgs;
     for (const MaskConfig& c : dev_->cfg) cfgs.push_back(&c);
@@ -336,10 +349,111 @@ BatchTimings MultiGridContingencySession::run()
             r0 += n;
         }
     }
+    driver_cfg_ = cfg;
+    ++driver_build_counter_;
+    return _solve();
+}
+
+BatchTimings MultiGridContingencySession::_solve()
+{
+    if (opt.compute_limit_violations) _setup_violations();
+    else solver_->_fused_violations_enabled = false;   // a reused driver checked last time
+    has_violations_ = opt.compute_limit_violations;
     if (outer_) outer_->set_diagnostics(opt.diagnostics);
     solver_->outer_hook_ = outer_.get();
     timings_ = solver_->solve();
     return timings_;
+}
+
+BatchDriverConfig MultiGridContingencySession::_current_config() const
+{
+    BatchDriverConfig c;
+    c.n_scenarios = static_cast<int>(rows_.size());
+    c.batch_size = opt.batch_size;
+    c.ir_n_steps = opt.ir_n_steps;
+    c.linear_solver = opt.linear_solver;
+    c.own_lu = opt.own_lu;
+    c.diagnostics = opt.diagnostics;
+    c.mask_mode = opt.handle_disconnected_grid;
+    c.scheduling = opt.scheduling;
+    return c;
+}
+
+// Every grid's branch data and limits on the union numbering, one grid after the other: a
+// branch a grid lacks has no ends (-1) and no limit; a bus it lacks, no limit (1 pu there).
+void MultiGridContingencySession::_setup_violations()
+{
+    const std::size_t P = graphs_.size();
+    int n_ub = 0;
+    for (const SnapshotGraph& g : graphs_)
+        for (int u : g.branch_to_union) n_ub = std::max(n_ub, u + 1);
+    n_ub = std::max(n_ub, 1);
+    const Eigen::Index nb = n_ub, nbus = n_union_bus_;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Eigen::VectorXi from = Eigen::VectorXi::Constant(static_cast<Eigen::Index>(P) * nb, -1), to = from;
+    CplxVect y[4];
+    for (auto& v : y) v = CplxVect::Zero(static_cast<Eigen::Index>(P) * nb);
+    RealVect vn = RealVect::Ones(static_cast<Eigen::Index>(P) * nbus);
+    RealVect vmin = RealVect::Constant(static_cast<Eigen::Index>(P) * nbus, nan), vmax = vmin;
+    RealVect lim1 = RealVect::Constant(static_cast<Eigen::Index>(P) * nb, nan), lim2 = lim1;
+    for (std::size_t p = 0; p < P; ++p) {
+        const SnapshotGraph& g = graphs_[p];
+        const Eigen::Index ob = static_cast<Eigen::Index>(p) * nbus, ol = static_cast<Eigen::Index>(p) * nb;
+        for (std::size_t b = 0; b < g.solver_to_union.size(); ++b) {
+            const Eigen::Index u = ob + g.solver_to_union[b];
+            const Eigen::Index i = static_cast<Eigen::Index>(b);
+            vn(u) = g.bus_vn_kv(i);
+            if (g.bus_vmin_kv.size() > i) { vmin(u) = g.bus_vmin_kv(i); vmax(u) = g.bus_vmax_kv(i); }
+        }
+        const CplxVect* src[4] = {&g.yff_eff, &g.yft_eff, &g.ytf_eff, &g.ytt_eff};
+        for (std::size_t k = 0; k < g.branch_to_union.size(); ++k) {
+            const Eigen::Index i = static_cast<Eigen::Index>(k);
+            const Eigen::Index l = ol + g.branch_to_union[k];
+            const int f = g.branch_from(i), t = g.branch_to(i);
+            from(l) = f >= 0 ? g.solver_to_union[static_cast<std::size_t>(f)] : -1;
+            to(l) = t >= 0 ? g.solver_to_union[static_cast<std::size_t>(t)] : -1;
+            for (int j = 0; j < 4; ++j) y[j](l) = (*src[j])(i);
+            if (g.limit_a1_ka.size() > i) { lim1(l) = g.limit_a1_ka(i); lim2(l) = g.limit_a2_ka(i); }
+        }
+    }
+    solver_->upload_snapshot_branch_admittances(static_cast<int>(P), from, to, y[0], y[1], y[2], y[3], vn,
+                                                graphs_[0].sn_mva);
+    // n_lines = every union branch: the records name a union branch (the facade maps it back)
+    solver_->set_violation_limits(vmin, vmax, lim1, lim2, opt.violation_tol, opt.violation_rel_tol,
+                                  opt.violation_capacity, n_ub);
+}
+
+MultiGridContingencySession::Violations MultiGridContingencySession::get_violations() const
+{
+    if (!solver_ || !has_violations_)
+        throw std::runtime_error("MultiGridContingencySession: run() with compute_limit_violations first");
+    solver_->cs.synchronize();
+    auto ints = [](const thrust::device_vector<int>& d) {
+        thrust::host_vector<int> h = d;
+        Eigen::VectorXi out(static_cast<Eigen::Index>(h.size()));
+        for (size_t i = 0; i < h.size(); ++i) out(static_cast<Eigen::Index>(i)) = h[i];
+        return out;
+    };
+    auto reals = [](const thrust::device_vector<cuda_real_type>& d) {
+        thrust::host_vector<cuda_real_type> h = d;
+        RealVect out(static_cast<Eigen::Index>(h.size()));
+        for (size_t i = 0; i < h.size(); ++i) out(static_cast<Eigen::Index>(i)) = static_cast<eigen_real_type>(h[i]);
+        return out;
+    };
+    const auto& s = *solver_;
+    Violations v;
+    v.count = ints(s.d_violation_count);
+    v.truncated = ints(s.d_violation_truncated);
+    v.count_low_voltage = ints(s.d_violation_count_low_voltage);
+    v.count_high_voltage = ints(s.d_violation_count_high_voltage);
+    v.count_current = ints(s.d_violation_count_current);
+    v.element_type = ints(s.d_viol_element_type);
+    v.element_id = ints(s.d_viol_element_id);
+    v.side = ints(s.d_viol_side);
+    v.type = ints(s.d_viol_type);
+    v.value = reals(s.d_viol_value);
+    v.limit = reals(s.d_viol_limit);
+    return v;
 }
 
 std::vector<DiagnosticEntry> MultiGridContingencySession::collect_diagnostics()

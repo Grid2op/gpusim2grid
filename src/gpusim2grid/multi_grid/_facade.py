@@ -13,7 +13,12 @@ import numpy as np
 
 from .. import _gpusim2grid as _cpp
 from .._outer_loops import OuterLoopsBackend
-from ..contingency_analysis._scheduling import SchedulingEngineMixin, resolve_scheduling
+from ..contingency_analysis._limit_violations import LimitViolation, LimitViolationType, ViolationElementType
+from ..contingency_analysis._scheduling import (
+    OUTER_FAILURE_STATUSES,
+    SchedulingEngineMixin,
+    resolve_scheduling,
+)
 from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 
 if TYPE_CHECKING:
@@ -71,6 +76,11 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     :param linear_solver_options, diagnostics, cudss_tail, own_lu_tail: as
         :class:`~gpusim2grid.ContingencyAnalysisGPU`'s (:meth:`effective_options` reports them).
         Mutable.
+    :param compute_limit_violations: check every row against its grid's own limits (bus voltages,
+        branch currents, lightsim2grid's), on the device: :meth:`get_violations`. Mutable, as
+        ``violation_tol`` (a row whose residual is above: DIVERGENCE), ``violation_rel_tol`` (the
+        relative margin past a limit) and ``violation_capacity`` (the most severe records kept per
+        row and type), with :class:`~gpusim2grid.ContingencyAnalysisGPU`'s defaults.
     :param max_iter_base, tol_base: the grids' N-state solve / check.
     :param outer_loops: run every grid's outer loops on its rows (lightsim2grid's ``NROuter_*``
         loops), ``outer_loops_backend='device'`` only.
@@ -83,6 +93,8 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                  linear_solver: LinearSolverArg = None, ir_n_steps: IntLike = 0,
                  linear_solver_options: OwnLuOptionsArg = None, diagnostics: DiagnosticsArg = None,
                  cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
+                 compute_limit_violations: bool = False, violation_tol: float = 1e-6,
+                 violation_rel_tol: float = 1e-9, violation_capacity: IntLike = 16,
                  max_iter_base: IntLike = 30, tol_base: float = 1e-8,
                  outer_loops: bool = False,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.DEVICE,
@@ -111,6 +123,11 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self.diagnostics = diagnostics
         self.cudss_tail = cudss_tail
         self.own_lu_tail = own_lu_tail
+        self.compute_limit_violations = compute_limit_violations
+        self.violation_tol = violation_tol
+        self.violation_rel_tol = violation_rel_tol
+        self.violation_capacity = violation_capacity
+        self._violations: dict[str, NDArray[Any]] | None = None   # the last run's arrays, once downloaded
         self._contingencies: list[list[list[int]]] | None = None   # per grid, its own branch ids
         self._names: list[tuple[BranchKey, ...]] | None = None      # add_contingencies_by_name's
         self._row0: IntArray | None = None      # [P + 1] each grid's first row, once contingencies are set
@@ -158,6 +175,42 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     @ir_n_steps.setter
     def ir_n_steps(self, value: IntLike) -> None:
         self._s.ir_n_steps = int(value)
+
+    @property
+    def compute_limit_violations(self) -> bool:
+        """Check every row against its grid's own limits (:meth:`get_violations`). Mutable."""
+        return self._s.compute_limit_violations
+
+    @compute_limit_violations.setter
+    def compute_limit_violations(self, value: bool) -> None:
+        self._s.compute_limit_violations = bool(value)
+
+    @property
+    def violation_tol(self) -> float:
+        """A row whose residual (pu) is above it gets one DIVERGENCE record. Mutable."""
+        return self._s.violation_tol
+
+    @violation_tol.setter
+    def violation_tol(self, value: float) -> None:
+        self._s.violation_tol = float(value)
+
+    @property
+    def violation_rel_tol(self) -> float:
+        """The relative margin a value must clear its limit by (lightsim2grid's). Mutable."""
+        return self._s.violation_rel_tol
+
+    @violation_rel_tol.setter
+    def violation_rel_tol(self, value: float) -> None:
+        self._s.violation_rel_tol = float(value)
+
+    @property
+    def violation_capacity(self) -> int:
+        """The most severe records kept per row and violation type. Mutable."""
+        return self._s.violation_capacity
+
+    @violation_capacity.setter
+    def violation_capacity(self, value: IntLike) -> None:
+        self._s.violation_capacity = int(value)
 
     @property
     def scheduling(self) -> SchedulingName:
@@ -240,6 +293,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             raise RuntimeError("no contingency: add_contingencies_by_name() / _by_branch_id() / "
                                "add_all_n1_contingencies() first")
         self._timings = None
+        self._violations = None
         self._push_run_options()
         self._s.run()
         self._record_run_options()
@@ -322,6 +376,64 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             raise IndexError(f"grid {p}: there are {self.n_grids}")
         return np.asarray(self._s.get_V_base(p))[self._union.solver_to_union[p]]
 
+    def get_violations(self, p: int,
+                       rows: Sequence[IntLike] | IntArray | None = None) -> list[list[LimitViolation]]:
+        """Grid ``p``'s limit violations (``compute_limit_violations``), one list per row ``rows``
+        (indices in its list; None: all), as its own :meth:`ContingencyAnalysisGPU.get_violations`:
+        a bus by its solver id, a line / trafo by its own id; one GRID record for a row not simulated
+        (NOT_SIMULATED) or not converged (DIVERGENCE). Per type, the ``violation_capacity`` most
+        severe records (ties may be kept in another order than its own analysis')."""
+        arr = self._violation_arrays()
+        own = self.rows_of(p)
+        sel = own if rows is None else own[np.asarray(rows, dtype=np.int64)]
+        counts = arr["count"]
+        stride = len(arr["element_type"]) // max(len(counts), 1)
+        status = self.get_row_status()
+        bus_own = np.full(self._union.n_bus, -1, dtype=np.int64)
+        bus_own[self._union.solver_to_union[p]] = np.arange(self._union.solver_to_union[p].shape[0])
+        branch_own = self._own_branch_of_union()[p]
+        n_lines = len(self._grids[p].get_lines())
+        out: list[list[LimitViolation]] = []
+        for r in sel.tolist():
+            if int(status[r]) in OUTER_FAILURE_STATUSES:
+                out.append([LimitViolation(ViolationElementType.GRID, -1, 0, LimitViolationType.DIVERGENCE,
+                                           float("nan"), float("nan"))])
+                continue
+            cnt = int(counts[r])
+            if cnt < 0:
+                out.append([LimitViolation(ViolationElementType.GRID, -1, 0, LimitViolationType.NOT_SIMULATED,
+                                           float("nan"), float("nan"))])
+                continue
+            recs: list[LimitViolation] = []
+            for i in range(r * stride, r * stride + cnt):
+                et = ViolationElementType(int(arr["element_type"][i]))
+                eid = int(arr["element_id"][i])
+                if et == ViolationElementType.BUS:
+                    eid = int(bus_own[eid])
+                elif et in (ViolationElementType.LINE, ViolationElementType.TRAFO):
+                    k = int(branch_own[eid])   # the kernel names a union branch
+                    et = ViolationElementType.LINE if k < n_lines else ViolationElementType.TRAFO
+                    eid = k if k < n_lines else k - n_lines
+                recs.append(LimitViolation(et, eid, int(arr["side"][i]),
+                                           LimitViolationType(int(arr["type"][i])),
+                                           float(arr["value"][i]), float(arr["limit"][i])))
+            out.append(recs)
+        return out
+
+    def get_violation_counts(self, p: int | None = None, *, across: bool = False) -> dict[str, IntArray]:
+        """The exact (uncapped) count of each violation type per row, keys ``'low_voltage'``,
+        ``'high_voltage'``, ``'current'`` (-1: not simulated); ``p`` and ``across`` as
+        :meth:`get_row_status`."""
+        arr = self._violation_arrays()
+        return {k: self._of(np.asarray(arr[f"count_{k}"], dtype=np.int64), p, across)
+                for k in ("low_voltage", "high_voltage", "current")}
+
+    def get_violations_truncated(self, p: int | None = None, *, across: bool = False) -> NDArray[np.bool_]:
+        """True where some violation type had more than ``violation_capacity`` records (the most
+        severe were kept); ``p`` and ``across`` as :meth:`get_row_status`."""
+        arr = self._violation_arrays()
+        return self._of(np.asarray(arr["truncated"]) != 0, p, across)
+
     def get_outer_results(self, p: int | None = None) -> list[OuterRowResult]:
         """With ``outer_loops``: each row's lightsim2grid ``OuterRowResult`` (its grid's own ids)."""
         if not self.outer_loops:
@@ -364,6 +476,22 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         if self._names is None:
             raise ValueError("rows line up across the grids with add_contingencies_by_name() only")
         return self._names
+
+    def _violation_arrays(self) -> dict[str, NDArray[Any]]:
+        self._check_computed()
+        if not self.compute_limit_violations:
+            raise RuntimeError("no violations: compute() with compute_limit_violations=True")
+        if self._violations is None:
+            v = self._s.get_violations()
+            self._violations = {
+                "count": np.asarray(v.count), "truncated": np.asarray(v.truncated),
+                "count_low_voltage": np.asarray(v.count_low_voltage),
+                "count_high_voltage": np.asarray(v.count_high_voltage),
+                "count_current": np.asarray(v.count_current),
+                "element_type": np.asarray(v.element_type), "element_id": np.asarray(v.element_id),
+                "side": np.asarray(v.side), "type": np.asarray(v.type),
+                "value": np.asarray(v.value), "limit": np.asarray(v.limit)}
+        return self._violations
 
     def _check_computed(self) -> None:
         if self._timings is None:

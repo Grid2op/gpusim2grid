@@ -35,6 +35,7 @@
 #include "../linear_solver.hpp"
 #include "../own_lu_config.hpp"
 #include "../diagnostics.hpp"
+#include "../contingency/batch_driver_config.hpp"
 #include "../contingency/tail_config.hpp"
 #include "multi_grid_inputs.hpp"          // MultiGridInputs
 #include "multi_grid_rows.hpp"            // SnapshotGraph
@@ -66,6 +67,12 @@ struct MultiGridOptions {
     DiagnosticsConfig diagnostics = DiagnosticsConfig{};
     TailConfig      tail = TailConfig{};
     int             ir_n_steps = 0;
+    // compute_limit_violations: every grid's own limits (lightsim2grid's), the most severe
+    // violation_capacity records per row and type (as ContingencyAnalysisSession)
+    bool            compute_limit_violations = false;
+    double          violation_tol = 1e-6;      // a row whose residual is above: DIVERGENCE
+    double          violation_rel_tol = 1e-9;
+    int             violation_capacity = 16;
     int             device = -1;
     bool            outer_loops = false;       // every grid's outer loops, on the device (step 4)
 };
@@ -103,6 +110,16 @@ public:
     TailApplied get_tail_applied() const;
     std::vector<DiagnosticEntry> collect_diagnostics();
 
+    // The last run's limit violations (compute_limit_violations), the driver's compact arrays:
+    // row r's records are [r * stride, r * stride + count[r]) (count -1: not simulated); a BUS
+    // record's element_id is a union bus, a branch record's (element type LINE) a union branch.
+    struct Violations {
+        Eigen::VectorXi count, truncated, count_low_voltage, count_high_voltage, count_current;
+        Eigen::VectorXi element_type, element_id, side, type;
+        RealVect        value, limit;
+    };
+    Violations get_violations() const;
+
     int n_snapshots() const { return static_cast<int>(graphs_.size()); }
     int n_bus() const { return n_union_bus_; }
     int dim_J() const;
@@ -121,7 +138,16 @@ public:
     // The base state of grid p on the union system: its N state (union numbering).
     CplxVect get_V_base(int p) const;
 
+    // drivers built so far (a run reusing the last one, same settings and rows, builds none)
+    int driver_build_counter() const { return driver_build_counter_; }
+
 private:
+    void _setup_violations();
+    BatchTimings _solve();
+    BatchDriverConfig _current_config() const;
+    BatchDriverConfig                            driver_cfg_;
+    int                                          driver_build_counter_ = 0;
+    bool                                         has_violations_ = false;
     BatchTimings                                 timings_;
     int                                          n_union_bus_ = 0;
     std::vector<SnapshotGraph>                   graphs_;

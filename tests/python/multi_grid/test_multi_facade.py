@@ -18,10 +18,12 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from gpusim2grid import ContingencyAnalysisGPU, MultiGridContingencyAnalysisGPU, _gpusim2grid
 from gpusim2grid._typing import LSGrid
+from gpusim2grid.contingency_analysis._limit_violations import LimitViolation, ViolationElementType
 from gpusim2grid.multi_grid import GridKeys, grid_keys
 from tests.python.helpers.common import parity_tol, requires_gpu
-from tests.python.helpers.multi_grid import n1_contingencies
+from tests.python.helpers.multi_grid import ieee14_series, n1_contingencies
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
+from tests.python.helpers.topo import with_current_limits
 
 pytestmark = [
     requires_gpu,
@@ -285,3 +287,90 @@ def test_settings_are_mutable(ieee14_day):
     assert report["linear_solver"].value == "own_lu"
     assert report["own_lu_tail.decrease_step_size"].origin == "argument"
     assert mg.timings.to_dict()["options"]
+
+
+def _with_limits(grid: LSGrid) -> LSGrid:
+    """``grid`` with tight limits: currents at 1.05x the N state's, voltages in [0.98, 1.04] x vn."""
+    with_current_limits(grid, 1.05)
+    vn = np.asarray(grid.get_bus_vn_kv(), dtype=float)
+    grid.set_bus_voltage_limits(0.98 * vn, 1.04 * vn)
+    return grid
+
+
+def _key(v: LimitViolation) -> tuple[int, int, int, int]:
+    return (int(v.element_type), v.element_id, v.side, int(v.violation_type))
+
+
+def test_limit_violations(solver_atol):
+    """Every grid's violations are its own analysis' (as sets: per type the same records, values
+    to the solver tolerance), on grids whose limits differ (each its own N state's currents);
+    grid 1's line 0 renamed, so its union id comes after every trafo and must be mapped back."""
+    grids = [_with_limits(s.grid) for s in ieee14_series()[:4]]
+    ctgs = [n1_contingencies(g) for g in grids]
+    mg = MultiGridContingencyAnalysisGPU(grids, keys=_rename_line(1, 0, "ONLY_IN_GRID_1"),
+                                         batch_size=BATCH, nb_iter=NB_ITER, tol=TOL,
+                                         compute_limit_violations=True)
+    mg.add_contingencies_by_branch_id(ctgs)
+    mg.compute()
+    n_recs = 0
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        own = _own(grid, c, nb_iter=NB_ITER, tol=TOL, compute_limit_violations=True)
+        mine, theirs = mg.get_violations(p), own.get_violations()
+        assert len(mine) == len(theirs) == len(c)
+        for r, (a, b) in enumerate(zip(mine, theirs, strict=True)):
+            ka = {_key(v): v for v in a}
+            kb = {_key(v): v for v in b}
+            assert ka.keys() == kb.keys(), f"grid {p} row {r}"
+            for k, v in ka.items():
+                if np.isfinite(v.value):
+                    assert_allclose(v.value, kb[k].value, rtol=0, atol=solver_atol * 1e3)
+                    assert v.limit == pytest.approx(kb[k].limit)
+            n_recs += len(a)
+        counts = mg.get_violation_counts(p)
+        own_counts = own.get_violation_counts()
+        for k in ("low_voltage", "high_voltage", "current"):
+            assert_array_equal(counts[k], own_counts[k], err_msg=f"grid {p} {k}")
+        assert_array_equal(mg.get_violations_truncated(p), own.get_violations_truncated())
+    assert n_recs > 0, "no violation on these grids: nothing compared"
+    renamed = [v for row in mg.get_violations(1) for v in row
+               if v.element_type == ViolationElementType.LINE and v.element_id == 0]
+    assert renamed, "no record on grid 1's renamed line: its mapping is not exercised"
+    assert mg.get_violations(1, rows=[2]) == [mg.get_violations(1)[2]]
+    mg.compute_limit_violations = False
+    mg.compute()
+    with pytest.raises(RuntimeError, match="compute_limit_violations"):
+        mg.get_violations(0)
+
+
+def test_rerun_reuses_the_driver():
+    """A second compute() with the same settings and rows reuses the driver (no new analysis) and
+    gives the same rows; the limit check turned on is no rebuild either; a setting the driver was
+    built with, or new rows, is."""
+    grids = [_with_limits(s.grid) for s in ieee14_series()[:3]]
+    ctgs = [n1_contingencies(g) for g in grids]
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.add_contingencies_by_branch_id(ctgs)
+    t1 = mg.compute()
+    st1, it1, v1 = mg.get_row_status(), mg.get_row_iterations(), mg.get_V_union(np.arange(mg.n_rows))
+    assert t1.t_analysis_ms > 0
+    assert mg._s.driver_build_counter == 1
+    mg.compute_limit_violations = True
+    t2 = mg.compute()
+    assert mg._s.driver_build_counter == 1
+    assert t2.t_analysis_ms == 0
+    assert_array_equal(mg.get_row_status(), st1)
+    assert_array_equal(mg.get_row_iterations(), it1)
+    ok = np.isfinite(v1)
+    assert_array_equal(np.isfinite(mg.get_V_union(np.arange(mg.n_rows))), ok)
+    assert_allclose(mg.get_V_union(np.arange(mg.n_rows))[ok], v1[ok], rtol=0, atol=parity_tol("state"))
+    assert any(len(r) for p in range(len(grids)) for r in mg.get_violations(p))
+    mg.compute_limit_violations = False
+    mg.compute()
+    assert mg._s.driver_build_counter == 1
+    mg.batch_size = BATCH // 2
+    mg.compute()
+    assert mg._s.driver_build_counter == 2
+    assert_array_equal(mg.get_row_status(), st1)
+    mg.add_contingencies_by_branch_id([c[:5] for c in ctgs])
+    mg.compute()
+    assert mg._s.driver_build_counter == 3

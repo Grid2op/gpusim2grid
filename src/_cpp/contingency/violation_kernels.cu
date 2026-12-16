@@ -346,7 +346,10 @@ __global__ void __launch_bounds__(VIOL_BLOCK) check_limit_violations_kernel(
           int*             __restrict__ d_scratch_key,
     const int*             __restrict__ d_branch_bc,
     const cudaComplexType* __restrict__ d_bc_applied,
-    int n_bc)
+    int n_bc,
+    const int*             __restrict__ d_slot_snap,
+    long long snap_bus_stride,
+    long long snap_branch_stride)
 {
     // local_c widened to ptrdiff_t: local_c * n_bus below (the d_V offset) is
     // the same at-risk product as fill_J_kernel's own J_base once
@@ -400,12 +403,16 @@ __global__ void __launch_bounds__(VIOL_BLOCK) check_limit_violations_kernel(
 
     const int t_start = trip_table.d_start ? trip_table.d_start[slot_global] : 0;
     ViolRowArgs a;
+    // a multi-grid batch: this slot's grid's bus and branch data
+    const int snap = d_slot_snap ? d_slot_snap[local_c] : 0;
+    const ptrdiff_t ob = static_cast<ptrdiff_t>(snap) * snap_bus_stride;
+    const ptrdiff_t ol = static_cast<ptrdiff_t>(snap) * snap_branch_stride;
     a.V = d_V + local_c * n_bus;
-    a.vn_kv = d_bus_vn_kv; a.vmin_kv = d_bus_vmin_kv; a.vmax_kv = d_bus_vmax_kv;
-    a.from = d_branch_from; a.to = d_branch_to;
-    a.yff = d_yff_eff; a.yft = d_yft_eff; a.ytf = d_ytf_eff; a.ytt = d_ytt_eff;
-    a.base_A = d_base_current_A; a.base_ex_A = d_base_current_ex_A;
-    a.lim1 = d_branch_limit_a1_ka; a.lim2 = d_branch_limit_a2_ka;
+    a.vn_kv = d_bus_vn_kv + ob; a.vmin_kv = d_bus_vmin_kv + ob; a.vmax_kv = d_bus_vmax_kv + ob;
+    a.from = d_branch_from + ol; a.to = d_branch_to + ol;
+    a.yff = d_yff_eff + ol; a.yft = d_yft_eff + ol; a.ytf = d_ytf_eff + ol; a.ytt = d_ytt_eff + ol;
+    a.base_A = d_base_current_A + ol; a.base_ex_A = d_base_current_ex_A + ol;
+    a.lim1 = d_branch_limit_a1_ka + ol; a.lim2 = d_branch_limit_a2_ka + ol;
     a.trip = trip_table.d_branch_flat ? trip_table.d_branch_flat + t_start : nullptr;
     a.t_count = trip_table.d_count ? trip_table.d_count[slot_global] : 0;
     a.trip_own = trip_table.d_own ? trip_table.d_own + t_start : nullptr;
