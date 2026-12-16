@@ -52,7 +52,7 @@ int find_pos(const std::vector<int>& outer, const std::vector<int>& inner, int r
 MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs, std::vector<SnapshotGraph> graphs,
                                                          const MultiGridOptions& options,
                                                          std::vector<std::shared_ptr<outer::OuterHook>> outer_models)
-    : opt_(options), in_(std::move(inputs)), graphs_(std::move(graphs)), dev_(std::make_unique<MultiGridDeviceData>())
+    : opt(options), in_(std::move(inputs)), graphs_(std::move(graphs)), dev_(std::make_unique<MultiGridDeviceData>())
 {
     const std::size_t P = in_.snaps.size();
     if (P == 0) throw std::invalid_argument("MultiGridContingencySession: no grid");
@@ -66,8 +66,8 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
     ledgers_.reserve(P);
     for (std::size_t p = 0; p < P; ++p) {
         LedgerData L = snapshot_ledger(in_.U, p);
-        if (L.outer_loops != opt_.outer_loops)
-            refuse(p, opt_.outer_loops ? "outer_loops needs grids solved with their outer loops (NROuter_*)"
+        if (L.outer_loops != opt.outer_loops)
+            refuse(p, opt.outer_loops ? "outer_loops needs grids solved with their outer loops (NROuter_*)"
                                        : "a grid solved with its outer loops needs outer_loops=True");
         if (!in_.U.ledger.slack_participant_buses.empty())
             L.slack_participant_buses = in_.U.ledger.slack_participant_buses;
@@ -82,16 +82,17 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
 
     // ---- step 2: each grid's base state on the union system (with the outer loops, the grid's state
     //      as its loops left it, as the contingency analysis' outer factory: not checked)
-    const int base_iter = opt_.outer_loops ? 1 : opt_.max_iter_base;
-    const eigen_real_type base_tol = opt_.outer_loops ? std::numeric_limits<eigen_real_type>::infinity()
-                                                      : static_cast<eigen_real_type>(opt_.tol_base);
+    const int base_iter = opt.outer_loops ? 1 : opt.max_iter_base;
+    const bool presolved = opt.outer_loops || opt.init_from_n_powerflow;
+    const eigen_real_type base_tol = opt.outer_loops ? std::numeric_limits<eigen_real_type>::infinity()
+                                                      : static_cast<eigen_real_type>(opt.tol_base);
     for (std::size_t p = 0; p < P; ++p) {
         const SnapshotInputs& s = in_.snaps[p];
         bases_.push_back(std::make_shared<AcPfNrSession>(
             s.Ybus, s.V0, s.Sbus, s.slack, RealVect::Ones(s.slack.size()), s.pv, s.pq,
-            base_iter, base_tol, opt_.device, &ledgers_[p],
-            opt_.presolved_v, /*diag_stop_before_state_correction=*/false,
-            ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt_.ir_n_steps,
+            base_iter, base_tol, opt.device, &ledgers_[p],
+            presolved, /*diag_stop_before_state_correction=*/false,
+            ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt.ir_n_steps,
             /*debug_base_case=*/false, s.scaling, s.max_dVa, s.max_dVm));
     }
     {
@@ -110,9 +111,9 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
         const bool own_base = P == 1 && driver_ledger_.switchable_vm_buses == ledgers_[0].switchable_vm_buses;
         driver_base_ = own_base ? bases_[0] : std::make_shared<AcPfNrSession>(
             s.Ybus, s.V0, s.Sbus, s.slack, RealVect::Ones(s.slack.size()), s.pv, s.pq,
-            base_iter, base_tol, opt_.device, &driver_ledger_,
-            opt_.presolved_v, /*diag_stop_before_state_correction=*/false,
-            ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt_.ir_n_steps,
+            base_iter, base_tol, opt.device, &driver_ledger_,
+            presolved, /*diag_stop_before_state_correction=*/false,
+            ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt.ir_n_steps,
             /*debug_base_case=*/false, s.scaling, s.max_dVa, s.max_dVm);
     }
     // every grid's VoltageControl / HVDC droop tables, by snapshot (the driver's own are grid 0's)
@@ -196,7 +197,7 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
     }
 
     // ---- step 4: the outer loops, one device model per grid behind the composite hook
-    if (opt_.outer_loops) {
+    if (opt.outer_loops) {
         if (outer_models.size() != P) throw std::invalid_argument("MultiGridContingencySession: one outer model per grid");
         std::vector<std::vector<int>> maps;
         for (const SnapshotGraph& g : graphs_) maps.push_back(g.solver_to_union);
@@ -219,7 +220,7 @@ void MultiGridContingencySession::set_contingencies(const std::vector<std::vecto
     std::vector<int> snap;
     for (std::size_t p = 0; p < graphs_.size(); ++p) {
         std::vector<Contingency> r = build_snapshot_rows(graphs_[p], dev_->cfg[p], branch_ids[p],
-                                                         opt_.handle_disconnected_grid);
+                                                         opt.handle_disconnected_grid);
         snap.insert(snap.end(), r.size(), static_cast<int>(p));
         for (Contingency& c : r) rows.push_back(std::move(c));
     }
@@ -250,10 +251,10 @@ BatchTimings MultiGridContingencySession::run()
 {
     if (rows_.empty()) throw std::runtime_error("MultiGridContingencySession::run: no contingency (set_contingencies)");
     const std::size_t P = graphs_.size();
-    const bool continuous = opt_.scheduling == BatchScheduling::Continuous;
+    const bool continuous = opt.scheduling == BatchScheduling::Continuous;
     if (continuous)
-        check_continuous_scheduling(ContingencySolverType::DirectRefactorEvery, opt_.nb_iter,
-                                    opt_.nb_iter_per_round, opt_.tol);
+        check_continuous_scheduling(ContingencySolverType::DirectRefactorEvery, opt.nb_iter,
+                                    opt.nb_iter_per_round, opt.tol);
 
     std::vector<Contingency> rows = rows_;   // the source resolves its own copy
     std::vector<const MaskConfig*> cfgs;
@@ -261,8 +262,8 @@ BatchTimings MultiGridContingencySession::run()
     ContingencyBatch::MultiGridRows mg;
     mg.snap_of_row = &snap_of_row_;
     mg.cfg_of_snap = &cfgs;
-    mg.mask_mode = opt_.handle_disconnected_grid;
-    ContingencyBatch source(rows, Y_outer_.data(), Y_inner_.data(), opt_.batch_size, mg);
+    mg.mask_mode = opt.handle_disconnected_grid;
+    ContingencyBatch source(rows, Y_outer_.data(), Y_inner_.data(), opt.batch_size, mg);
     source.slot_sbus_ = true;
 
     multi_grid::SnapshotSlots& sn = source.snaps_;
@@ -293,22 +294,23 @@ BatchTimings MultiGridContingencySession::run()
     sn.h_pin_diag = pin_diag_;
     sn.h_pin = pin_;
 
-    const int used = continuous ? std::max(1, std::min(opt_.batch_size, source.n_active()))
+    const int used = continuous ? std::max(1, std::min(opt.batch_size, source.n_active()))
                                 : source.used_batch_size();
     solver_.reset();
     const SnapshotInputs& s0 = in_.snaps[0];
     solver_ = std::make_unique<BatchPfDriver<ContingencyBatch>>(
-        *driver_base_->state_, std::move(source), static_cast<int>(rows_.size()), used, opt_.nb_iter,
+        *driver_base_->state_, std::move(source), static_cast<int>(rows_.size()), used, opt.nb_iter,
         ContingencySolverType::DirectRefactorEvery, /*refactor_period=*/1,
-        ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt_.ir_n_steps,
-        s0.scaling, s0.max_dVa, s0.max_dVm, opt_.scheduling, opt_.nb_iter_per_round, opt_.tol,
-        opt_.linear_solver, opt_.own_lu, DiagnosticsConfig{});
+        ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, opt.ir_n_steps,
+        s0.scaling, s0.max_dVa, s0.max_dVm, opt.scheduling, opt.nb_iter_per_round, opt.tol,
+        opt.linear_solver, opt.own_lu, opt.diagnostics);
+    solver_->tail_ = opt.tail;
     // every row starts from its own grid's N state
     solver_->source_.set_v_groups(thrust::raw_pointer_cast(dev_->d_V_groups.data()), static_cast<int>(P),
                                   snap_of_row_, thrust::raw_pointer_cast(b0.d_V_base.data()),
                                   static_cast<cudaStream_t>(b0.cs));
     if (outer_) {
-        check_outer_loops_scheduling("MultiGridContingencySession", continuous, opt_.nb_iter_per_round);
+        check_outer_loops_scheduling("MultiGridContingencySession", continuous, opt.nb_iter_per_round);
         std::vector<int> n_of(P, 0);
         for (int p : snap_of_row_) ++n_of[static_cast<size_t>(p)];
         outer_->set_rows(n_of);
@@ -321,7 +323,7 @@ BatchTimings MultiGridContingencySession::run()
             for (size_t b = 0; b < u.size(); ++b) own[static_cast<size_t>(u[b])] = static_cast<int>(b);
             outer::RowOverrides ov;
             const size_t n = static_cast<size_t>(n_of[p]);
-            if (opt_.handle_disconnected_grid) {
+            if (opt.handle_disconnected_grid) {
                 ov.masked.resize(n);
                 for (size_t r = 0; r < n; ++r)
                     for (int ub : rows_[r0 + r].masked_buses) ov.masked[r].push_back(own[static_cast<size_t>(ub)]);
@@ -334,8 +336,29 @@ BatchTimings MultiGridContingencySession::run()
             r0 += n;
         }
     }
+    if (outer_) outer_->set_diagnostics(opt.diagnostics);
     solver_->outer_hook_ = outer_.get();
-    return solver_->solve();
+    timings_ = solver_->solve();
+    return timings_;
+}
+
+std::vector<DiagnosticEntry> MultiGridContingencySession::collect_diagnostics()
+{
+    std::vector<DiagnosticEntry> out;
+    if (solver_) solver_->take_diagnostics(out);
+    if (outer_) outer_->take_diagnostics(out);
+    timings_.diagnostics = out;
+    return out;
+}
+
+LinearSolverApplied MultiGridContingencySession::get_linear_solver_applied() const
+{
+    return solver_ ? solver_->linear_solver_applied() : LinearSolverApplied{};
+}
+
+TailApplied MultiGridContingencySession::get_tail_applied() const
+{
+    return solver_ ? solver_->tail_applied() : TailApplied{};
 }
 
 std::vector<outer::RowResult> MultiGridContingencySession::get_outer_results() const

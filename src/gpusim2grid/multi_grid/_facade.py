@@ -13,52 +13,76 @@ import numpy as np
 
 from .. import _gpusim2grid as _cpp
 from .._outer_loops import OuterLoopsBackend
-from ..contingency_analysis._scheduling import resolve_linear_solver
-from ._union import GridKeys, GridUnion, grid_keys
+from ..contingency_analysis._scheduling import SchedulingEngineMixin, resolve_scheduling
+from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 
 if TYPE_CHECKING:
-    from .._gpusim2grid import BatchTimings, OuterRowResult
-    from .._typing import ComplexArray, FloatArray, IntArray, IntLike, LSGrid
-    from ..contingency_analysis._scheduling import LinearSolverArg
-    from ..enums import OuterLoopsBackendLike
+    from .._gpusim2grid import BatchTimings, OuterRowResult, TailCalibration
+    from .._gpusim2grid import _MultiGridContingencySession as _Session
+    from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
+    from .._typing import ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
+    from ..contingency_analysis._scheduling import LinearSolverArg, SchedulingArg
+    from ..enums import OuterLoopsBackendLike, SchedulingName
 
 __all__ = ["MultiGridContingencyAnalysisGPU"]
 
 _A = TypeVar("_A", bound="np.ndarray[Any, Any]")
 
+#: a branch named in :meth:`MultiGridContingencyAnalysisGPU.add_contingencies_by_name`: its name
+#: (a line's or a trafo's), or ``("line" | "trafo", name)`` when a line and a trafo share it
+BranchName = str | BranchKey
 
-class MultiGridContingencyAnalysisGPU:
+
+class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     """The contingency analyses of P solved grids -- snapshots of one network, e.g. one day --
     in one GPU batch.
 
     The grids share one Jacobian pattern (the union of theirs, :class:`GridUnion`), each keeping
     its own values: every row is posed on its own grid's data and warm-started from its own grid's
     N state, and comes out as that grid's own :class:`~gpusim2grid.ContingencyAnalysisGPU` row
-    (same status and iterations, the same V up to rounding). Each grid has its own contingency
-    list, in its own branch ids. Results come back per grid, in its own solver bus numbering.
+    (same status and iterations, the same V up to rounding). Results come back per grid, in its
+    own solver bus numbering.
+
+    Contingencies: :meth:`add_contingencies_by_name` (the same list for every grid, by branch
+    name: row ``k`` of every grid is contingency ``k``, :meth:`get_V_across`),
+    :meth:`add_contingencies_by_branch_id` (one list per grid, in its own ids) or
+    :meth:`add_all_n1_contingencies` (every branch each grid has in service).
 
     The schedule is the continuous one, with ``handle_disconnected_grid`` (an island is masked,
     its V NaN): what the batch is tested with. Known limitations: § 4 of
     ``docs/dev_notes/multi_network_plan.md``.
 
-    :param grids: the solved lightsim2grid grids (their ``V`` is their N state). With
-        ``outer_loops``, solved by their ``NROuter_*`` algorithm: every row resumes from where its
-        grid's own solve left its loops (``init_from_n_powerflow``).
+    :param grids: the solved lightsim2grid grids (with ``outer_loops``, solved by their
+        ``NROuter_*`` algorithm).
     :param keys: how the grids' buses and branches are matched (default :func:`grid_keys`:
         voltage level and local bus index, branch names). Decides only the union's size.
-    :param batch_size: slots of the batch, shared by every grid's rows.
-    :param nb_iter: Newton budget of a row; ``tol`` its convergence (pu, ``||F||inf``).
-    :param linear_solver: ``'cudss'`` / ``'own_lu'`` (None: the process default).
-    :param ir_n_steps: cuDSS / own LU iterative refinement after every solve.
-    :param max_iter_base, tol_base: the grids' N-state check.
+    :param init_from_n_powerflow: the grids' own V is their N state, taken as it is (default; as
+        :class:`~gpusim2grid.ContingencyAnalysisGPU`'s flag); with ``outer_loops``, every row then
+        resumes from where its grid's own solve left its loops. False: each grid's N state is
+        solved on the GPU from its V (``max_iter_base``, ``tol_base``); with ``outer_loops``, the
+        rows start from the grid's default controls (its generator buses at their set-points).
+        Construction time.
+    :param batch_size: slots of the batch, shared by every grid's rows. Mutable.
+    :param nb_iter: Newton budget of a row. Mutable.
+    :param tol: a row's convergence (pu, ``||F||inf``; None: 1e-8). Mutable.
+    :param linear_solver: ``'cudss'`` / ``'own_lu'`` (None: the process default). Mutable.
+    :param ir_n_steps: iterative refinement after every solve (pass 1 with ``outer_loops``).
+        Mutable (the N states keep the construction value).
+    :param linear_solver_options, diagnostics, cudss_tail, own_lu_tail: as
+        :class:`~gpusim2grid.ContingencyAnalysisGPU`'s (:meth:`effective_options` reports them).
+        Mutable.
+    :param max_iter_base, tol_base: the grids' N-state solve / check.
     :param outer_loops: run every grid's outer loops on its rows (lightsim2grid's ``NROuter_*``
         loops), ``outer_loops_backend='device'`` only.
     :param device: the CUDA device (-1: the current one).
     """
 
     def __init__(self, grids: Sequence[LSGrid], *, keys: Callable[[LSGrid], GridKeys] = grid_keys,
-                 batch_size: IntLike = 2048, nb_iter: IntLike = 30, tol: float = 1e-8,
+                 init_from_n_powerflow: bool = True,
+                 batch_size: IntLike = 2048, nb_iter: IntLike = 30, tol: float | None = None,
                  linear_solver: LinearSolverArg = None, ir_n_steps: IntLike = 0,
+                 linear_solver_options: OwnLuOptionsArg = None, diagnostics: DiagnosticsArg = None,
+                 cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
                  max_iter_base: IntLike = 30, tol_base: float = 1e-8,
                  outer_loops: bool = False,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.DEVICE,
@@ -70,15 +94,25 @@ class MultiGridContingencyAnalysisGPU:
             raise ValueError("a multi-grid batch runs the outer loops on the device only "
                              f"(outer_loops_backend='device'), not {backend.value!r}")
         self._grids: tuple[LSGrid, ...] = tuple(grids)
-        self._outer_loops = bool(outer_loops)
         self._union = GridUnion.build(self._grids, keys)
+        self._branch_key_set: frozenset[BranchKey] = frozenset(self._union.branch_keys)
         self._s = _cpp._multi_grid_session(  # pyright: ignore[reportPrivateUsage]  # this facade's binding
             list(self._grids), [m.tolist() for m in self._union.solver_to_union],
             [m.tolist() for m in self._union.branch_to_union], self._union.n_bus,
-            batch_size=int(batch_size), nb_iter=int(nb_iter), tol=float(tol),
-            linear_solver=resolve_linear_solver(linear_solver), ir_n_steps=int(ir_n_steps),
+            init_from_n_powerflow=bool(init_from_n_powerflow),
             max_iter_base=int(max_iter_base), tol_base=float(tol_base), device=int(device),
-            outer_loops=self._outer_loops, outer_loops_backend=backend.value)
+            outer_loops=bool(outer_loops), outer_loops_backend=backend.value)
+        self.batch_size = batch_size
+        self.nb_iter = nb_iter
+        self.tol = tol
+        self.ir_n_steps = ir_n_steps
+        self.linear_solver = linear_solver
+        self.linear_solver_options = linear_solver_options
+        self.diagnostics = diagnostics
+        self.cudss_tail = cudss_tail
+        self.own_lu_tail = own_lu_tail
+        self._contingencies: list[list[list[int]]] | None = None   # per grid, its own branch ids
+        self._names: list[tuple[BranchKey, ...]] | None = None      # add_contingencies_by_name's
         self._row0: IntArray | None = None      # [P + 1] each grid's first row, once contingencies are set
         self._timings: BatchTimings | None = None
 
@@ -97,7 +131,60 @@ class MultiGridContingencyAnalysisGPU:
         """The size of the union Jacobian every row is solved on."""
         return self._s.dim_J
 
-    # ---- contingencies, run
+    # ---- settings (mutable ones: the next compute() takes them)
+    @property
+    def batch_size(self) -> int:
+        """Slots of the batch, shared by every grid's rows. Mutable."""
+        return self._s.batch_size
+
+    @batch_size.setter
+    def batch_size(self, value: IntLike) -> None:
+        self._s.batch_size = int(value)
+
+    @property
+    def nb_iter(self) -> int:
+        """Newton budget of a row (with the outer loops: of each inner solve). Mutable."""
+        return self._s.nb_iter
+
+    @nb_iter.setter
+    def nb_iter(self, value: IntLike) -> None:
+        self._s.nb_iter = int(value)
+
+    @property
+    def ir_n_steps(self) -> int:
+        """Iterative refinement steps after every solve of the batch. Mutable."""
+        return self._s.ir_n_steps
+
+    @ir_n_steps.setter
+    def ir_n_steps(self, value: IntLike) -> None:
+        self._s.ir_n_steps = int(value)
+
+    @property
+    def scheduling(self) -> SchedulingName:
+        """Always ``'continuous'``: the only schedule the multi-grid batch takes."""
+        return super().scheduling
+
+    @scheduling.setter
+    def scheduling(self, value: SchedulingArg) -> None:
+        if resolve_scheduling(value) != _cpp.BatchScheduling.Continuous:
+            raise ValueError("a multi-grid batch is scheduled continuously only")
+
+    @property
+    def init_from_n_powerflow(self) -> bool:
+        """Whether the grids' own V was taken as their N state (construction time)."""
+        return self._s.init_from_n_powerflow
+
+    @property
+    def outer_loops(self) -> bool:
+        return self._s.outer_loops
+
+    def calibrate_tail_cudss(self, n_repeat: int = 5, batch_size: int | None = None,
+                             group_size: int | None = None) -> TailCalibration:
+        """Not available on a multi-grid batch (measure it on one grid's
+        :class:`~gpusim2grid.ContingencyAnalysisGPU`: the union system is that size)."""
+        raise NotImplementedError("calibrate_tail_cudss: measure it on one grid's ContingencyAnalysisGPU")
+
+    # ---- contingencies
     def add_contingencies_by_branch_id(self, contingencies: Sequence[Sequence[Sequence[IntLike]]]) -> None:
         """One contingency list per grid (``[]`` for none), each contingency a list of that grid's
         branch ids (lines then trafos, as :meth:`ContingencyAnalysisGPU.add_contingencies_by_branch_id`).
@@ -106,15 +193,57 @@ class MultiGridContingencyAnalysisGPU:
             raise ValueError(f"one contingency list per grid: {self.n_grids} grids, "
                              f"{len(contingencies)} lists")
         lists = [[[int(b) for b in c] for c in per_grid] for per_grid in contingencies]
-        self._s.set_contingencies(lists)
-        self._row0 = np.concatenate([[0], np.cumsum([len(c) for c in lists])]).astype(np.int64)
-        self._timings = None
+        self._set(lists, names=None)
 
+    def add_contingencies_by_name(self, contingencies: Sequence[Sequence[BranchName]]) -> None:
+        """The same contingencies for every grid, each a list of branch names (a line's or a
+        trafo's; ``("line" | "trafo", name)`` when one name is both). Row ``k`` of every grid is
+        contingency ``k`` (:meth:`get_V_across`, the ``(n_grids, n_contingencies)`` views of
+        :meth:`get_row_status` & co with ``across=True``). A branch a grid does not have is out of
+        service there: tripping it changes nothing (as tripping an open branch). KeyError for a
+        name no grid has. Replaces the lists given before."""
+        resolved = [tuple(self._branch_key(b) for b in c) for c in contingencies]
+        own = self._own_branch_of_union()
+        index = {k: u for u, k in enumerate(self._union.branch_keys)}
+        lists: list[list[list[int]]] = []
+        for p in range(self.n_grids):
+            lists.append([[int(own[p][index[k]]) for k in c if own[p][index[k]] >= 0] for c in resolved])
+        self._set(lists, names=resolved)
+
+    def add_all_n1_contingencies(self) -> None:
+        """Each grid's N-1: every branch in service in that grid, alone, in its branch order (lines
+        then trafos). The grids' lists differ when their topologies do. Replaces the lists given
+        before."""
+        lists: list[list[list[int]]] = []
+        for grid in self._grids:
+            lines = [i for i, el in enumerate(grid.get_lines()) if el.connected_global]
+            n_lines = len(grid.get_lines())
+            trafos = [n_lines + i for i, el in enumerate(grid.get_trafos()) if el.connected_global]
+            lists.append([[b] for b in lines + trafos])
+        self._set(lists, names=None)
+
+    def get_contingencies(self, p: int) -> list[list[int]]:
+        """Grid ``p``'s contingencies, in its own branch ids (lines then trafos)."""
+        self._rows_check(p)
+        assert self._contingencies is not None
+        return [list(c) for c in self._contingencies[p]]
+
+    @property
+    def n_contingencies(self) -> int:
+        """With :meth:`add_contingencies_by_name`: the contingencies every grid has."""
+        return len(self._aligned())
+
+    # ---- run
     def compute(self) -> BatchTimings:
         """Solve every grid's contingencies in one batch; returns the run's timings."""
         if self._row0 is None:
-            raise RuntimeError("add_contingencies_by_branch_id() first")
-        self._timings = self._s.run()
+            raise RuntimeError("no contingency: add_contingencies_by_name() / _by_branch_id() / "
+                               "add_all_n1_contingencies() first")
+        self._timings = None
+        self._push_run_options()
+        self._s.run()
+        self._record_run_options()
+        self._timings = self._s.get_timings()
         return self._timings
 
     @property
@@ -132,9 +261,8 @@ class MultiGridContingencyAnalysisGPU:
     @property
     def row_snapshot(self) -> IntArray:
         """The grid of each row of the batch."""
-        if self._row0 is None:
-            raise RuntimeError("add_contingencies_by_branch_id() first")
-        return np.repeat(np.arange(self.n_grids), np.diff(self._row0))
+        row0 = self._rows_check(None)
+        return np.repeat(np.arange(self.n_grids), np.diff(row0))
 
     def rows_of(self, p: int) -> IntArray:
         """The batch rows of grid ``p``'s contingencies, in its list's order."""
@@ -142,17 +270,20 @@ class MultiGridContingencyAnalysisGPU:
         return np.arange(row0[p], row0[p + 1], dtype=np.int64)
 
     # ---- results
-    def get_row_status(self, p: int | None = None) -> IntArray:
-        """Each row's :class:`~gpusim2grid.RowStatus` (grid ``p``'s rows; None: the whole batch)."""
-        return self._of(np.asarray(self._results().get_row_status(), dtype=np.int64), p)
+    def get_row_status(self, p: int | None = None, *, across: bool = False) -> NDArray[np.int64]:
+        """Each row's :class:`~gpusim2grid.RowStatus`: grid ``p``'s rows; None: the whole batch;
+        ``across=True``: ``(n_grids, n_contingencies)`` (:meth:`add_contingencies_by_name`)."""
+        return self._of(np.asarray(self._results().get_row_status(), dtype=np.int64), p, across)
 
-    def get_row_iterations(self, p: int | None = None) -> IntArray:
-        """Each row's Newton iterations (with the outer loops: of its last inner solve)."""
-        return self._of(np.asarray(self._results().get_row_iterations(), dtype=np.int64), p)
+    def get_row_iterations(self, p: int | None = None, *, across: bool = False) -> NDArray[np.int64]:
+        """Each row's Newton iterations (with the outer loops: of its last inner solve); ``p`` and
+        ``across`` as :meth:`get_row_status`."""
+        return self._of(np.asarray(self._results().get_row_iterations(), dtype=np.int64), p, across)
 
-    def get_residuals(self, p: int | None = None) -> FloatArray:
-        """Each row's ``||F||inf`` (pu; NaN for a row never simulated)."""
-        return self._of(np.asarray(self._results().get_residuals(), dtype=np.float64), p)
+    def get_residuals(self, p: int | None = None, *, across: bool = False) -> FloatArray:
+        """Each row's ``||F||inf`` (pu; NaN for a row never simulated); ``p`` and ``across`` as
+        :meth:`get_row_status`."""
+        return self._of(np.asarray(self._results().get_residuals(), dtype=np.float64), p, across)
 
     def get_V(self, p: int, rows: Sequence[IntLike] | IntArray | None = None) -> ComplexArray:
         """Grid ``p``'s voltages, ``(n_rows, n_bus)`` in its own solver bus numbering (as its
@@ -163,6 +294,19 @@ class MultiGridContingencyAnalysisGPU:
         v = self.get_V_union(sel)
         return v[:, self._union.solver_to_union[p]]
 
+    def get_V_across(self, k: IntLike) -> ComplexArray:
+        """Contingency ``k`` of :meth:`add_contingencies_by_name` in every grid,
+        ``(n_grids, union.n_bus)`` on the union buses (a bus a grid lacks: NaN)."""
+        n = len(self._aligned())
+        k = int(k)
+        if not 0 <= k < n:
+            raise IndexError(f"contingency {k}: there are {n}")
+        assert self._row0 is not None
+        v = self.get_V_union(self._row0[:-1] + k)
+        for p in range(self.n_grids):
+            v[p, ~self._union.present(p)] = np.nan
+        return v
+
     def get_V_union(self, rows: Sequence[IntLike] | IntArray) -> ComplexArray:
         """Batch rows ``rows``' voltages on the union buses, ``(len(rows), union.n_bus)`` (a bus
         the row's grid lacks: 1 pu)."""
@@ -172,9 +316,15 @@ class MultiGridContingencyAnalysisGPU:
         v = np.asarray(self._results().get_V_rows(r))
         return v.reshape(len(r), self._union.n_bus)
 
+    def get_V_n(self, p: int) -> ComplexArray:
+        """Grid ``p``'s N state (what its rows start from), in its own solver bus numbering."""
+        if not 0 <= p < self.n_grids:
+            raise IndexError(f"grid {p}: there are {self.n_grids}")
+        return np.asarray(self._s.get_V_base(p))[self._union.solver_to_union[p]]
+
     def get_outer_results(self, p: int | None = None) -> list[OuterRowResult]:
         """With ``outer_loops``: each row's lightsim2grid ``OuterRowResult`` (its grid's own ids)."""
-        if not self._outer_loops:
+        if not self.outer_loops:
             raise ValueError("no outer loops: built with outer_loops=False")
         res = self._results().get_outer_results()
         if p is None:
@@ -182,22 +332,60 @@ class MultiGridContingencyAnalysisGPU:
         return [res[int(i)] for i in self.rows_of(p)]
 
     # ---- helpers
+    def _set(self, lists: list[list[list[int]]], names: list[tuple[BranchKey, ...]] | None) -> None:
+        self._s.set_contingencies(lists)
+        self._contingencies = lists
+        self._names = names
+        self._row0 = np.concatenate([[0], np.cumsum([len(c) for c in lists])]).astype(np.int64)
+        self._timings = None
+
+    def _branch_key(self, b: BranchName) -> BranchKey:
+        if isinstance(b, tuple):
+            if b not in self._branch_key_set:
+                raise KeyError(f"branch {b!r}: no grid has it")
+            return b
+        found = [k for k in (("line", str(b)), ("trafo", str(b))) if k in self._branch_key_set]
+        if not found:
+            raise KeyError(f"branch {b!r}: no grid has a line or a trafo of that name")
+        if len(found) > 1:
+            raise KeyError(f"branch {b!r}: both a line and a trafo; say ('line', {b!r}) or ('trafo', {b!r})")
+        return cast("BranchKey", found[0])
+
+    def _own_branch_of_union(self) -> list[IntArray]:
+        """Per grid, its branch id of each union branch (-1: it has none)."""
+        out: list[IntArray] = []
+        for m in self._union.branch_to_union:
+            own = np.full(self._union.n_branch, -1, dtype=np.int64)
+            own[m] = np.arange(m.shape[0])
+            out.append(own)
+        return out
+
+    def _aligned(self) -> list[tuple[BranchKey, ...]]:
+        if self._names is None:
+            raise ValueError("rows line up across the grids with add_contingencies_by_name() only")
+        return self._names
+
     def _check_computed(self) -> None:
         if self._timings is None:
             raise RuntimeError("no results: compute() first")
 
-    def _results(self) -> _cpp._MultiGridContingencySession:  # pyright: ignore[reportPrivateUsage]
+    def _results(self) -> _Session:
         self._check_computed()
         return self._s
 
-    def _rows_check(self, p: int) -> IntArray:
+    def _rows_check(self, p: int | None) -> IntArray:
         if self._row0 is None:
-            raise RuntimeError("add_contingencies_by_branch_id() first")
-        if not 0 <= p < self.n_grids:
+            raise RuntimeError("no contingency: add_contingencies_by_name() / _by_branch_id() / "
+                               "add_all_n1_contingencies() first")
+        if p is not None and not 0 <= p < self.n_grids:
             raise IndexError(f"grid {p}: there are {self.n_grids}")
         return self._row0
 
-    def _of(self, a: _A, p: int | None) -> _A:
+    def _of(self, a: _A, p: int | None, across: bool = False) -> _A:
+        if across:
+            if p is not None:
+                raise ValueError("across=True gives every grid: no p")
+            return cast("_A", a.reshape(self.n_grids, len(self._aligned())))
         if p is None:
             return a
         row0 = self._rows_check(p)

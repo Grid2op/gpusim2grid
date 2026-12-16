@@ -187,15 +187,16 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
 {
     if (branch_to_union.size() != grids.size())
         throw std::invalid_argument("make_multi_grid_session: one branch map per grid");
+    const bool init = options.init_from_n_powerflow;
     MultiGridInputs in = extract_multi_grid_inputs(grids, solver_to_union, n_union_bus, options.outer_loops,
-                                                   /*resume_from_n=*/options.outer_loops, options.presolved_v,
-                                                   options.tol_base);
+                                                   /*resume_from_n=*/options.outer_loops && init,
+                                                   /*presolved_v=*/init, options.tol_base);
     // the outer loops: each grid's device model, as a single-grid contingency analysis builds it
-    // (resumed from where its own solve left its loops: init_from_n_powerflow)
+    // (init_from_n_powerflow: resumed from where its own solve left its loops)
     std::vector<std::shared_ptr<outer::OuterHook>> models;
     if (options.outer_loops) {
         outer::Ls2gModelOptions opt;
-        opt.resume_from_n = true;
+        opt.resume_from_n = init;
         for (std::size_t p = 0; p < grids.size(); ++p)
             models.push_back(outer::make_device_outer_model(*grids[p], in.own_ledgers[p], opt));
     }

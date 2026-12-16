@@ -3675,6 +3675,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
     // Multi-grid contingency analysis (docs/dev_notes/multi_network_plan.md, step 3 v1):
     // P solved grids' contingencies in one batch on their union system. Experimental: the
     // public facade comes with the outer loops (step 4).
+    using MGS = multi_grid::MultiGridContingencySession;
     pybind11::class_<multi_grid::MultiGridContingencySession,
                      std::shared_ptr<multi_grid::MultiGridContingencySession>>(
         m, "_MultiGridContingencySession",
@@ -3700,13 +3701,55 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def("get_residuals", &multi_grid::MultiGridContingencySession::get_residuals)
         .def("get_row_iterations", &multi_grid::MultiGridContingencySession::get_row_iterations)
         .def("get_row_status", &multi_grid::MultiGridContingencySession::get_row_status)
-        .def("get_V_base", &multi_grid::MultiGridContingencySession::get_V_base, pybind11::arg("p"));
+        .def("get_V_base", &multi_grid::MultiGridContingencySession::get_V_base, pybind11::arg("p"))
+        // the options a run reads (MultiGridOptions): mutable, the next run() takes them
+        .def_property("batch_size", [](const MGS& s) { return s.opt.batch_size; },
+                      [](MGS& s, int v) {
+                          if (v < 1) throw std::invalid_argument("batch_size must be >= 1");
+                          s.opt.batch_size = v;
+                      })
+        .def_property("nb_iter", [](const MGS& s) { return s.opt.nb_iter; },
+                      [](MGS& s, int v) {
+                          if (v < 1) throw std::invalid_argument("nb_iter must be >= 1");
+                          s.opt.nb_iter = v;
+                      })
+        .def_property("tol", [](const MGS& s) { return s.opt.tol; }, [](MGS& s, double v) { s.opt.tol = v; })
+        .def_property("scheduling", [](const MGS& s) { return s.opt.scheduling; },
+                      [](MGS& s, BatchScheduling v) { s.opt.scheduling = v; })
+        .def_property("nb_iter_per_round", [](const MGS& s) { return s.opt.nb_iter_per_round; },
+                      [](MGS& s, int v) { s.opt.nb_iter_per_round = v; })
+        .def_property("linear_solver", [](const MGS& s) { return s.opt.linear_solver; },
+                      [](MGS& s, LinearSolver v) { s.opt.linear_solver = v; })
+        .def_property("ir_n_steps", [](const MGS& s) { return s.opt.ir_n_steps; },
+                      [](MGS& s, int v) {
+                          if (v < 0) throw std::invalid_argument("ir_n_steps must be >= 0");
+                          s.opt.ir_n_steps = v;
+                      })
+        .def_property("own_lu_config", [](const MGS& s) { return s.opt.own_lu; },
+                      [](MGS& s, const OwnLuConfig& v) { s.opt.own_lu = v; })
+        .def_property("diagnostics_config", [](const MGS& s) { return s.opt.diagnostics; },
+                      [](MGS& s, const DiagnosticsConfig& v) { s.opt.diagnostics = v; })
+        .def_property("tail_config", [](const MGS& s) { return s.opt.tail; },
+                      [](MGS& s, const TailConfig& v) { check_tail_config(v); s.opt.tail = v; })
+        // the batch's analysis settings: fixed (cuDSS's defaults, no matching)
+        .def_property_readonly("reordering_alg", [](const MGS&) { return ReorderingAlg::Default; })
+        .def_property_readonly("matching_alg", [](const MGS&) { return MatchingAlg::None; })
+        // construction time
+        .def_property_readonly("init_from_n_powerflow", [](const MGS& s) { return s.opt.init_from_n_powerflow; })
+        .def_property_readonly("outer_loops", [](const MGS& s) { return s.opt.outer_loops; })
+        .def_property_readonly("handle_disconnected_grid",
+                               [](const MGS& s) { return s.opt.handle_disconnected_grid; })
+        .def("get_timings", &MGS::get_timings)
+        .def("set_run_options", &MGS::set_run_options, pybind11::arg("records"), pybind11::arg("warnings"))
+        .def("get_linear_solver_applied", &MGS::get_linear_solver_applied)
+        .def("get_tail_applied", &MGS::get_tail_applied)
+        .def("collect_diagnostics", &MGS::collect_diagnostics);
 
     m.def("_multi_grid_session",
         [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,
            const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, int batch_size, int nb_iter,
            double tol, BatchScheduling scheduling, int nb_iter_per_round, bool handle_disconnected_grid,
-           LinearSolver linear_solver, int ir_n_steps, bool presolved_v, int max_iter_base, double tol_base,
+           LinearSolver linear_solver, int ir_n_steps, bool init_from_n_powerflow, int max_iter_base, double tol_base,
            int device, bool outer_loops, const std::string& outer_loops_backend) {
             if (outer_loops && outer_loops_backend != "device")
                 throw std::invalid_argument("a multi-grid batch runs the outer loops on the device only "
@@ -3717,7 +3760,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
             o.outer_loops = outer_loops;
             o.batch_size = batch_size; o.nb_iter = nb_iter; o.tol = tol; o.scheduling = scheduling;
             o.nb_iter_per_round = nb_iter_per_round; o.handle_disconnected_grid = handle_disconnected_grid;
-            o.linear_solver = linear_solver; o.ir_n_steps = ir_n_steps; o.presolved_v = presolved_v;
+            o.linear_solver = linear_solver; o.ir_n_steps = ir_n_steps; o.init_from_n_powerflow = init_from_n_powerflow;
             o.max_iter_base = max_iter_base; o.tol_base = tol_base; o.device = device;
             return multi_grid::make_multi_grid_session(grids, solver_to_union, branch_to_union, n_union_bus, o);
         },
@@ -3726,7 +3769,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
         pybind11::arg("tol") = 1e-8, pybind11::arg("scheduling") = BatchScheduling::Continuous,
         pybind11::arg("nb_iter_per_round") = 1, pybind11::arg("handle_disconnected_grid") = true,
         pybind11::arg("linear_solver") = LinearSolver::Cudss, pybind11::arg("ir_n_steps") = 0,
-        pybind11::arg("presolved_v") = true, pybind11::arg("max_iter_base") = 30,
+        pybind11::arg("init_from_n_powerflow") = true, pybind11::arg("max_iter_base") = 30,
         pybind11::arg("tol_base") = 1e-8, pybind11::arg("device") = -1, pybind11::arg("outer_loops") = false,
         pybind11::arg("outer_loops_backend") = "device");
 

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
         ScenarioSweepSession,
         TailCalibration,
         TailConfig,
+        _MultiGridContingencySession,
     )
     from .._options import (
         CudssTailArg,
@@ -215,7 +216,7 @@ class _RemovedTailNames:
 
 #: the compiled session of an engine carrying :class:`SchedulingEngineMixin`
 _SchedSession = TypeVar("_SchedSession", "ContingencyAnalysisSession", "InjectionSweepSession",
-                        "ScenarioSweepSession")
+                        "ScenarioSweepSession", "_MultiGridContingencySession")
 
 
 class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
@@ -516,8 +517,9 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
         g = self._resolved_tail_config().cudss.group_size if group_size is None else int(group_size)
         if g < 1:
             raise ValueError("group_size must be >= 1")
-        return self._s.calibrate_tail_cudss(
-            int(n_repeat), -1 if batch_size is None else int(batch_size), g)
+        # the multi-grid facade overrides this method: its session has no calibration
+        s = cast("ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession", self._s)
+        return s.calibrate_tail_cudss(int(n_repeat), -1 if batch_size is None else int(batch_size), g)
 
     @property
     def tol(self) -> float:
