@@ -290,7 +290,7 @@ contingencies by name and the limit violations the night after). "Refused" = a c
 | outer-loop and plain grids mixed; distributed and single slack mixed | `merge_ledgers` | probably never needed: one day shares one algorithm |
 | gradients (`keep_final_jacobian`), rows resumed from other rows' points (strategies, actions), per-row targets | the hook | the adjoint store by snapshot; the strategy points by snapshot |
 | physical checks, `redistribute_slack`, `direct_base_case_factors`, array (tuple) mode, `keep_outer_trace` | not exposed | on demand |
-| branch flows (`compute_flows`) | not exposed | rows x union branches for every row (a full day's N-1: ~40 GB): per grid, for the rows asked only |
+| branch flows on the device | `get_flows(p, rows)` computes the rows asked on the host from their V (rows x union branches for every row: ~40 GB for a full day's N-1) | a device kernel over the rows asked, if the host cost shows |
 | limit violations: the operational `violation_threshold` scaling, records on BATCH_UNSUPPORTED rows | not exposed | as `ContingencyAnalysisGPU` (`ViolationThresholdFacadeMixin`) |
 | chunked scheduling, `handle_disconnected_grid=False` | not exposed by the facade (the session takes them, untested) | a test each against `ContingencyAnalysisGPU` |
 | `calibrate_tail_cudss` | refused (`NotImplementedError`) | measure on one grid's `ContingencyAnalysisGPU` (the union system is that size) |
@@ -305,11 +305,11 @@ contingencies by name and the limit violations the night after). "Refused" = a c
 - **Bus key** = (voltage level, rank of the bus in it): a split shifts the ranks after it, so the
   union grows (a cost, never a result). A key by smallest busbar section would keep it minimal;
   `GridUnion.build(keys=...)` takes one.
-- **Results: V, statuses, iterations, residuals, the loops' results** (`MultiGridContingencyAnalysisGPU`,
-  per grid in its own numbering; `get_V(p, rows)` downloads only those rows). No flows, no
-  violations yet (step 5).
-- **No speed-up on a full N-1 of a 7k-bus grid** (section 7): the tail rounds go, the work stays.
-  The `residual` phase grows by ~1 s, not attributed yet.
+- **Results: V, statuses, iterations, residuals, the loops' results, limit violations**
+  (`MultiGridContingencyAnalysisGPU`, per grid in its own numbering; `get_V(p, rows)` downloads only
+  those rows; `get_flows(p, rows)` the same rows' branch currents).
+- **A modest speed-up on a full N-1 of a 7k-bus grid** (section 7, 1.2x end to end): the tail rounds
+  go, the work stays. More where a snapshot fills few batches (2000 rows per hour: 1.4x).
 
 ## 5. Steps (tests first: each test file red until its step lands)
 
@@ -374,3 +374,15 @@ loops' decisions 0.85 s) is the same row-iterations either way. The composite ho
 waits on queued GPU work: not attributed yet). With every branch of a 7k-bus grid each snapshot
 already fills five batches; the batch should pay where a snapshot fills few (a short list per grid,
 or smaller grids).
+
+**After the fixes of 2026-12-16/17 (GPU 0, same settings, outer loops):** the `residual` excess was
+`translate_controls_kernel` (one thread per slot walking every union entry, ~1 ms a launch, waited
+for by the residual pass' D->H): one block per slot now. The base states had a cuDSS context and
+ANALYSIS each for nothing: base-case-only states now (build 1.8 -> 0.8 s). Rows unchanged (statuses,
+Newton and outer iterations on every row; V within 2.6e-12 pu).
+
+| 24 hours, outer loops (device), own LU | one analysis per grid | one multi-grid batch |
+|---|---|---|
+| full N-1, 252 786 rows: build / compute / total | 2.9 s / 12.6 s / 15.5 s | 0.8 s + 0.25 s rows / 11.8 s / 12.8 s |
+| 2000 rows per hour, 48 000 rows: build / compute / total | 0.8 s / 3.9 s / 4.7 s | 0.8 s + 0.05 s rows / 2.5 s / 3.4 s |
+| the same 48 000 rows on cuDSS: compute | 21.9 s | 15.0 s |

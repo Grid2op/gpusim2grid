@@ -25,6 +25,7 @@ from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 if TYPE_CHECKING:
     from .._gpusim2grid import BatchTimings, OuterRowResult, TailCalibration
     from .._gpusim2grid import _MultiGridContingencySession as _Session
+    from .._ls2g_utils import BranchDataArgs
     from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
     from .._typing import ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
     from ..contingency_analysis._scheduling import LinearSolverArg, SchedulingArg
@@ -131,6 +132,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self.violation_rel_tol = violation_rel_tol
         self.violation_capacity = violation_capacity
         self._violations: dict[str, NDArray[Any]] | None = None   # the last run's arrays, once downloaded
+        self._branch_data: list[BranchDataArgs | None] = [None] * len(self._grids)   # get_flows
         self._contingencies: list[list[list[int]]] | None = None   # per grid, its own branch ids
         self._names: list[tuple[BranchKey, ...]] | None = None      # add_contingencies_by_name's
         self._row0: IntArray | None = None      # [P + 1] each grid's first row, once contingencies are set
@@ -431,6 +433,31 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                                            float(arr["value"][i]), float(arr["limit"][i])))
             out.append(recs)
         return out
+
+    def get_flows(self, p: int,
+                  rows: Sequence[IntLike] | IntArray | None = None) -> tuple[FloatArray, FloatArray]:
+        """Grid ``p``'s branch currents (A), origin and extremity side, ``(n_rows, n_branches)`` over
+        its own branches (lines then trafos), for its rows ``rows`` (indices in its list; None:
+        all): computed on the host from those rows' V and its own branch admittances, the formula of
+        :meth:`ContingencyAnalysisGPU.compute_flows`; 0 on the branches a row trips, as there. A
+        branch with a masked end (NaN V) is NaN. Only the rows asked are downloaded: a whole day's
+        flows would be rows x branches."""
+        from .._ls2g_utils import extract_branch_data
+        from ..acpf_nr import compute_branch_flows_cpu
+
+        V = self.get_V(p, rows)
+        bd = self._branch_data[p]
+        if bd is None:
+            bd = self._branch_data[p] = extract_branch_data(self._grids[p])[0]
+        f, t, yff, yft, ytf, ytt, vn, sn = bd
+        i_or, i_ex = compute_branch_flows_cpu(V, f, t, yff, yft, ytf, ytt, vn, sn)
+        assert self._contingencies is not None   # get_V checked
+        own = self._contingencies[p]
+        picked = range(len(own)) if rows is None else np.asarray(rows, dtype=np.int64).tolist()
+        for i, r in enumerate(picked):
+            i_or[i, own[r]] = 0.
+            i_ex[i, own[r]] = 0.
+        return i_or, i_ex
 
     def get_violation_counts(self, p: int | None = None, *, across: bool = False) -> dict[str, IntArray]:
         """The exact (uncapped) count of each violation type per row, keys ``'low_voltage'``,
