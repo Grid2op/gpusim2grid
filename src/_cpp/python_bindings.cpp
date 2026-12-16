@@ -28,6 +28,7 @@
 #include "outer/ls2g_outer_model.hpp"        // the outer-loop model (test harness)
 #include "outer/device_outer_model.hpp"     // DeviceNotImplemented -> NotImplementedError
 #include "ledger_extend.hpp"                 // move_reference (test hook)
+#include "multi_grid/union_ledger.hpp"      // merge_ledgers (test hook)
 #include "contingency/slot_ranges.hpp"       // slot_upload_ranges (test hook)
 #include "Ls2gAbiTag.hpp"                    // ls2g_current_abi_tag, core_abi_tag
 #endif
@@ -3603,6 +3604,47 @@ PYBIND11_MODULE(_gpusim2grid, m)
             return d;
         },
         pybind11::arg("grid"), pybind11::arg("move_reference_to") = -1,
+        pybind11::arg("presolved_v") = true);
+
+    // Test hook: the union ledger of P solved grids (multi_grid::merge_ledgers), each
+    // grid's ledger extracted as a session would; solver_to_union from GridUnion.
+    m.def("_merge_ledgers",
+        [](const std::vector<pybind11::object>& grids_py,
+           const std::vector<std::vector<int>>& solver_to_union, int n_union_bus, bool presolved_v) {
+            std::vector<LedgerData> ledgers;
+            for (const pybind11::object& g : grids_py)
+                ledgers.push_back(extract_ledger_data(g.cast<ls2g::LSGrid&>(), presolved_v, 1e-8));
+            const multi_grid::UnionLedger U = multi_grid::merge_ledgers(ledgers, solver_to_union, n_union_bus);
+            const LedgerData& L = U.ledger;
+            auto keys = [](const std::vector<multi_grid::EqKey>& ks) {
+                std::vector<std::tuple<int, int, int>> out;
+                for (const auto& k : ks) out.emplace_back(static_cast<int>(k.kind), k.bus, k.occ);
+                return out;
+            };
+            pybind11::dict d;
+            d["dim_J"] = L.dim_J;
+            d["J_outer"] = L.J_outer;
+            d["J_inner"] = L.J_inner;
+            d["p_row_of_bus"] = L.p_row_of_bus;
+            d["q_row_of_bus"] = L.q_row_of_bus;
+            d["theta_col_of_bus"] = L.theta_col_of_bus;
+            d["vm_col_of_bus"] = L.vm_col_of_bus;
+            d["p_buses"] = L.p_buses; d["p_rows"] = L.p_rows;
+            d["q_buses"] = L.q_buses; d["q_rows"] = L.q_rows;
+            d["theta_buses"] = L.theta_buses; d["theta_cols"] = L.theta_cols;
+            d["vm_buses"] = L.vm_buses; d["vm_cols"] = L.vm_cols;
+            d["slack_col"] = L.slack_col;
+            d["slack_weights"] = L.slack_weights;
+            d["slack_participant_buses"] = L.slack_participant_buses;
+            d["reference_bus"] = ledger_reference_bus(L);
+            d["row_keys"] = keys(U.row_keys);
+            d["col_keys"] = keys(U.col_keys);
+            d["row_of"] = U.row_of;
+            d["col_of"] = U.col_of;
+            d["absent"] = U.absent;
+            return d;
+        },
+        pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("n_union_bus"),
         pybind11::arg("presolved_v") = true);
 
     m.def("_extract_slack_redistribution_data_from_lsgrid",
