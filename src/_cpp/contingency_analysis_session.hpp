@@ -233,6 +233,9 @@ struct ContingencyAnalysisSession {
 
     RealVect h_bus_vmin_kv_, h_bus_vmax_kv_;               // [n_bus], solver numbering
     RealVect h_branch_limit_a1_ka_, h_branch_limit_a2_ka_; // [n_branches], lines-then-trafos
+    // set_violation_cutoffs (set_violation_increase_thresholds); all empty = none
+    RealVect h_viol_cut_bus_low_kv_, h_viol_cut_bus_high_kv_;  // [n_bus]
+    RealVect h_viol_cut_side1_ka_, h_viol_cut_side2_ka_;       // [n_branches]
 
     // post-solve physical checks (see physical_checks() above)
     PhysicalChecksConfig phys_;
@@ -453,6 +456,22 @@ struct ContingencyAnalysisSession {
         Eigen::Ref<const RealVect> branch_limit_a1_ka,
         Eigen::Ref<const RealVect> branch_limit_a2_ka,
         int n_lines);
+
+    // =========================================================================
+    // set_violation_cutoffs  (lightsim2grid's set_violation_increase_thresholds)
+    // What a violation the base case ("n") already has must pass to be reported
+    // again by compute_limit_violations: per bus, LOW_VOLTAGE when |V| (kV) <
+    // bus_low_kv and HIGH_VOLTAGE when > bus_high_kv; per branch side (lines-
+    // then-trafos), CURRENT when its kA > branch_side*_ka. +inf / -inf where
+    // "n" has no such violation. The facades compute them from the "n" records
+    // and the thresholds (contingency_analysis/_violation_increase.py). Four
+    // empty arrays clear them. Takes effect on the next run().
+    // =========================================================================
+    void set_violation_cutoffs(
+        Eigen::Ref<const RealVect> bus_low_kv,
+        Eigen::Ref<const RealVect> bus_high_kv,
+        Eigen::Ref<const RealVect> branch_side1_ka,
+        Eigen::Ref<const RealVect> branch_side2_ka);
 
     // =========================================================================
     // Metadata accessors

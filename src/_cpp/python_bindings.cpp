@@ -2302,6 +2302,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
          "convention). Required before run() when compute_limit_violations is "
          "True. n_lines splits the lines-then-trafos branch ordering for "
          "LimitViolation element_type/element_id de-concatenation.")
+    .def("set_violation_cutoffs", &ContingencyAnalysisSession::set_violation_cutoffs,
+         pybind11::arg("bus_low_kv"), pybind11::arg("bus_high_kv"),
+         pybind11::arg("branch_side1_ka"), pybind11::arg("branch_side2_ka"),
+         "What a violation the base case already has must pass to be reported "
+         "again by compute_limit_violations (lightsim2grid's "
+         "set_violation_increase_thresholds, computed by the facades): per bus, "
+         "LOW_VOLTAGE when |V| (kV) < bus_low_kv, HIGH_VOLTAGE when > "
+         "bus_high_kv; per branch side (lines-then-trafos), CURRENT when its kA "
+         "> branch_side*_ka. +inf / -inf where the base case has no such "
+         "violation. Four empty arrays clear them. Takes effect on the next run().")
     .def_readwrite("violation_tol", &ContingencyAnalysisSession::violation_tol_,
                    "Residual tolerance for the fused kernel's DIVERGED check "
                    "(independent of tol_base). Takes effect on the next run().")
@@ -3277,6 +3287,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
          "convention). Required before run() when compute_limit_violations is "
          "True. n_lines splits the lines-then-trafos branch ordering for "
          "LimitViolation element_type/element_id de-concatenation.")
+    .def("set_violation_cutoffs", &ScenarioSweepSession::set_violation_cutoffs,
+         pybind11::arg("bus_low_kv"), pybind11::arg("bus_high_kv"),
+         pybind11::arg("branch_side1_ka"), pybind11::arg("branch_side2_ka"),
+         "What a violation the base case already has must pass to be reported "
+         "again by compute_limit_violations (lightsim2grid's "
+         "set_violation_increase_thresholds, computed by the facades): per bus, "
+         "LOW_VOLTAGE when |V| (kV) < bus_low_kv, HIGH_VOLTAGE when > "
+         "bus_high_kv; per branch side (lines-then-trafos), CURRENT when its kA "
+         "> branch_side*_ka. +inf / -inf where the base case has no such "
+         "violation. Four empty arrays clear them. Takes effect on the next run().")
     .def_readwrite("violation_tol", &ScenarioSweepSession::violation_tol_,
                    "Residual tolerance for the fused kernel's DIVERGED check "
                    "(independent of tol_base). Takes effect on the next run().")

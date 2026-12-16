@@ -1,6 +1,12 @@
 Change Log
 ===========
 
+[0.4.1] (unreleased)
+--------------------
+- [ADDED] ``set_violation_increase_thresholds`` on ``ContingencyAnalysisGPU`` / ``ScenarioSweepGPU`` (lightsim2grid
+  PR #331): a violation the base case has is reported only when worse by a margin. Applied in the kernel, before counts and capacity.
+- [FIXED] ``get_violations_n`` checks the limits the batch checks (``set_limits``' if given), not always the grid's.
+
 [0.4.0] 2026-12-04
 --------------------
 - [ADDED] ``effective_options()`` on the batch facades and ``BatchPowerFlow``, also in ``timings.to_dict()["options"]``:

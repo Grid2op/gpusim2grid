@@ -431,6 +431,15 @@ class LimitViolationsEngineMixin:
             raise ValueError(f"violation_rel_tol must be in [0, 1[ (got {value}).")
         self._s.violation_rel_tol = value
 
+    def set_violation_cutoffs(self, bus_low_kv, bus_high_kv, branch_side1_ka, branch_side2_ka):
+        """What a violation the base case already has must pass to be reported again (the
+        facades' ``set_violation_increase_thresholds``, see ``_violation_increase.py``): per
+        bus, LOW_VOLTAGE when ``|V|`` (kV) ``< bus_low_kv``, HIGH_VOLTAGE when ``> bus_high_kv``;
+        per branch side (lines-then-trafos), CURRENT when its kA ``> branch_side*_ka``. Four
+        empty arrays clear them. Takes effect on the next run()."""
+        f = lambda a: np.ascontiguousarray(a, dtype=float)
+        self._s.set_violation_cutoffs(f(bus_low_kv), f(bus_high_kv), f(branch_side1_ka), f(branch_side2_ka))
+
     @property
     def violation_capacity(self):
         """int: violation records kept per row AND per violation type (K): the

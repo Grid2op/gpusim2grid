@@ -55,6 +55,7 @@ from .._ls2g_utils import (
 from .. import _gpusim2grid as _cpp
 from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
 from ..contingency_analysis._violation_threshold import ViolationThresholdFacadeMixin
+from ..contingency_analysis._violation_increase import ViolationIncreaseFacadeMixin
 
 __all__ = ["ScenarioSweepGPU"]
 
@@ -65,7 +66,7 @@ def _have_bridge():
 
 class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin,
                        SchedulingFacadeMixin, LimitViolationsFacadeMixin,
-                       ViolationThresholdFacadeMixin):
+                       ViolationThresholdFacadeMixin, ViolationIncreaseFacadeMixin):
     """Batch row-aligned topology + injection sweep on the GPU, seeded from a
     CPU base-case solve.
 
@@ -1177,6 +1178,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
                 "given by set_injections_from_elements(); with per-bus set_injections(), take them out of "
                 "the arrays yourself (and do not call them).")
         self._push_effective_limits()
+        self._push_violation_cutoffs()
         self._inner.batch_size = int(batch_size)
         if self._skip_rows_stale:
             self._update_skipped_rows()
@@ -1312,8 +1314,9 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin
         from ..contingency_analysis._limit_violations import compute_violations_n
 
         grid = self._grid
-        bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines = \
-            self._extract_limits_arrays()
+        # the limits the batch checks (set_limits' if given, else the grid's)
+        *limits, n_lines = self._configured_limits()
+        bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka = (np.asarray(a, dtype=float) for a in limits)
         if np.all(np.isnan(bus_vmin_kv)) and np.all(np.isnan(bus_vmax_kv)):
             bus_vmin_kv = bus_vmax_kv = None
         if np.all(np.isnan(limit_a1_ka)) and np.all(np.isnan(limit_a2_ka)):

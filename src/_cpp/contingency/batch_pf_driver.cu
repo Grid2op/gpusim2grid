@@ -532,6 +532,43 @@ void BatchPfDriver<BatchSource>::set_branch_data(
 }
 
 // =============================================================================
+// set_violation_cutoffs  (set_violation_increase_thresholds)
+// =============================================================================
+template <typename BatchSource>
+void BatchPfDriver<BatchSource>::set_violation_cutoffs(
+    Eigen::Ref<const RealVect> bus_low_kv,
+    Eigen::Ref<const RealVect> bus_high_kv,
+    Eigen::Ref<const RealVect> branch_side1_ka,
+    Eigen::Ref<const RealVect> branch_side2_ka)
+{
+    if (bus_low_kv.size() == 0 && bus_high_kv.size() == 0 &&
+        branch_side1_ka.size() == 0 && branch_side2_ka.size() == 0) {
+        d_viol_cut_bus_low_kv.clear();
+        d_viol_cut_bus_high_kv.clear();
+        d_viol_cut_side1_ka.clear();
+        d_viol_cut_side2_ka.clear();
+        return;
+    }
+    const int n_bus = base.n_bus;
+    if (bus_low_kv.size() != n_bus || bus_high_kv.size() != n_bus ||
+        branch_side1_ka.size() != n_branches_ || branch_side2_ka.size() != n_branches_)
+        throw std::invalid_argument(
+            "BatchPfDriver::set_violation_cutoffs: the bus cutoffs must have size n_bus ("
+            + std::to_string(n_bus) + ") and the branch ones n_branches ("
+            + std::to_string(n_branches_) + "), or all four be empty");
+    auto to_dev = [&](thrust::device_vector<cuda_real_type>& d, Eigen::Ref<const RealVect> h) {
+        const int n = static_cast<int>(h.size());
+        std::vector<cuda_real_type> tmp(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) tmp[static_cast<size_t>(i)] = static_cast<cuda_real_type>(h(i));
+        upload_h2d(d, tmp.data(), n, cs);
+    };
+    to_dev(d_viol_cut_bus_low_kv, bus_low_kv);
+    to_dev(d_viol_cut_bus_high_kv, bus_high_kv);
+    to_dev(d_viol_cut_side1_ka, branch_side1_ka);
+    to_dev(d_viol_cut_side2_ka, branch_side2_ka);
+}
+
+// =============================================================================
 // set_violation_limits  (compute_limit_violations)
 // =============================================================================
 template <typename BatchSource>
@@ -2418,6 +2455,13 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
             d_viol_scratch_real_.resize(3 * n_scratch);
             d_viol_scratch_key_.resize(n_scratch);
         }
+        ViolationCutoffs cutoffs;   // set_violation_increase_thresholds (empty: none)
+        if (!d_viol_cut_bus_low_kv.empty()) {
+            cutoffs.bus_low_kv      = thrust::raw_pointer_cast(d_viol_cut_bus_low_kv.data());
+            cutoffs.bus_high_kv     = thrust::raw_pointer_cast(d_viol_cut_bus_high_kv.data());
+            cutoffs.branch_side1_ka = thrust::raw_pointer_cast(d_viol_cut_side1_ka.data());
+            cutoffs.branch_side2_ka = thrust::raw_pointer_cast(d_viol_cut_side2_ka.data());
+        }
         // one block per slot (see violation_kernels.cuh)
         check_limit_violations_kernel<<<n_slots, VIOL_BLOCK, 0, cs>>>(
             thrust::raw_pointer_cast(d_V_batch.data()),
@@ -2437,6 +2481,7 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
             thrust::raw_pointer_cast(d_base_current_ex_A.data()),
             thrust::raw_pointer_cast(d_branch_limit_a1_ka.data()),
             thrust::raw_pointer_cast(d_branch_limit_a2_ka.data()),
+            cutoffs,
             trip,
             n_bus, n_branches_, n_lines_,
             c_start, n_slots, violation_capacity_,
