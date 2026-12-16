@@ -204,7 +204,12 @@ __global__ void check_limit_violations_kernel(
     // ([batch * n_bc * 4], BcSlots::applied)
     const int*             __restrict__ d_branch_bc = nullptr,
     const cudaComplexType* __restrict__ d_bc_applied = nullptr,
-    int n_bc = 0);
+    int n_bc = 0,
+    // a multi-grid batch (multi_grid/): each slot's grid (null: one grid), and the strides of the
+    // per-grid bus arrays (vn / vmin / vmax) and branch arrays (ends, blocks, bases, limits)
+    const int*             __restrict__ d_slot_snap = nullptr,
+    long long snap_bus_stride = 0,
+    long long snap_branch_stride = 0);
 
 // -----------------------------------------------------------------------------
 // check_bus_q_violations_kernel  (compute_physical_violations, lightsim2grid

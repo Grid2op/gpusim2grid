@@ -34,6 +34,10 @@ struct SnapshotGraph {
     Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor> Ybus;   // the grid's own Ybus
     Eigen::VectorXi branch_from, branch_to;                       // lines then trafos; -1: open end
     CplxVect        yff_eff, yft_eff, ytf_eff, ytt_eff;
+    RealVect        bus_vn_kv;                                    // own solver buses
+    double          sn_mva = 1.;
+    RealVect        bus_vmin_kv, bus_vmax_kv;                     // limits (NaN: none), own solver buses
+    RealVect        limit_a1_ka, limit_a2_ka;                     // per branch (NaN: none)
     std::vector<int> solver_to_union;                             // own bus -> union bus
     std::vector<int> branch_to_union;                             // own branch -> union branch
 };

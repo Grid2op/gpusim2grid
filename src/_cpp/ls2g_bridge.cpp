@@ -174,13 +174,7 @@ std::vector<int> to_int_vector(const ls2g::IntVect& v)
     return std::vector<int>(v.data(), v.data() + v.size());
 }
 
-// compute_limit_violations limits pulled off the grid (lines-then-trafos for
-// branch limits; solver bus numbering for bus limits), for
-// ContingencyAnalysisSession::set_limits().
-struct LimitData {
-    RealVect bus_vmin_kv, bus_vmax_kv;    // solver numbering, size n_bus_solver
-    RealVect limit_a1_ka, limit_a2_ka;    // lines-then-trafos, size n_branches
-};
+}  // namespace
 
 // n_bus_solver is passed in (rather than re-derived from get_Ybus_solver(),
 // which is non-const and returns a full copy) since every caller already has
@@ -252,6 +246,8 @@ LimitData extract_limits(const ls2g::LSGrid& grid, int n_bus_solver)
     }
     return ld;
 }
+
+namespace {
 
 // Pick the ledger a session is built on, honouring use_distributed_slack.
 //

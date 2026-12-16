@@ -67,6 +67,15 @@ struct BranchData {
 };
 BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver);
 
+// compute_limit_violations limits pulled off the grid (lines-then-trafos for
+// branch limits; solver bus numbering for bus limits; NaN: none), for
+// ContingencyAnalysisSession::set_limits().
+struct LimitData {
+    RealVect bus_vmin_kv, bus_vmax_kv;    // solver numbering, size n_bus_solver
+    RealVect limit_a1_ka, limit_a2_ka;    // lines-then-trafos, size n_branches
+};
+LimitData extract_limits(const ls2g::LSGrid& grid, int n_bus_solver);
+
 // The NR step scaling a session from `grid` uses: the grid's own (its ac algo config),
 // unless overridden (scaling: -1 = the grid's, 0 off, 1 on; max_dVa / max_dVm < 0 = the grid's).
 std::tuple<bool, double, double> resolve_scaling_policy(

@@ -513,6 +513,73 @@ void BatchPfDriver<BatchSource>::upload_branch_admittances(
 }
 
 template <typename BatchSource>
+void BatchPfDriver<BatchSource>::upload_snapshot_branch_admittances(
+    int n_snap,
+    Eigen::Ref<const Eigen::VectorXi> branch_from,
+    Eigen::Ref<const Eigen::VectorXi> branch_to,
+    Eigen::Ref<const CplxVect>        yff_eff,
+    Eigen::Ref<const CplxVect>        yft_eff,
+    Eigen::Ref<const CplxVect>        ytf_eff,
+    Eigen::Ref<const CplxVect>        ytt_eff,
+    Eigen::Ref<const RealVect>        bus_vn_kv,
+    double                            sn_mva)
+{
+    const int n_bus = base.n_bus;
+    if (n_snap < 1 || branch_from.size() % n_snap != 0)
+        throw std::invalid_argument("upload_snapshot_branch_admittances: branch arrays not [n_snap x n_branch]");
+    const int nb = static_cast<int>(branch_from.size() / n_snap);
+    const Eigen::Index n_all = branch_from.size();
+    if (branch_to.size() != n_all || yff_eff.size() != n_all || yft_eff.size() != n_all ||
+        ytf_eff.size() != n_all || ytt_eff.size() != n_all ||
+        bus_vn_kv.size() != static_cast<Eigen::Index>(n_snap) * n_bus)
+        throw std::invalid_argument("upload_snapshot_branch_admittances: sizes differ");
+    const auto t_upload_start = std::chrono::steady_clock::now();
+    const double sqrt3 = std::sqrt(3.0);
+    std::vector<int> h_from(static_cast<size_t>(n_all)), h_to(static_cast<size_t>(n_all));
+    std::vector<cuda_real_type> h_base(static_cast<size_t>(n_all)), h_base_ex(static_cast<size_t>(n_all));
+    std::vector<cudaComplexType> y[4];
+    for (auto& v : y) v.resize(static_cast<size_t>(n_all));
+    const Eigen::Ref<const CplxVect>* src[4] = {&yff_eff, &yft_eff, &ytf_eff, &ytt_eff};
+    for (Eigen::Index k = 0; k < n_all; ++k) {
+        const size_t i = static_cast<size_t>(k);
+        const Eigen::Index off = (k / nb) * n_bus;   // this grid's buses
+        h_from[i] = branch_from(k);
+        h_to[i] = branch_to(k);
+        // as upload_branch_admittances: a -1 end takes the other end's nominal voltage
+        const int vb_or = h_from[i] >= 0 ? h_from[i] : h_to[i];
+        const int vb_ex = h_to[i] >= 0 ? h_to[i] : h_from[i];
+        h_base[i] = vb_or >= 0 ? static_cast<cuda_real_type>(sn_mva * 1e6 / (sqrt3 * bus_vn_kv(off + vb_or) * 1e3))
+                               : cuda_real_type(0);
+        h_base_ex[i] = vb_ex >= 0 ? static_cast<cuda_real_type>(sn_mva * 1e6 / (sqrt3 * bus_vn_kv(off + vb_ex) * 1e3))
+                                  : cuda_real_type(0);
+        for (int j = 0; j < 4; ++j) {
+            const auto v = (*src[j])(k);
+            y[j][i] = CudaFunHelper::my_make_cuComplex(static_cast<cuda_real_type>(v.real()),
+                                                       static_cast<cuda_real_type>(v.imag()));
+        }
+    }
+    std::vector<cuda_real_type> h_vn(static_cast<size_t>(bus_vn_kv.size()));
+    for (Eigen::Index b = 0; b < bus_vn_kv.size(); ++b) h_vn[static_cast<size_t>(b)] = static_cast<cuda_real_type>(bus_vn_kv(b));
+    const int n = static_cast<int>(n_all);
+    upload_h2d(d_branch_from, h_from.data(), n, cs);
+    upload_h2d(d_branch_to, h_to.data(), n, cs);
+    upload_h2d(d_base_current_A, h_base.data(), n, cs);
+    upload_h2d(d_base_current_ex_A, h_base_ex.data(), n, cs);
+    upload_h2d(d_yff_eff, y[0].data(), n, cs);
+    upload_h2d(d_yft_eff, y[1].data(), n, cs);
+    upload_h2d(d_ytf_eff, y[2].data(), n, cs);
+    upload_h2d(d_ytt_eff, y[3].data(), n, cs);
+    upload_h2d(d_bus_vn_kv, h_vn.data(), static_cast<int>(h_vn.size()), cs);
+    cs.synchronize();
+    n_branches_ = nb;
+    n_snap_ = n_snap;
+    snap_bus_stride_ = n_bus;
+    snap_branch_stride_ = nb;
+    t_branch_data_upload_ms_ = bpf_ms_since(t_upload_start);
+    _has_branch_admittances = true;
+}
+
+template <typename BatchSource>
 void BatchPfDriver<BatchSource>::set_branch_data(
     Eigen::Ref<const Eigen::VectorXi> branch_from,
     Eigen::Ref<const Eigen::VectorXi> branch_to,
@@ -565,17 +632,21 @@ void BatchPfDriver<BatchSource>::set_violation_limits(
 
     auto t_setup_start = std::chrono::steady_clock::now();
 
-    const int n_bus = base.n_bus;
+    // a multi-grid batch: every grid's limits, one after the other (n_snap_ grids)
+    const int n_bus = base.n_bus * n_snap_;
+    const int n_br = n_branches_ * n_snap_;
     auto to_dev = [&](thrust::device_vector<cuda_real_type>& d,
                        Eigen::Ref<const RealVect> h, int n) {
+        if (h.size() < n)
+            throw std::invalid_argument("BatchPfDriver::set_violation_limits: a limit array is too short");
         std::vector<cuda_real_type> tmp(n);
         for (int i = 0; i < n; ++i) tmp[i] = static_cast<cuda_real_type>(h(i));
         upload_h2d(d, tmp.data(), n, cs);
     };
     to_dev(d_bus_vmin_kv, bus_vmin_kv, n_bus);
     to_dev(d_bus_vmax_kv, bus_vmax_kv, n_bus);
-    to_dev(d_branch_limit_a1_ka, branch_limit_a1_ka, n_branches_);
-    to_dev(d_branch_limit_a2_ka, branch_limit_a2_ka, n_branches_);
+    to_dev(d_branch_limit_a1_ka, branch_limit_a1_ka, n_br);
+    to_dev(d_branch_limit_a2_ka, branch_limit_a2_ka, n_br);
 
     violation_tol_      = static_cast<cuda_real_type>(tol);
     violation_rel_tol_  = static_cast<cuda_real_type>(rel_tol);
@@ -2466,7 +2537,9 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
             thrust::raw_pointer_cast(d_viol_scratch_key_.data()),
             bc_branches ? thrust::raw_pointer_cast(d_branch_bc_.data()) : nullptr,
             bc_branches ? thrust::raw_pointer_cast(d_bc_applied_.data()) : nullptr,
-            base.n_bc);
+            base.n_bc,
+            n_snap_ > 1 || snap_branch_stride_ > 0 ? buf.d_slot_snap : nullptr,
+            snap_bus_stride_, snap_branch_stride_);
         CHK_CUDA_BPF(cudaGetLastError());
         t.t_violation_check += timer.stop_ms();
     }

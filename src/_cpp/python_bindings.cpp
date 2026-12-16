@@ -3672,10 +3672,25 @@ PYBIND11_MODULE(_gpusim2grid, m)
 
     // Test hook (multi-grid step 2): one base session per grid, each on the union system
     // (the union Ybus pattern, the union Jacobian pattern, its absent rows pinned).
-    // Multi-grid contingency analysis (docs/dev_notes/multi_network_plan.md, step 3 v1):
-    // P solved grids' contingencies in one batch on their union system. Experimental: the
-    // public facade comes with the outer loops (step 4).
+    // Multi-grid contingency analysis (docs/dev_notes/multi_network_plan.md): P solved grids'
+    // contingencies in one batch on their union system; public through
+    // gpusim2grid.MultiGridContingencyAnalysisGPU.
     using MGS = multi_grid::MultiGridContingencySession;
+    pybind11::class_<MGS::Violations>(m, "MultiGridViolations",
+        "A multi-grid run's limit violations: row r's records are [r * stride, r * stride + count[r]) "
+        "(count -1: not simulated; stride = len(element_type) // len(count)); a BUS record names a "
+        "union bus, a branch record (LINE) a union branch.")
+        .def_readonly("count", &MGS::Violations::count)
+        .def_readonly("truncated", &MGS::Violations::truncated)
+        .def_readonly("count_low_voltage", &MGS::Violations::count_low_voltage)
+        .def_readonly("count_high_voltage", &MGS::Violations::count_high_voltage)
+        .def_readonly("count_current", &MGS::Violations::count_current)
+        .def_readonly("element_type", &MGS::Violations::element_type)
+        .def_readonly("element_id", &MGS::Violations::element_id)
+        .def_readonly("side", &MGS::Violations::side)
+        .def_readonly("type", &MGS::Violations::type)
+        .def_readonly("value", &MGS::Violations::value)
+        .def_readonly("limit", &MGS::Violations::limit);
     pybind11::class_<multi_grid::MultiGridContingencySession,
                      std::shared_ptr<multi_grid::MultiGridContingencySession>>(
         m, "_MultiGridContingencySession",
@@ -3739,6 +3754,27 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_property_readonly("outer_loops", [](const MGS& s) { return s.opt.outer_loops; })
         .def_property_readonly("handle_disconnected_grid",
                                [](const MGS& s) { return s.opt.handle_disconnected_grid; })
+        .def_property("compute_limit_violations", [](const MGS& s) { return s.opt.compute_limit_violations; },
+                      [](MGS& s, bool v) { s.opt.compute_limit_violations = v; })
+        .def_property("violation_tol", [](const MGS& s) { return s.opt.violation_tol; },
+                      [](MGS& s, double v) {
+                          if (!(v > 0.)) throw std::invalid_argument("violation_tol must be > 0");
+                          s.opt.violation_tol = v;
+                      })
+        .def_property("violation_rel_tol", [](const MGS& s) { return s.opt.violation_rel_tol; },
+                      [](MGS& s, double v) {
+                          if (!(v >= 0. && v < 1.)) throw std::invalid_argument("violation_rel_tol must be in [0, 1[");
+                          s.opt.violation_rel_tol = v;
+                      })
+        .def_property("violation_capacity", [](const MGS& s) { return s.opt.violation_capacity; },
+                      [](MGS& s, int v) {
+                          if (v < 1) throw std::invalid_argument("violation_capacity must be >= 1");
+                          s.opt.violation_capacity = v;
+                      })
+        .def_property_readonly("driver_build_counter", &MGS::driver_build_counter,
+                               "Drivers built so far: a compute() reusing the last one builds none.")
+        .def("get_violations", &MGS::get_violations,
+             "The last run's limit violations (compute_limit_violations): the compact arrays, union ids.")
         .def("get_timings", &MGS::get_timings)
         .def("set_run_options", &MGS::set_run_options, pybind11::arg("records"), pybind11::arg("warnings"))
         .def("get_linear_solver_applied", &MGS::get_linear_solver_applied)
