@@ -441,6 +441,12 @@ struct BatchPfDriver {
     thrust::device_vector<cuda_real_type> d_bus_vmax_kv;         // [n_bus]
     thrust::device_vector<cuda_real_type> d_branch_limit_a1_ka;  // [n_branches]
     thrust::device_vector<cuda_real_type> d_branch_limit_a2_ka;  // [n_branches]
+    // set_violation_increase_thresholds: the cutoffs of the violations "n" already has
+    // (ViolationCutoffs, violation_kernels.cuh); empty = report every violation
+    thrust::device_vector<cuda_real_type> d_viol_cut_bus_low_kv;   // [n_bus]
+    thrust::device_vector<cuda_real_type> d_viol_cut_bus_high_kv;  // [n_bus]
+    thrust::device_vector<cuda_real_type> d_viol_cut_side1_ka;     // [n_branches]
+    thrust::device_vector<cuda_real_type> d_viol_cut_side2_ka;     // [n_branches]
 
     // Compact per-contingency output, size n_contingencies * K (SoA, matching
     // this file's convention of separate typed device vectors over a packed
@@ -971,6 +977,18 @@ struct BatchPfDriver {
         int    n_lines);
 
     // -------------------------------------------------------------------------
+    // set_violation_increase_thresholds: what a violation the base case ("n")
+    // already has must pass to be reported again (see ViolationCutoffs). Empty
+    // arrays (all four) clear them: every violation is reported. Call after
+    // set_violation_limits, on every run (the session does).
+    // -------------------------------------------------------------------------
+    void set_violation_cutoffs(
+        Eigen::Ref<const RealVect> bus_low_kv,
+        Eigen::Ref<const RealVect> bus_high_kv,
+        Eigen::Ref<const RealVect> branch_side1_ka,
+        Eigen::Ref<const RealVect> branch_side2_ka);
+
+    // -------------------------------------------------------------------------
     // compute_physical_violations: upload the plan, set the tolerance (MVAr), the
     // per-row output capacity K_q and the row gate (residual_tol: a row whose
     // residual is NaN or above it reports nothing), and (re)seed the outputs
@@ -1230,6 +1248,8 @@ private:
     void _oc_write_controls(const std::vector<int>& slots, bool reload_sbus);
     // the converged slots `slots` gathered to the host; returns the row stride
     void _oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download = true);
+    // The buses an UNREALISTIC row leaving `slot` was rejected for, handed to the hook.
+    void _oc_record_unrealistic(int slot, int row, const NrIterBuffers& buf);
     void _oc_write_controls_device(outer::DeviceOuterHook* dev, const std::vector<int>& slots, bool reload_sbus);
 
     // Building blocks shared by the chunked and the continuous schedules (see

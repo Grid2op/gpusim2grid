@@ -19,7 +19,8 @@ import pytest
 from conftest import requires_gpu
 import gpusim2grid._gpusim2grid as _cpp
 from test_outer_loops_batch import (OUTER, MAX_IT, TOL_MVA, CONVERGED, OUTER_FAILED, OUTER_UNSTABLE,
-                                    UNREALISTIC, _case14, _rows, _v_batch, _V)
+                                    UNREALISTIC, _case14, _rows, _v_batch, _V,
+                                    assert_outer_failure_records)
 
 pytestmark = [
     requires_gpu,
@@ -173,19 +174,17 @@ def test_robust_mode_driver_band_ignored_when_the_loop_sets_its_own():
 
 
 # --------------------------------------------------------------------------------------
-# 2. A scenario-sweep row the outer loops reject: one GRID/DIVERGENCE violation
+# 2. A scenario-sweep row the outer loops reject: why, as lightsim2grid's records
 # --------------------------------------------------------------------------------------
-def test_scenario_sweep_outer_failure_is_divergence():
+def test_scenario_sweep_outer_failure_is_divergence(solver_atol):
     """ScenarioSweepGPU rows the outer loops reject (UNREALISTIC: the realistic band just under
     the base case's lowest voltage, loads raised by 5 % per row) with every bus limit biting
-    (vmax at half its nominal voltage): each such row's get_violations is exactly one
-    GRID/DIVERGENCE entry with value = limit = NaN (as lightsim2grid's ScenarioSweepCPP gives
-    them), its get_violation_counts are all 0, get_violations_truncated is False and
+    (vmax at half its nominal voltage): each such row's get_violations says why, as
+    lightsim2grid's ScenarioSweepCPP (assert_outer_failure_records), its get_violation_counts are all 0, get_violations_truncated is False and
     converged() is False; every converged row (convergence matches lightsim2grid's) reports
     high-voltage violations and converged() True"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
     from gpusim2grid import ScenarioSweepGPU
-    from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
     grid = _case14()
     params = grid.get_outer_loop_driver_params()
     params.min_realistic_voltage = float(np.abs(grid.get_V()).min()) - 0.005
@@ -221,13 +220,7 @@ def test_scenario_sweep_outer_failure_is_divergence():
             assert counts["high_voltage"][i] > 0, i
             assert converged[i], i
         if rejected[i]:
-            assert len(v_ls[i]) == 1 and f"{v_ls[i][0].violation_type}".endswith("DIVERGENCE"), i
-            assert np.isnan(v_ls[i][0].value) and np.isnan(v_ls[i][0].limit), i
-            assert len(v_gpu[i]) == 1, (i, v_gpu[i])
-            el = v_gpu[i][0]
-            assert el.violation_type == LimitViolationType.DIVERGENCE, i
-            assert el.element_type == ViolationElementType.GRID, i
-            assert np.isnan(el.value) and np.isnan(el.limit), i
+            assert_outer_failure_records(grid, status[i], v_ls[i], v_gpu[i], solver_atol)
             assert all(counts[k][i] == 0 for k in ("low_voltage", "high_voltage", "current")), (i, counts)
             assert not truncated[i], i
             assert not converged[i], i

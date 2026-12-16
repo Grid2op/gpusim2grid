@@ -532,6 +532,43 @@ void BatchPfDriver<BatchSource>::set_branch_data(
 }
 
 // =============================================================================
+// set_violation_cutoffs  (set_violation_increase_thresholds)
+// =============================================================================
+template <typename BatchSource>
+void BatchPfDriver<BatchSource>::set_violation_cutoffs(
+    Eigen::Ref<const RealVect> bus_low_kv,
+    Eigen::Ref<const RealVect> bus_high_kv,
+    Eigen::Ref<const RealVect> branch_side1_ka,
+    Eigen::Ref<const RealVect> branch_side2_ka)
+{
+    if (bus_low_kv.size() == 0 && bus_high_kv.size() == 0 &&
+        branch_side1_ka.size() == 0 && branch_side2_ka.size() == 0) {
+        d_viol_cut_bus_low_kv.clear();
+        d_viol_cut_bus_high_kv.clear();
+        d_viol_cut_side1_ka.clear();
+        d_viol_cut_side2_ka.clear();
+        return;
+    }
+    const int n_bus = base.n_bus;
+    if (bus_low_kv.size() != n_bus || bus_high_kv.size() != n_bus ||
+        branch_side1_ka.size() != n_branches_ || branch_side2_ka.size() != n_branches_)
+        throw std::invalid_argument(
+            "BatchPfDriver::set_violation_cutoffs: the bus cutoffs must have size n_bus ("
+            + std::to_string(n_bus) + ") and the branch ones n_branches ("
+            + std::to_string(n_branches_) + "), or all four be empty");
+    auto to_dev = [&](thrust::device_vector<cuda_real_type>& d, Eigen::Ref<const RealVect> h) {
+        const int n = static_cast<int>(h.size());
+        std::vector<cuda_real_type> tmp(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) tmp[static_cast<size_t>(i)] = static_cast<cuda_real_type>(h(i));
+        upload_h2d(d, tmp.data(), n, cs);
+    };
+    to_dev(d_viol_cut_bus_low_kv, bus_low_kv);
+    to_dev(d_viol_cut_bus_high_kv, bus_high_kv);
+    to_dev(d_viol_cut_side1_ka, branch_side1_ka);
+    to_dev(d_viol_cut_side2_ka, branch_side2_ka);
+}
+
+// =============================================================================
 // set_violation_limits  (compute_limit_violations)
 // =============================================================================
 template <typename BatchSource>
@@ -2119,6 +2156,44 @@ void BatchPfDriver<BatchSource>::_oc_write_controls_device(outer::DeviceOuterHoo
 }
 
 template <typename BatchSource>
+void BatchPfDriver<BatchSource>::_oc_record_unrealistic(int slot, int row, const NrIterBuffers& buf)
+{
+    // lightsim2grid's find_unrealistic_voltages on the state the row was rejected in, which
+    // only the slot holds: the buses oc_unrealistic_kernel checks (a Vm unknown, nominal
+    // voltage above the check's threshold) not pinned PV in that solve, outside the band. A
+    // rare event (the row leaves for good), so a synchronous copy of one slot is fine.
+    const outer::Layout& Lo = outer_hook_->layout();
+    if (Lo.realistic_bus.empty()) return;
+    const int n_bus = base.n_bus;
+    std::vector<cudaComplexType> V(static_cast<size_t>(n_bus));
+    CHK_CUDA_BPF(cudaMemcpyAsync(V.data(), buf.d_V + static_cast<ptrdiff_t>(slot) * n_bus,
+                                 V.size() * sizeof(cudaComplexType), cudaMemcpyDeviceToHost, cs));
+    const size_t n_pin = Lo.pin_bus.size();
+    std::vector<unsigned char> pin(n_pin, 0);
+    if (n_pin > 0)
+        CHK_CUDA_BPF(cudaMemcpyAsync(pin.data(), thrust::raw_pointer_cast(d_oc_pin_.data()) + slot * n_pin,
+                                     n_pin * sizeof(unsigned char), cudaMemcpyDeviceToHost, cs));
+    cs.synchronize();
+    std::vector<outer::UnrealisticVoltage> out;
+    for (size_t c = 0; c < Lo.realistic_bus.size(); ++c) {
+        const int b = Lo.realistic_bus[c];
+        const auto it = std::lower_bound(Lo.pin_bus.begin(), Lo.pin_bus.end(), b);
+        if (it != Lo.pin_bus.end() && *it == b && pin[static_cast<size_t>(it - Lo.pin_bus.begin())])
+            continue;   // PV in that solve: not an unknown
+        const double vm = static_cast<double>(CudaFunHelper::my_cuCabs(V[static_cast<size_t>(b)]));
+        if (vm >= Lo.min_realistic_v && vm <= Lo.max_realistic_v) continue;
+        outer::UnrealisticVoltage u;
+        u.bus = b;
+        u.vm_pu = vm;
+        // a NaN magnitude fails both comparisons: reported against the lower bound
+        u.limit_pu = vm > Lo.max_realistic_v ? Lo.max_realistic_v : Lo.min_realistic_v;
+        u.vn_kv = c < Lo.realistic_vn_kv.size() ? Lo.realistic_vn_kv[c] : std::nan("");
+        out.push_back(u);
+    }
+    outer_hook_->set_unrealistic_voltages(row, std::move(out));
+}
+
+template <typename BatchSource>
 void BatchPfDriver<BatchSource>::_oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download)
 {
     const outer::Layout& Lo = outer_hook_->layout();
@@ -2418,6 +2493,13 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
             d_viol_scratch_real_.resize(3 * n_scratch);
             d_viol_scratch_key_.resize(n_scratch);
         }
+        ViolationCutoffs cutoffs;   // set_violation_increase_thresholds (empty: none)
+        if (!d_viol_cut_bus_low_kv.empty()) {
+            cutoffs.bus_low_kv      = thrust::raw_pointer_cast(d_viol_cut_bus_low_kv.data());
+            cutoffs.bus_high_kv     = thrust::raw_pointer_cast(d_viol_cut_bus_high_kv.data());
+            cutoffs.branch_side1_ka = thrust::raw_pointer_cast(d_viol_cut_side1_ka.data());
+            cutoffs.branch_side2_ka = thrust::raw_pointer_cast(d_viol_cut_side2_ka.data());
+        }
         // one block per slot (see violation_kernels.cuh)
         check_limit_violations_kernel<<<n_slots, VIOL_BLOCK, 0, cs>>>(
             thrust::raw_pointer_cast(d_V_batch.data()),
@@ -2437,6 +2519,7 @@ void BatchPfDriver<BatchSource>::_evict(const NrIterBuffers& buf, int n_slots, i
             thrust::raw_pointer_cast(d_base_current_ex_A.data()),
             thrust::raw_pointer_cast(d_branch_limit_a1_ka.data()),
             thrust::raw_pointer_cast(d_branch_limit_a2_ka.data()),
+            cutoffs,
             trip,
             n_bus, n_branches_, n_lines_,
             c_start, n_slots, violation_capacity_,
@@ -3129,6 +3212,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         if (keep_outer_adjoint_) _oa_alloc();
         hook->set_keep_adjoint(keep_outer_adjoint_);
         hook->begin(S, n_contingencies);
+        hook->reset_unrealistic_voltages(n_contingencies);
         t.t_oc_load += TimingEntry{0., ms_since(t_l0)};
     }
 
@@ -3391,6 +3475,10 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             t.t_oc_decide += TimingEntry{0., std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_g1).count()};
         }
+        if (hook != nullptr)
+            for (int s = 0; s < S; ++s)
+                if (h_evict()[s] >= 0 && leave_st[static_cast<size_t>(s)] == RowStatus::Unrealistic)
+                    _oc_record_unrealistic(s, _orig_row(h_evict()[s]), buf);
         for (int s = 0; s < S; ++s) {
             const int a = h_evict()[s];
             if (a < 0) continue;

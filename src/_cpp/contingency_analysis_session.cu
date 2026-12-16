@@ -861,6 +861,13 @@ void ContingencyAnalysisSession::run()
             _bus_array_with_spares(h_bus_vmax_kv_, /*from_parent=*/true, nan),
             h_branch_limit_a1_ka_, h_branch_limit_a2_ka_,
             violation_tol_, violation_rel_tol_, violation_capacity_, n_lines_);
+        // a spare bus is not a bus of the base case: no violation there to leave out
+        const double inf = std::numeric_limits<double>::infinity();
+        const bool cut = h_viol_cut_bus_low_kv_.size() > 0;
+        solver_->set_violation_cutoffs(
+            cut ? _bus_array_with_spares(h_viol_cut_bus_low_kv_, /*from_parent=*/false, inf) : RealVect(),
+            cut ? _bus_array_with_spares(h_viol_cut_bus_high_kv_, /*from_parent=*/false, -inf) : RealVect(),
+            h_viol_cut_side1_ka_, h_viol_cut_side2_ka_);
         t_limits_setup_ms = solver_->violation_setup_ms();
     }
 
@@ -1255,6 +1262,40 @@ void ContingencyAnalysisSession::set_limits(
     h_branch_limit_a2_ka_ = branch_limit_a2_ka;
     n_lines_ = n_lines;
     has_limits_ = true;
+    has_violations_result_ = false;
+}
+
+// =============================================================================
+// set_violation_cutoffs  (set_violation_increase_thresholds)
+// =============================================================================
+void ContingencyAnalysisSession::set_violation_cutoffs(
+    Eigen::Ref<const RealVect> bus_low_kv,
+    Eigen::Ref<const RealVect> bus_high_kv,
+    Eigen::Ref<const RealVect> branch_side1_ka,
+    Eigen::Ref<const RealVect> branch_side2_ka)
+{
+    const bool none = bus_low_kv.size() == 0 && bus_high_kv.size() == 0 &&
+                      branch_side1_ka.size() == 0 && branch_side2_ka.size() == 0;
+    if (!none) {
+        const int n_bus = base_state_->n_bus;
+        // with spare buses, cutoffs over the original buses are fine: a spare one is
+        // not a bus of the base case, so it has none (see run())
+        const bool bus_ok = bus_low_kv.size() == n_bus
+                            || (!spare_parents_.empty() && bus_low_kv.size() == n_orig_bus_);
+        if (!bus_ok || bus_high_kv.size() != bus_low_kv.size())
+            throw std::invalid_argument(
+                "ContingencyAnalysisSession::set_violation_cutoffs: bus_low_kv/bus_high_kv must have size n_bus");
+        const Eigen::Index n_bra = has_branch_data_ ? static_cast<Eigen::Index>(h_branch_from_.size())
+                                                    : branch_side1_ka.size();
+        if (branch_side1_ka.size() != n_bra || branch_side2_ka.size() != n_bra)
+            throw std::invalid_argument(
+                "ContingencyAnalysisSession::set_violation_cutoffs: branch_side1_ka/branch_side2_ka "
+                "must have size n_branches");
+    }
+    h_viol_cut_bus_low_kv_  = bus_low_kv;
+    h_viol_cut_bus_high_kv_ = bus_high_kv;
+    h_viol_cut_side1_ka_    = branch_side1_ka;
+    h_viol_cut_side2_ka_    = branch_side2_ka;
     has_violations_result_ = false;
 }
 

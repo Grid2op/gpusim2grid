@@ -195,6 +195,7 @@ struct ViolRowArgs {
     const cudaComplexType* bc_applied;   // the slot's own blocks, [n_bc * 4]
     cuda_real_type         up;           // 1 + rel_tol (HIGH_VOLTAGE / CURRENT)
     cuda_real_type         dn;           // 1 - rel_tol (LOW_VOLTAGE)
+    ViolationCutoffs       cut;          // violations already in "n" (all null: none left out)
 };
 
 // The CURRENT violations of branch l: bit s of the result set when side s+1
@@ -253,11 +254,15 @@ __device__ __noinline__ int eval_branch(const ViolRowArgs& a, int l, cuda_real_t
 
     // beyond the limit by more than rel_tol (violation_rel_tol, lightsim2grid's
     // OperationalCheck.hpp): a value ON its limit up to rounding is not reported
+    // ... and, for a side the base case already overloads, worse than there by the
+    // margin of set_violation_increase_thresholds (its cutoff, -inf elsewhere)
     int m = 0;
-    if (!isnan(lim1) && ka_or > lim1 * a.up) {
+    if (!isnan(lim1) && ka_or > lim1 * a.up &&
+        (a.cut.branch_side1_ka == nullptr || ka_or > a.cut.branch_side1_ka[l])) {
         value[0] = ka_or; limit[0] = lim1; sev[0] = SevRatio{}(ka_or, lim1); m |= 1;
     }
-    if (!isnan(lim2) && ka_ex > lim2 * a.up) {
+    if (!isnan(lim2) && ka_ex > lim2 * a.up &&
+        (a.cut.branch_side2_ka == nullptr || ka_ex > a.cut.branch_side2_ka[l])) {
         value[1] = ka_ex; limit[1] = lim2; sev[1] = SevRatio{}(ka_ex, lim2); m |= 2;
     }
     return m;
@@ -276,11 +281,15 @@ __device__ __noinline__ int eval_bus(const ViolRowArgs& a, int b, cuda_real_type
     // before this kernel launches) -- NaN comparisons below are false in
     // IEEE754, so masked buses are excluded for free.
     const cuda_real_type vm_kv = CudaFunHelper::my_cuCabs(a.V[b]) * a.vn_kv[b];
+    // a violation the base case already has: reported only past its cutoff
+    // (set_violation_increase_thresholds; +inf / -inf where "n" has none)
     if (!isnan(vmin) && vm_kv < vmin * a.dn) {
+        if (a.cut.bus_low_kv != nullptr && !(vm_kv < a.cut.bus_low_kv[b])) return -1;
         value[0] = vm_kv; limit[0] = vmin; sev[0] = SevRatio{}(vm_kv, vmin);
         return GRP_LOW_VOLTAGE;
     }
     if (!isnan(vmax) && vm_kv > vmax * a.up) {
+        if (a.cut.bus_high_kv != nullptr && !(vm_kv > a.cut.bus_high_kv[b])) return -1;
         value[0] = vm_kv; limit[0] = vmax; sev[0] = SevRatio{}(vm_kv, vmax);
         return GRP_HIGH_VOLTAGE;
     }
@@ -326,6 +335,7 @@ __global__ void __launch_bounds__(VIOL_BLOCK) check_limit_violations_kernel(
     const cuda_real_type*  __restrict__ d_base_current_ex_A,
     const cuda_real_type*  __restrict__ d_branch_limit_a1_ka,
     const cuda_real_type*  __restrict__ d_branch_limit_a2_ka,
+    ViolationCutoffs       cutoffs,
     TrippedBranchTable     trip_table,
     int n_bus, int n_branches, int n_lines,
     int c_start, int actual_batch, int K,
@@ -416,6 +426,7 @@ __global__ void __launch_bounds__(VIOL_BLOCK) check_limit_violations_kernel(
     a.bc_applied = d_bc_applied ? d_bc_applied + 4 * local_c * n_bc : nullptr;
     a.up = cuda_real_type(1) + rel_tol;
     a.dn = cuda_real_type(1) - rel_tol;
+    a.cut = cutoffs;
 
     using BlockScan = cub::BlockScan<int, VIOL_BLOCK>;
     __shared__ typename BlockScan::TempStorage s_scan;

@@ -27,6 +27,20 @@
 // threads per block of check_limit_violations_kernel (one block per row)
 constexpr int VIOL_BLOCK = 256;
 
+// set_violation_increase_thresholds (lightsim2grid PR #331): the value an element must
+// pass for a violation the base case ("n") already has to be reported again. One cutoff
+// per element, computed on the host from the "n" records and the thresholds
+// (gpusim2grid/contingency_analysis/_violation_increase.py): a HIGH_VOLTAGE / CURRENT is
+// reported when value > cutoff, a LOW_VOLTAGE when value < cutoff, and an element "n" does
+// not violate has -inf (+inf for LOW_VOLTAGE), so the comparison always holds. All null:
+// no filter, the kernel runs as without it.
+struct ViolationCutoffs {
+    const cuda_real_type* bus_low_kv      = nullptr;   // [n_bus]
+    const cuda_real_type* bus_high_kv     = nullptr;   // [n_bus]
+    const cuda_real_type* branch_side1_ka = nullptr;   // [n_branches]
+    const cuda_real_type* branch_side2_ka = nullptr;   // [n_branches]
+};
+
 // -----------------------------------------------------------------------------
 // check_limit_violations_kernel
 //
@@ -135,6 +149,9 @@ constexpr int VIOL_BLOCK = 256;
 // d_base_current_A : [n_branches] real, Amps-basis, origin side (kernel /1000 for kA)
 // d_base_current_ex_A : [n_branches] real, same, extremity side
 // d_branch_limit_a1_ka/a2_ka : [n_branches] real, kA, NaN = unconfigured
+// cutoffs          : what a violation the base case already has must pass to be
+//                    reported (ViolationCutoffs; all null = report every one). A
+//                    left-out violation is neither recorded nor counted.
 // trip_table       : tripped-branch lookup table (and the rows' own blocks),
 //                    indexed by GLOBAL active-slot id (c_start + local_c), or
 //                    all-nullptr when the batch source never trips branches
@@ -179,6 +196,7 @@ __global__ void check_limit_violations_kernel(
     const cuda_real_type*  __restrict__ d_base_current_ex_A,
     const cuda_real_type*  __restrict__ d_branch_limit_a1_ka,
     const cuda_real_type*  __restrict__ d_branch_limit_a2_ka,
+    ViolationCutoffs       cutoffs,
     TrippedBranchTable     trip_table,
     int n_bus, int n_branches, int n_lines,
     int c_start, int actual_batch, int K,

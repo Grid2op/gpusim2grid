@@ -1563,6 +1563,36 @@ void ScenarioSweepSession::set_limits(
 }
 
 // =============================================================================
+// set_violation_cutoffs  (set_violation_increase_thresholds)
+// =============================================================================
+void ScenarioSweepSession::set_violation_cutoffs(
+    Eigen::Ref<const RealVect> bus_low_kv,
+    Eigen::Ref<const RealVect> bus_high_kv,
+    Eigen::Ref<const RealVect> branch_side1_ka,
+    Eigen::Ref<const RealVect> branch_side2_ka)
+{
+    const bool none = bus_low_kv.size() == 0 && bus_high_kv.size() == 0 &&
+                      branch_side1_ka.size() == 0 && branch_side2_ka.size() == 0;
+    if (!none) {
+        const int n_bus = base_state_->n_bus;
+        if (bus_low_kv.size() != n_bus || bus_high_kv.size() != n_bus)
+            throw std::invalid_argument(
+                "ScenarioSweepSession::set_violation_cutoffs: bus_low_kv/bus_high_kv must have size n_bus");
+        const Eigen::Index n_bra = has_branch_data_ ? static_cast<Eigen::Index>(h_branch_from_.size())
+                                                    : branch_side1_ka.size();
+        if (branch_side1_ka.size() != n_bra || branch_side2_ka.size() != n_bra)
+            throw std::invalid_argument(
+                "ScenarioSweepSession::set_violation_cutoffs: branch_side1_ka/branch_side2_ka "
+                "must have size n_branches");
+    }
+    h_viol_cut_bus_low_kv_  = bus_low_kv;
+    h_viol_cut_bus_high_kv_ = bus_high_kv;
+    h_viol_cut_side1_ka_    = branch_side1_ka;
+    h_viol_cut_side2_ka_    = branch_side2_ka;
+    has_violations_result_ = false;
+}
+
+// =============================================================================
 // run
 // =============================================================================
 void ScenarioSweepSession::run()
@@ -2130,6 +2160,8 @@ void ScenarioSweepSession::run()
             h_bus_vmin_kv_, h_bus_vmax_kv_,
             h_branch_limit_a1_ka_, h_branch_limit_a2_ka_,
             violation_tol_, violation_rel_tol_, violation_capacity_, n_lines_);
+        solver_->set_violation_cutoffs(h_viol_cut_bus_low_kv_, h_viol_cut_bus_high_kv_,
+                                       h_viol_cut_side1_ka_, h_viol_cut_side2_ka_);
         t_limits_setup_ms = solver_->violation_setup_ms();
     } else {
         // The driver outlives the flag: a previous run's set_violation_limits

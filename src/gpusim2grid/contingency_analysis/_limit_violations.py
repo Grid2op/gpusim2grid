@@ -149,6 +149,17 @@ class LimitViolationType(IntEnum):
     #: A bus shunt sections regulate, off its target (BUS, kV).
     SHUNT_VOLTAGE_CONTROL = 20
     BATCH_UNSUPPORTED = 21
+    #: A row the outer loops rejected because its last state left the realistic voltage band
+    #: (lightsim2grid PR #314; ``RowStatus.UNREALISTIC``): one GRID record (value = limit =
+    #: nan), then one BUS record per bus outside the band -- element_id the solver bus, value
+    #: its voltage and limit the bound it crossed, kV. Category SOLVER.
+    UNREALISTIC_STATE = 22
+    #: A row one of whose outer loops failed (``RowStatus.OUTER_FAILED``; an
+    #: ``OUTER_UNSTABLE`` row is a DIVERGENCE, as lightsim2grid's). GRID, category SOLVER.
+    OUTER_LOOP_FAILED = 23
+    #: The linear solver failed (lightsim2grid's SingularMatrix, ...). Mirrored: gpusim2grid
+    #: never writes it. GRID, category SOLVER.
+    SOLVER_FAILED = 24
 
 
 class ViolationCategory(IntEnum):
@@ -163,7 +174,8 @@ class ViolationCategory(IntEnum):
         converged solution is NOT physically realizable, the control it assumes
         cannot happen. LOW_Q, HIGH_Q, HIGH_P (= HVDC_P_SATURATION), LOW_P,
         LOW_VOLTAGE_REMOTE_CONTROL, HIGH_VOLTAGE_REMOTE_CONTROL.
-    SOLVER : not a limit at all, what the solver did. NOT_SIMULATED, DIVERGENCE.
+    SOLVER : not a limit at all, what the solver did. NOT_SIMULATED, DIVERGENCE,
+        BATCH_UNSUPPORTED, UNREALISTIC_STATE, OUTER_LOOP_FAILED, SOLVER_FAILED.
     CONTROL : a control or automaton the solution did not apply: the state is
         reachable, just not the one an outer loop would settle in.
         LOW_VOLTAGE_AT_MIN_Q, HIGH_VOLTAGE_AT_MAX_Q, LOW_VOLTAGE_SVC_STANDBY,
@@ -430,6 +442,15 @@ class LimitViolationsEngineMixin:
         if not (0. <= value < 1.):
             raise ValueError(f"violation_rel_tol must be in [0, 1[ (got {value}).")
         self._s.violation_rel_tol = value
+
+    def set_violation_cutoffs(self, bus_low_kv, bus_high_kv, branch_side1_ka, branch_side2_ka):
+        """What a violation the base case already has must pass to be reported again (the
+        facades' ``set_violation_increase_thresholds``, see ``_violation_increase.py``): per
+        bus, LOW_VOLTAGE when ``|V|`` (kV) ``< bus_low_kv``, HIGH_VOLTAGE when ``> bus_high_kv``;
+        per branch side (lines-then-trafos), CURRENT when its kA ``> branch_side*_ka``. Four
+        empty arrays clear them. Takes effect on the next run()."""
+        f = lambda a: np.ascontiguousarray(a, dtype=float)
+        self._s.set_violation_cutoffs(f(bus_low_kv), f(bus_high_kv), f(branch_side1_ka), f(branch_side2_ka))
 
     @property
     def violation_capacity(self):

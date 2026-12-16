@@ -120,7 +120,19 @@ enum class LimitViolationType  : int {
     // deadband (BUS, kV).
     TRANSFORMER_VOLTAGE_DEADBAND = 19,
     // A bus that shunt sections regulate off its target (BUS, kV).
-    SHUNT_VOLTAGE_CONTROL = 20
+    SHUNT_VOLTAGE_CONTROL = 20,
+    // GRID, written by the Python session layer: what the batch could not run (a row
+    // get_batch_unsupported_reasons names)
+    BATCH_UNSUPPORTED = 21,
+    // A row the outer loops gave up on (lightsim2grid PR #314), GRID, written by the Python
+    // session layer from the row's status: its last state was outside the realistic voltage
+    // band (followed by one BUS record per bus outside it, value its voltage and limit the
+    // bound it crossed, kV; element_id the solver bus) ...
+    UNREALISTIC_STATE = 22,
+    // ... or a loop failed (an OUTER_UNSTABLE row is a DIVERGENCE, as lightsim2grid's).
+    OUTER_LOOP_FAILED = 23,
+    // The linear solver failed (lightsim2grid's SingularMatrix, ...): mirrored, never written.
+    SOLVER_FAILED = 24
 };
 
 // What KIND of statement a violation is -- a pure function of its type, so the
@@ -130,7 +142,8 @@ enum class LimitViolationType  : int {
 //                 converged solution is not physically realizable (LOW_Q,
 //                 HIGH_Q, HIGH_P / HVDC_P_SATURATION, LOW_P,
 //                 LOW_VOLTAGE_REMOTE_CONTROL, HIGH_VOLTAGE_REMOTE_CONTROL).
-//   SOLVER      : not a limit at all (NOT_SIMULATED, DIVERGENCE).
+//   SOLVER      : not a limit at all (NOT_SIMULATED, DIVERGENCE, BATCH_UNSUPPORTED,
+//                 UNREALISTIC_STATE, OUTER_LOOP_FAILED, SOLVER_FAILED).
 //   CONTROL     : a control or automaton the solution did not apply; the state is
 //                 reachable, just not the one the controls settle in
 //                 (LOW_VOLTAGE_AT_MIN_Q, HIGH_VOLTAGE_AT_MAX_Q,
@@ -163,7 +176,7 @@ inline ViolationCategory violation_category(LimitViolationType t) noexcept
         case LimitViolationType::TRANSFORMER_VOLTAGE_DEADBAND:
         case LimitViolationType::SHUNT_VOLTAGE_CONTROL:
             return ViolationCategory::CONTROL;
-        default:  // NOT_SIMULATED, DIVERGENCE
+        default:  // NOT_SIMULATED, DIVERGENCE, BATCH_UNSUPPORTED, UNREALISTIC_STATE, ...
             return ViolationCategory::SOLVER;
     }
 }

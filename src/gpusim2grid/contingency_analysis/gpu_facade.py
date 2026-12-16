@@ -36,6 +36,7 @@ from . import (
 from .._ls2g_utils import (
     extract_grid_arrays,
     extract_branch_data,
+    with_outer_trafo_admittances,
     grid_from_pandapower,
     _validate_precision,
 )
@@ -47,6 +48,7 @@ from ._strategies import (BranchY, ResultRows, RowBranch, RowMap, StrategyCondit
                           compile_action, gc_paused, plan_union,
                           strategy_row, topology_context)
 from ._violation_threshold import ViolationThresholdFacadeMixin
+from ._violation_increase import ViolationIncreaseFacadeMixin
 
 if TYPE_CHECKING:
     from ..actions import Action
@@ -134,7 +136,7 @@ def optimize_reference_slack(grid, contingency_branch_ids, *, Vinit=None,
 
 class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacadeMixin,
                              SchedulingFacadeMixin, LimitViolationsFacadeMixin,
-                             ViolationThresholdFacadeMixin):
+                             ViolationThresholdFacadeMixin, ViolationIncreaseFacadeMixin):
     """Batch N-k contingency analysis on the GPU, seeded from a CPU solve.
 
     By default (``use_bridge=None`` auto-detects the compiled lightsim2grid
@@ -915,6 +917,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         by its ``to_numpy()``).
         """
         self._push_effective_limits()
+        self._push_violation_cutoffs()
         self._flows_done = False
         self._results_stale = False
         if self._strategies:
@@ -1462,6 +1465,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         dst.violation_tol = src.violation_tol
         dst.violation_rel_tol = src.violation_rel_tol
         dst.violation_capacity = src.violation_capacity
+        sweep.set_violation_increase_thresholds(**self.get_violation_increase_thresholds())
         sweep.physical_violation_tol_mva = self.physical_violation_tol_mva
         sweep.physical_violation_tol_vm_pu = self.physical_violation_tol_vm_pu
         sweep.physical_violation_capacity = self.physical_violation_capacity
@@ -1741,8 +1745,9 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         from ._limit_violations import compute_violations_n
 
         grid = self._grid
-        bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka, n_lines = \
-            self._extract_limits_arrays()
+        # the limits the batch checks (set_limits' if given, else the grid's)
+        *limits, n_lines = self._configured_limits()
+        bus_vmin_kv, bus_vmax_kv, limit_a1_ka, limit_a2_ka = (np.asarray(a, dtype=float) for a in limits)
         if np.all(np.isnan(bus_vmin_kv)) and np.all(np.isnan(bus_vmax_kv)):
             bus_vmin_kv = bus_vmax_kv = None
         if np.all(np.isnan(limit_a1_ka)) and np.all(np.isnan(limit_a2_ka)):
@@ -1751,6 +1756,9 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin, SlackRedistributionFacad
         branch_args, _, _ = extract_branch_data(grid)
         branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva = branch_args
         V_n = grid.get_V_solver()
+        # a transformer the grid's outer loops moved: its current at the tap V was solved with
+        yff_eff, yft_eff, ytf_eff, ytt_eff = with_outer_trafo_admittances(
+            grid, n_lines, yff_eff, yft_eff, ytf_eff, ytt_eff)
 
         def compute_n(vmin: np.ndarray | None, vmax: np.ndarray | None,
                       a1: np.ndarray | None, a2: np.ndarray | None) -> list:
