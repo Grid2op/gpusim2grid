@@ -399,3 +399,30 @@ def test_nb_iter_per_round(ieee14_day):
         _same_as_own(mg, own, p, len(c))
     one = _own(grids[0], ctgs[0], nb_iter=NB_ITER, tol=TOL)
     assert (np.asarray(one.get_row_iterations()) != mg.get_row_iterations(0)).any(), "no effect"
+
+
+def test_flows(ieee14_day):
+    """Every grid's branch currents on the rows asked are its own analysis' compute_flows (to
+    rounding), over its own branches; a renamed line keeps its own column."""
+    grids = [s.grid for s in ieee14_day[:3]]
+    ctgs = [n1_contingencies(g) for g in grids]
+    mg = MultiGridContingencyAnalysisGPU(grids, keys=_rename_line(1, 0, "ONLY_IN_GRID_1"),
+                                         batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.add_contingencies_by_branch_id(ctgs)
+    mg.compute()
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        own = _own(grid, c, nb_iter=NB_ITER, tol=TOL)
+        own.compute_flows()
+        n_br = len(grid.get_lines()) + len(grid.get_trafos())
+        conv = np.flatnonzero(np.asarray(own.get_row_status()) == 0)
+        for side, (mine, theirs) in enumerate(zip(mg.get_flows(p, conv),
+                                                  (own.or_amps.to_numpy(), own.ex_amps.to_numpy()),
+                                                  strict=True)):
+            theirs = theirs.reshape(len(c), n_br)[conv]
+            assert mine.shape == theirs.shape
+            ok = np.isfinite(mine)
+            assert ok.any()
+            assert_allclose(mine[ok], theirs[ok], rtol=parity_tol("state"), atol=0,
+                            err_msg=f"grid {p} side {side + 1}")
+    or1, ex1 = mg.get_flows(1, [2])
+    assert or1.shape == ex1.shape == (1, len(grids[1].get_lines()) + len(grids[1].get_trafos()))
