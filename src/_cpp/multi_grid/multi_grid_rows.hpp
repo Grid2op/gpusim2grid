@@ -38,10 +38,14 @@ namespace multi_grid {
 
 // One snapshot's graph and branches, in its own solver numbering.
 struct SnapshotGraph {
-    Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor> Ybus;   // the grid's own Ybus
+    // the grid's own Ybus; with spare buses (its strategies' bus moves) its union pattern: the
+    // spare buses after the n_graph solver buses, the moves' entries as explicit zeros
+    Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor> Ybus;
+    int             n_graph = -1;                                 // the grid's solver buses (-1: all)
+    bool            union_pattern = false;                        // Ybus has explicit zeros (moves)
     Eigen::VectorXi branch_from, branch_to;                       // lines then trafos; -1: open end
     CplxVect        yff_eff, yft_eff, ytf_eff, ytt_eff;
-    RealVect        bus_vn_kv;                                    // own solver buses
+    RealVect        bus_vn_kv;                                    // own buses (spares too)
     double          sn_mva = 1.;
     RealVect        bus_vmin_kv, bus_vmax_kv;                     // limits (NaN: none), own solver buses
     RealVect        limit_a1_ka, limit_a2_ka;                     // per branch (NaN: none)
@@ -59,11 +63,23 @@ struct SnapshotGraph {
 struct SnapshotRowLists {
     std::vector<std::vector<int>> branches, side1, side2, shunts, loads, gens;
     std::vector<std::vector<std::tuple<int, int, double, double>>> triplets;
-    // the branches whose admittance the row changes (own id, y11 y12 y21 y22 in pu): their block
-    // for the current check, as ContingencyAnalysisSession::set_row_branch_blocks (same ends)
+    // the branches whose admittance or ends the row changes (own id, y11 y12 y21 y22 in pu, from,
+    // to: own buses, -1 an open end, -2 the grid's own ends): their block for the current check, as
+    // ContingencyAnalysisSession::set_row_branch_blocks
     using Block = std::tuple<int, std::complex<double>, std::complex<double>, std::complex<double>,
-                             std::complex<double>>;
+                             std::complex<double>, int, int>;
     std::vector<std::vector<Block>> blocks;
+    // bus moves (the grid's spare buses, SnapshotGraph::n_graph + k): per row the solver buses its
+    // moves leave with no element (always masked; a spare bus it does not use is masked by itself),
+    // the injections it moves ((bus, dS pu), added to its Sbus), the PV buses its moved generators
+    // release (PQ on that row), the buses they hold PV ((bus, |V| pu)) and where each moved
+    // generator now is ((generator, bus): the outer loops). The generator moves need the outer
+    // loops (their ledger reserves the buses they switch).
+    std::vector<std::vector<int>> empty_buses;
+    std::vector<std::vector<std::pair<int, std::complex<double>>>> sbus;
+    std::vector<std::vector<int>> pv_release;
+    std::vector<std::vector<std::pair<int, double>>> pv_set;
+    std::vector<std::vector<std::pair<int, int>>> gen_bus;
     // a reason per row the caller already knows it cannot run ("" when it can; empty: none)
     std::vector<std::string> reasons;
     std::size_t size() const { return branches.size(); }
@@ -74,6 +90,7 @@ struct SnapshotRows {
     std::vector<Contingency> rows;                                            // union numbering
     std::vector<std::vector<std::pair<int, std::complex<double>>>> sbus;      // union buses, sorted, one per bus
     std::vector<std::vector<int>> pv_to_pq;                                   // own buses a row releases (PQ)
+    std::vector<std::vector<std::pair<int, int>>> gen_bus;                    // its moved generators (own)
     std::vector<std::string> reason;                                          // why a row cannot run ("" when it can)
 };
 

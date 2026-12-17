@@ -8,14 +8,34 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeAlias
 
 from .. import _gpusim2grid as _cpp
 
 if TYPE_CHECKING:
     from ..contingency_analysis._strategies import BranchY, CtgElements, Triplet
 
-__all__ = ["GridRows", "branch_rows", "element_rows"]
+__all__ = ["GRID_ENDS", "GridRows", "RowBlock", "RowMoves", "branch_rows", "element_rows"]
+
+#: a branch end a row keeps where the grid has it (RowBlock)
+GRID_ENDS = -2
+#: a branch's block on a row: its admittance and its (from, to) own buses (-1: an open end,
+#: GRID_ENDS: the grid's own ends)
+RowBlock: TypeAlias = "tuple[BranchY, int, int]"
+
+
+@dataclasses.dataclass(frozen=True)
+class RowMoves:
+    """A strategy row's bus moves (``strategy_row``'s), in its grid's own numbering (the spare
+    buses after the solver buses): the solver buses it leaves with no element, the injections it
+    moves ``(bus, dS pu)``, the PV buses its moved generators release, the buses they hold PV
+    ``(bus, |V| pu)`` and where each moved generator now is ``(generator, bus)``."""
+
+    empty_buses: list[int]
+    sbus: list[tuple[int, complex]]
+    pv_release: list[int]
+    pv_set: list[tuple[int, float]]
+    gen_bus: list[tuple[int, int]]
 
 #: the element kinds of a row past its branches, by their index in ``CtgElements``
 _KINDS = ((1, "shunts"), (2, "loads"), (3, "gens"), (4, "side1"), (5, "side2"))
@@ -76,13 +96,14 @@ def branch_rows(branch_ids: Sequence[Sequence[Sequence[int]]]) -> list[_cpp.Mult
 
 def element_rows(rows: GridRows | Sequence[CtgElements],
                  triplets: Mapping[int, Sequence[Triplet]] | None = None,
-                 blocks: Mapping[int, Mapping[int, BranchY]] | None = None,
-                 reasons: Mapping[int, str] | None = None) -> _cpp.MultiGridRowLists:
+                 blocks: Mapping[int, Mapping[int, RowBlock]] | None = None,
+                 reasons: Mapping[int, str] | None = None,
+                 moves: Mapping[int, RowMoves] | None = None) -> _cpp.MultiGridRowLists:
     """One grid's rows: what each takes out (``GridRows``, or the ten element lists of
     ``add_contingencies`` / ``strategy_row`` per row), and for the rows that have them (by row) its
-    Ybus value changes, the new admittance of the branches it changes (``strategy_row``'s
-    ``branch_y``) and why it cannot run. Static generators, storage units, SVCs and hvdc lines are
-    not supported in a multi-grid batch yet (ValueError)."""
+    Ybus value changes, the block of the branches whose admittance or ends it changes, why it
+    cannot run and its bus moves. Static generators, storage units, SVCs and hvdc lines are not
+    supported in a multi-grid batch yet (ValueError)."""
     g = rows if isinstance(rows, GridRows) else GridRows.of(rows)
     for k, name in _UNSUPPORTED:
         if any(g.more.get(k, ())):
@@ -98,8 +119,16 @@ def element_rows(rows: GridRows | Sequence[CtgElements],
         lists.triplets = [[(int(i), int(j), float(re), float(im)) for i, j, re, im in triplets.get(r, ())]
                           for r in range(n)]
     if blocks and any(blocks.values()):
-        lists.blocks = [[(int(b), complex(y[0]), complex(y[1]), complex(y[2]), complex(y[3]))
-                         for b, y in sorted(blocks.get(r, {}).items())] for r in range(n)]
+        lists.blocks = [[(int(b), complex(y[0]), complex(y[1]), complex(y[2]), complex(y[3]), int(f), int(t))
+                         for b, (y, f, t) in sorted(blocks.get(r, {}).items())] for r in range(n)]
     if reasons and any(reasons.values()):
         lists.reasons = [reasons.get(r, "") for r in range(n)]
+    if moves:
+        none = RowMoves([], [], [], [], [])
+        at = [moves.get(r, none) for r in range(n)]
+        lists.empty_buses = [[int(b) for b in m.empty_buses] for m in at]
+        lists.sbus = [[(int(b), complex(ds)) for b, ds in m.sbus] for m in at]
+        lists.pv_release = [[int(b) for b in m.pv_release] for m in at]
+        lists.pv_set = [[(int(b), float(v)) for b, v in m.pv_set] for m in at]
+        lists.gen_bus = [[(int(g), int(b)) for g, b in m.gen_bus] for m in at]
     return lists

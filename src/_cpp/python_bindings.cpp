@@ -3705,9 +3705,20 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readwrite("gens", &multi_grid::SnapshotRowLists::gens)
         .def_readwrite("triplets", &multi_grid::SnapshotRowLists::triplets)
         .def_readwrite("blocks", &multi_grid::SnapshotRowLists::blocks,
-                       "per row, (own branch id, y11, y12, y21, y22) of the branches whose admittance it changes")
+                       "per row, (own branch id, y11, y12, y21, y22, from, to) of the branches whose admittance "
+                       "or ends it changes (own buses, -1 an open end, -2 the grid's ends)")
         .def_readwrite("reasons", &multi_grid::SnapshotRowLists::reasons,
-                       "per row, why it cannot run ('' when it can): not simulated, the reason in row_reasons");
+                       "per row, why it cannot run ('' when it can): not simulated, the reason in row_reasons")
+        .def_readwrite("empty_buses", &multi_grid::SnapshotRowLists::empty_buses,
+                       "bus moves: per row, the solver buses it leaves with no element (always masked)")
+        .def_readwrite("sbus", &multi_grid::SnapshotRowLists::sbus,
+                       "bus moves: per row, (bus, dS pu) of the injections it moves (own buses, spares too)")
+        .def_readwrite("pv_release", &multi_grid::SnapshotRowLists::pv_release,
+                       "bus moves: per row, the PV buses its moved generators release (outer loops)")
+        .def_readwrite("pv_set", &multi_grid::SnapshotRowLists::pv_set,
+                       "bus moves: per row, (bus, |V| pu) its moved generators hold PV (outer loops)")
+        .def_readwrite("gen_bus", &multi_grid::SnapshotRowLists::gen_bus,
+                       "bus moves: per row, (generator, bus) of every generator it moves (outer loops)");
     pybind11::class_<multi_grid::MultiGridContingencySession,
                      std::shared_ptr<multi_grid::MultiGridContingencySession>>(
         m, "_MultiGridContingencySession",
@@ -3729,6 +3740,10 @@ PYBIND11_MODULE(_gpusim2grid, m)
                  return out;
              }, "Last streamed run: per row, whether it was released (a contingency row: always).")
         .def("run", &multi_grid::MultiGridContingencySession::run, pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("copy_options_from",
+             [](multi_grid::MultiGridContingencySession& s, const multi_grid::MultiGridContingencySession& o) {
+                 s.opt = o.opt;
+             }, pybind11::arg("other"), "every option of `other` (a session rebuilt on new spare buses)")
         .def_property_readonly("n_snapshots", &multi_grid::MultiGridContingencySession::n_snapshots)
         .def_property_readonly("n_bus", &multi_grid::MultiGridContingencySession::n_bus)
         .def_property_readonly("dim_J", &multi_grid::MultiGridContingencySession::dim_J)
@@ -3826,7 +3841,8 @@ PYBIND11_MODULE(_gpusim2grid, m)
            const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, int batch_size, int nb_iter,
            double tol, BatchScheduling scheduling, int nb_iter_per_round, bool handle_disconnected_grid,
            LinearSolver linear_solver, int ir_n_steps, bool init_from_n_powerflow, int max_iter_base, double tol_base,
-           int device, bool outer_loops, const std::string& outer_loops_backend) {
+           int device, bool outer_loops, const std::string& outer_loops_backend,
+           const std::vector<std::tuple<std::vector<int>, std::vector<std::pair<int, int>>, std::vector<int>>>& spares) {
             if (outer_loops && outer_loops_backend != "device")
                 throw std::invalid_argument("a multi-grid batch runs the outer loops on the device only "
                                             "(outer_loops_backend='device'), not '" + outer_loops_backend + "'");
@@ -3838,7 +3854,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
             o.nb_iter_per_round = nb_iter_per_round; o.handle_disconnected_grid = handle_disconnected_grid;
             o.linear_solver = linear_solver; o.ir_n_steps = ir_n_steps; o.init_from_n_powerflow = init_from_n_powerflow;
             o.max_iter_base = max_iter_base; o.tol_base = tol_base; o.device = device;
-            return multi_grid::make_multi_grid_session(grids, solver_to_union, branch_to_union, n_union_bus, o);
+            std::vector<multi_grid::SpareBuses> sp;
+            for (const auto& [parents, entries, grid_bus] : spares) sp.push_back({parents, entries, grid_bus});
+            return multi_grid::make_multi_grid_session(grids, solver_to_union, branch_to_union, n_union_bus, o, sp);
         },
         pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("branch_to_union"),
         pybind11::arg("n_union_bus"), pybind11::arg("batch_size") = 2048, pybind11::arg("nb_iter") = 30,
@@ -3847,7 +3865,10 @@ PYBIND11_MODULE(_gpusim2grid, m)
         pybind11::arg("linear_solver") = LinearSolver::Cudss, pybind11::arg("ir_n_steps") = 0,
         pybind11::arg("init_from_n_powerflow") = true, pybind11::arg("max_iter_base") = 30,
         pybind11::arg("tol_base") = 1e-8, pybind11::arg("device") = -1, pybind11::arg("outer_loops") = false,
-        pybind11::arg("outer_loops_backend") = "device");
+        pybind11::arg("outer_loops_backend") = "device",
+        pybind11::arg("spares") = std::vector<std::tuple<std::vector<int>, std::vector<std::pair<int, int>>, std::vector<int>>>(),
+        "spares[p] (empty: none): grid p's spare buses (bus moves) as (parents, entries, grid_bus), appended "
+        "after its solver buses (solver_to_union[p] maps them too)");
 
     m.def("_multi_grid_base_sessions",
         [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,

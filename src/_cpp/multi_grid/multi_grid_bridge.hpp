@@ -34,17 +34,21 @@ namespace multi_grid {
 
 
 // outer: the grids are outer-loop grids (NROuter_*, extract_outer_inputs, resume_from_n);
-// otherwise their ledger is extract_ledger_data(grid, presolved_v, tol).
+// otherwise their ledger is extract_ledger_data(grid, presolved_v, tol). spares[p] (empty: none):
+// grid p's spare buses, appended after its solver buses (solver_to_union[p] then maps them too).
 MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>& grids,
                                           const std::vector<std::vector<int>>& solver_to_union,
                                           int n_union_bus, bool outer, bool resume_from_n,
-                                          bool presolved_v, double tol);
+                                          bool presolved_v, double tol,
+                                          const std::vector<SpareBuses>& spares = {});
 
-// The contingency analyses of the solved `grids` in one batch (step 3, v1: no outer loops):
-// solver_to_union / branch_to_union per grid (GridUnion's), the union bus count.
+// The contingency analyses of the solved `grids` in one batch: solver_to_union / branch_to_union per
+// grid (GridUnion's), the union bus count, each grid's spare buses (its strategies' bus moves; empty:
+// none).
 std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
     const std::vector<const ls2g::LSGrid*>& grids, const std::vector<std::vector<int>>& solver_to_union,
-    const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, const MultiGridOptions& options);
+    const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, const MultiGridOptions& options,
+    const std::vector<SpareBuses>& spares = {});
 
 }  // namespace multi_grid
 

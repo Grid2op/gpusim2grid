@@ -16,7 +16,8 @@ Change Log
   and branch flows per grid; ``NROuterDist_*`` grids (the slack shared inside each inner Newton); element
   contingencies and remedial actions (``set_actions`` / ``add_strategies``) per grid, with ``strategy_condition``
   and ``strategy_warm_start`` (with the outer loops, a strategy resumes its contingency's loops);
-  ``violation_threshold``, ``get_max_loading`` (reduced on the device), ``ResultRows``, ``get_strategy_ran``.
+  ``violation_threshold``, ``get_max_loading`` (reduced on the device), ``ResultRows``, ``get_strategy_ran``;
+  strategies moving elements to another bus (each grid's spare buses keyed into the union).
 - [FIXED] ``import gpusim2grid`` failed on ``libcudss.so.1`` (RHEL's linker) unless the core library was loaded first:
   ``_gpusim2grid.so`` gets the rpath to PyPI's CUDA libraries too.
 - [FIXED] ``examples/n1_screen.py`` set the read-only ``violation_threshold`` (now a constructor argument there), and

@@ -785,8 +785,14 @@ AcPfNrState::AcPfNrState(
         // n_spare_buses): no element in the base case, an all-zero Ybus row -- both their P
         // and their Q rows identity-pinned in the base solve (F 0 there: the base residual
         // is unchanged). The batch rows mask them per row (Contingency::empty_buses).
-        const int n_spare = ledger != nullptr ? ledger->n_spare_buses : 0;
-        for (int bus = n_bus - n_spare; bus < n_bus; ++bus) {
+        std::vector<int> spares;
+        if (ledger != nullptr) {
+            spares = ledger->spare_buses;   // by id (a grid's on a multi-grid union), else the last ones
+            if (spares.empty())
+                for (int bus = n_bus - ledger->n_spare_buses; bus < n_bus; ++bus) spares.push_back(bus);
+        }
+        for (int bus : spares) {
+            if (bus < 0 || bus >= n_bus) throw std::invalid_argument("AcPfNrState: a spare bus out of range");
             if (h_p_row_of_bus[bus] >= 0 && h_p_diag_pos[bus] >= 0) {
                 h_pin_slot.push_back(0);
                 h_pin_row.push_back(h_p_row_of_bus[bus]);

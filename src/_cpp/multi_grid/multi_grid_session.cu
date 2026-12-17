@@ -263,6 +263,7 @@ void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& 
     std::vector<Contingency> rows;
     std::vector<int> snap;
     std::vector<std::vector<int>> opened, loads, gens, pv_to_pq, vc_tripped;
+    std::vector<std::vector<std::pair<int, int>>> gen_bus;
     std::vector<std::vector<std::pair<int, std::complex<double>>>> sbus;
     std::vector<std::string> reason;
     for (std::size_t p = 0; p < graphs_.size(); ++p) {
@@ -286,6 +287,7 @@ void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& 
             rows.push_back(std::move(b.rows[r]));
         }
         for (auto& v : b.pv_to_pq) pv_to_pq.push_back(std::move(v));
+        for (auto& v : b.gen_bus) gen_bus.push_back(std::move(v));
         for (auto& v : b.sbus) sbus.push_back(std::move(v));
         for (auto& v : b.reason) reason.push_back(std::move(v));
     }
@@ -297,6 +299,7 @@ void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& 
     row_loads_ = std::move(loads);
     row_gens_ = std::move(gens);
     row_pv_to_pq_ = std::move(pv_to_pq);
+    row_gen_bus_ = std::move(gen_bus);
     row_vc_tripped_ = std::move(vc_tripped);
     row_sbus_ = std::move(sbus);
     row_reason_ = std::move(reason);
@@ -434,18 +437,26 @@ BatchTimings MultiGridContingencySession::run()
             // ... the generators and loads it takes out, the buses that leaves PQ
             const size_t n_gen = static_cast<size_t>(graphs_[p].gen.n_gen);
             const size_t n_load = static_cast<size_t>(graphs_[p].trip.n_load);
-            bool any_gen = false, any_load = false;
+            bool any_gen = false, any_load = false, any_pq = false, any_move = false;
             for (size_t r = 0; r < n; ++r) {
                 any_gen = any_gen || !row_gens_[r0 + r].empty();
                 any_load = any_load || !row_loads_[r0 + r].empty();
+                any_pq = any_pq || !row_pv_to_pq_[r0 + r].empty();
+                any_move = any_move || !row_gen_bus_[r0 + r].empty();
             }
             if (any_gen) {
                 ov.gen_off.assign(n * n_gen, 0);
-                ov.pq_buses.resize(n);
-                for (size_t r = 0; r < n; ++r) {
+                for (size_t r = 0; r < n; ++r)
                     for (int gid : row_gens_[r0 + r]) ov.gen_off[r * n_gen + static_cast<size_t>(gid)] = 1;
-                    ov.pq_buses[r] = row_pv_to_pq_[r0 + r];
-                }
+            }
+            if (any_gen || any_pq) {
+                ov.pq_buses.resize(n);
+                for (size_t r = 0; r < n; ++r) ov.pq_buses[r] = row_pv_to_pq_[r0 + r];
+            }
+            // ... and the generators its bus moves place on another bus
+            if (any_move) {
+                ov.gen_bus.resize(n);
+                for (size_t r = 0; r < n; ++r) ov.gen_bus[r] = row_gen_bus_[r0 + r];
             }
             if (any_load) {
                 ov.load_off.assign(n * n_load, 0);

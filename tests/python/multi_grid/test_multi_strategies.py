@@ -1,4 +1,4 @@
-"""Remedial actions in a multi-grid batch (docs/dev_notes/multi_network_plan.md, remedial steps 1-2):
+"""Remedial actions in a multi-grid batch (docs/dev_notes/multi_network_plan.md, remedial steps 1-5):
 each grid's actions and strategies, its rows its contingencies then its strategies. Every row must
 be its own grid's ContingencyAnalysisGPU row with the same actions, strategies, condition and warm
 start: status, Newton iterations, voltages to rounding, limit violations, and the currents of a
@@ -7,6 +7,7 @@ transformer whose tap a strategy changes.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -18,6 +19,7 @@ from gpusim2grid._typing import LSGrid
 from gpusim2grid.actions import Action
 from gpusim2grid.contingency_analysis._limit_violations import LimitViolation
 from gpusim2grid.contingency_analysis._strategies import ResultRows, StrategyCondition
+from gpusim2grid.multi_grid import GridUnion
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.multi_grid import rotated
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
@@ -75,6 +77,32 @@ def _strategies(n_ctg: int, n_act: int) -> list[tuple[int, list[int]]]:
     return out + [(0, [1, 3]), (n_ctg - 1, [4, 5])]
 
 
+def _move_actions(grid: LSGrid, with_gen: bool) -> list[Action]:
+    """Bus moves onto the second bus of a substation: VL4's load and the end of L2-4-1 there (the
+    bus_split snapshot's own split: nothing moves in that one, a spare bus in the others), the ends
+    of T4-9-1 and L4-5-1 there (onto a bus the bus_split snapshot has); with the outer loops a
+    generator, B6-G, with the end of L6-12-1 (its former bus released, the new one held PV)."""
+    n_sub = grid.get_n_sub()
+    subs = [str(x) for x in grid.get_substation_names()]
+    lines = [str(x) for x in grid.get_line_names()]
+    trafos = [str(x) for x in grid.get_trafo_names()]
+    vl4, vl6 = subs.index("VL4"), subs.index("VL6")
+    load4 = next(int(el.id) for el in grid.get_loads() if el.bus_id % n_sub == vl4)
+    out = [
+        Action(load_bus={load4: vl4 + n_sub}, line_bus2={lines.index("L2-4-1"): vl4 + n_sub}),
+        Action(trafo_bus1={trafos.index("T4-9-1"): vl4 + n_sub},
+               line_bus1={lines.index("L4-5-1"): vl4 + n_sub}),
+    ]
+    if with_gen:
+        gen6 = next(int(el.id) for el in grid.get_generators() if el.bus_id % n_sub == vl6)
+        out.append(Action(gen_bus={gen6: vl6 + n_sub}, line_bus1={lines.index("L6-12-1"): vl6 + n_sub}))
+    return out
+
+
+def _move_strategies(n_ctg: int, n_act: int) -> list[tuple[int, list[int]]]:
+    return [(c, [a]) for c in range(n_ctg) for a in range(n_act)] + [(0, [0, 1])]
+
+
 def _own(grid: LSGrid, ctgs: list[Ctg], actions: list[Action], strategies: list[tuple[int, list[int]]],
          outer: bool, **kw: Any) -> ContingencyAnalysisGPU:
     if outer:
@@ -94,7 +122,9 @@ def _own(grid: LSGrid, ctgs: list[Ctg], actions: list[Action], strategies: list[
     return ca
 
 
-def _multi(grids: list[LSGrid], outer: bool, **kw: Any) -> tuple[MultiGridContingencyAnalysisGPU, list[Any]]:
+def _multi(grids: list[LSGrid], outer: bool, actions_of: Callable[[LSGrid, bool], list[Action]] = _actions,
+           strategies_of: Callable[[int, int], list[tuple[int, list[int]]]] = _strategies,
+           **kw: Any) -> tuple[MultiGridContingencyAnalysisGPU, list[Any]]:
     if outer:
         kw |= {"outer_loops": True, "nb_iter": MAX_IT, "tol": TOL_MVA / grids[0].get_sn_mva(),
                "max_iter_base": MAX_IT, "tol_base": max(TOL_MVA / grids[0].get_sn_mva(), 1e-8)}
@@ -102,8 +132,8 @@ def _multi(grids: list[LSGrid], outer: bool, **kw: Any) -> tuple[MultiGridContin
         kw |= {"nb_iter": NB_ITER, "tol": TOL}
     mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, **kw)
     ctgs = [_contingencies(g) for g in grids]
-    actions = [_actions(g, outer) for g in grids]
-    strategies = [_strategies(len(c), len(a)) for c, a in zip(ctgs, actions, strict=True)]
+    actions = [actions_of(g, outer) for g in grids]
+    strategies = [strategies_of(len(c), len(a)) for c, a in zip(ctgs, actions, strict=True)]
     mg.add_contingencies(ctgs)
     mg.set_actions(actions)
     mg.add_strategies(strategies)
@@ -272,3 +302,65 @@ def test_strategy_rows_with_distributed_slack_inner_newton(ieee14_dist_day, solv
     assert not any(mg.get_batch_unsupported_reasons())
     _, acted = _same_rows(mg, grids, inputs, True, solver_atol, up_to_an_angle=True, **kw)
     assert acted > 0, "the loops never acted on a strategy: nothing compared"
+
+
+def _spare_counts(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], subs: list[str]) -> None:
+    """A grid's spare buses are the second buses of ``subs`` it does not have connected (the
+    bus_split snapshot has VL4's), and a spare bus is the union bus of that key: the union only
+    grows by the keys no grid has."""
+    new_keys: set[tuple[str, int]] = set()
+    for p, grid in enumerate(grids):
+        n_sub = grid.get_n_sub()
+        names = [str(x) for x in grid.get_substation_names()]
+        to_solver = np.asarray(grid.id_me_to_ac_solver())
+        spare = [names.index(s) + n_sub for s in subs if to_solver[names.index(s) + n_sub] < 0]
+        assert mg.n_spare_buses(p) == len(spare), f"grid {p}"
+        assert sorted(mg.batch_bus_ids(p)[-len(spare):].tolist() if spare else []) == sorted(spare)
+        new_keys |= {(s, 1) for s in subs}
+    present = set(GridUnion.build(grids).bus_keys)
+    assert mg.union.n_bus == len(present) + len(new_keys - present)
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["from_n", "warm"])
+def test_bus_moves_are_their_own_grids(ieee14_day_2bb, solver_atol, warm):
+    """Strategies moving elements to another bus of their substation (remedial step 5): each grid's
+    spare buses join the union, a bus one snapshot splits off and another has being one union bus;
+    every row is its grid's own analysis' -- results, violations, max loading, the currents of the
+    moved branches."""
+    grids = [with_current_limits(s.grid, 1.05) for s in ieee14_day_2bb]
+    kw = {"compute_limit_violations": True, "violation_capacity": 64, "strategy_warm_start": warm}
+    mg, inputs = _multi(grids, outer=False, actions_of=_move_actions, strategies_of=_move_strategies, **kw)
+    assert not any(mg.get_batch_unsupported_reasons())
+    _spare_counts(mg, grids, ["VL4"])
+    for p in range(len(grids)):
+        ids = mg.batch_bus_ids(p)
+        assert ids.shape == (mg.get_V(p).shape[1],)
+    n_recs, _ = _same_rows(mg, grids, inputs, False, solver_atol, **kw)
+    assert n_recs > 0
+
+
+def test_generator_move_needs_the_outer_loops(ieee14_day_2bb):
+    grids = [s.grid for s in ieee14_day_2bb[:2]]
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.add_contingencies_by_branch_id([[[_lines(g)[0]]] for g in grids])
+    mg.set_actions([_move_actions(g, with_gen=True) for g in grids])
+    mg.add_strategies([[(0, [0]), (0, [2])] for _ in grids])
+    mg.compute()
+    for p in range(len(grids)):
+        reasons = mg.get_batch_unsupported_reasons(p)
+        assert reasons[:2] == ["", ""] and "outer loops" in reasons[2]
+        assert_array_equal(mg.get_row_status(p), [0, 0, 3])
+
+
+# own LU: cuDSS is not run-to-run reproducible on a multi-grid batch (test_multi_outer.py)
+@needs_outer_loops
+@pytest.mark.parametrize("warm", [False, True], ids=["from_n", "warm"])
+def test_bus_moves_with_outer_loops(ieee14_outer_day_2bb, solver_atol, warm):
+    """Outer-loop grids: the same moves and a generator moved with a line end -- its new bus held PV
+    by the loops, its former one released."""
+    grids = [s.grid for s in ieee14_outer_day_2bb]
+    kw = {"strategy_warm_start": warm, "linear_solver": "own_lu"}
+    mg, inputs = _multi(grids, outer=True, actions_of=_move_actions, strategies_of=_move_strategies, **kw)
+    assert not any(mg.get_batch_unsupported_reasons())
+    _spare_counts(mg, grids, ["VL4", "VL6"])
+    _same_rows(mg, grids, inputs, True, solver_atol, **kw)
