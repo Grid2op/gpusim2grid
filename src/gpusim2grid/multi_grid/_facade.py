@@ -72,7 +72,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     Remedial actions: :meth:`set_actions` and :meth:`add_strategies`, one list per grid; grid
     ``p``'s rows are its contingencies, then its strategies (``strategy_condition``,
     ``strategy_warm_start``). Not yet: bus moves (a NOT_SIMULATED row,
-    :meth:`get_batch_unsupported_reasons`), the warm start with the outer loops.
+    :meth:`get_batch_unsupported_reasons`).
 
     The schedule is the continuous one, with ``handle_disconnected_grid`` (an island is masked,
     its V NaN): what the batch is tested with. Known limitations: § 4 of
@@ -107,10 +107,10 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         loops), ``outer_loops_backend='device'`` only.
     :param strategy_condition, strategy_warm_start: as :class:`~gpusim2grid.ContingencyAnalysisGPU`'s:
         a contingency's strategies run when the condition holds as it finishes (``ANY_VIOLATION``
-        needs ``compute_limit_violations``), each from the contingency's converged voltages
-        (``strategy_warm_start``, default; the buses the contingency masked, and a contingency
-        that did not converge: its grid's N state) or from its grid's N state (False). With
-        ``outer_loops``, the warm start is not supported yet: pass ``strategy_warm_start=False``.
+        needs ``compute_limit_violations``), each from the contingency's converged state
+        (``strategy_warm_start``, default: its voltages and, with ``outer_loops``, where its loops
+        ended; the buses the contingency masked, and a contingency that did not converge or whose
+        loops did not end stable: its grid's N state) or from its grid's N state (False).
         Construction time.
     :param device: the CUDA device (-1: the current one).
     """
@@ -426,10 +426,6 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         simulated, its reason in :meth:`get_batch_unsupported_reasons`."""
         if len(strategies) != self.n_grids:
             raise ValueError(f"one strategy list per grid: {self.n_grids} grids, {len(strategies)} lists")
-        if self._outer_loops and self._strategy_warm_start and any(strategies):
-            raise NotImplementedError("a strategy warm-started from its contingency with the outer loops "
-                                      "(its contingency's loops resumed) is not supported in a multi-grid "
-                                      "batch yet: pass strategy_warm_start=False")
         if self._ctg is None:
             raise RuntimeError("add the contingencies before the strategies")
         new: list[list[Strategy]] = []

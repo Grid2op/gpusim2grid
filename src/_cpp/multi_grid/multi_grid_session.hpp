@@ -101,8 +101,9 @@ public:
     // Streamed strategies (as ContingencyAnalysisSession::set_streaming): per row, the row of its
     // contingency (-1: a contingency row; the same grid's); the contingency rows run first and each
     // releases its strategies when it finishes, if `condition` holds (0 TRUE, 1 ANY_VIOLATION: the
-    // limit checks on), each strategy then starting from its contingency's converged voltages when
-    // `warm` (else from its grid's N state). set_rows() clears it; clear_streaming() too.
+    // limit checks on), each strategy then starting from its contingency's converged state when
+    // `warm` (its voltages and, with the outer loops, where its loops ended; else from its grid's N
+    // state). set_rows() clears it; clear_streaming() too.
     void set_streaming(const std::vector<int>& parent_of_row, int condition, bool warm);
     void clear_streaming();
     // last streamed run: per row, whether it was released (a contingency row: always)

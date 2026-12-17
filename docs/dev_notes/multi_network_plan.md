@@ -289,8 +289,12 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   slot list, which waited for the round's Newton kernels (`residual` 486 ms lower by as much).
   The driver now hands it its host list (`DeviceOuterHook::write_controls`' `h_slots`):
   14 ms, `residual` 1.93 s, compute unchanged (13.1 s).
-- **Refused in v1**: the host backend, BranchControl / ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients,
-  strategy resume points.
+- **Refused in v1**: the host backend, BranchControl / ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients.
+- **Strategy resume points** (remedial step 3): `MultiGridOuterHook::set_row_resume` splits the
+  batch's points by snapshot, each model keeping and resuming its own rows (a point is a row of
+  the same grid); `export_points` already passed each model its own rows. On IEEE 14 the warm
+  start changes 117 of 325 strategy rows (dist series: 224), 10 % (19 %) fewer Newton iterations;
+  pinned in `test_multi_strategies.py` against each grid's own analysis.
 - Pinned in `tests/python/multi_grid/test_multi_outer.py`: every row = its grid's own
   `ContingencyAnalysisGPU(outer_loops=True, outer_loops_backend="device")` row (status, Newton
   iterations, the loops' status / outer and Newton counts, V on converged rows), on IEEE 14
@@ -311,7 +315,7 @@ contingencies by name and the limit violations the night after; `NROuterDist_*` 
 | grids with different unrealistic-voltage bands (loaded with other OLF parameters) | the hook | the band per snapshot in `oc_unrealistic_kernel` |
 | several slack participants per grid, none common to every grid (plain Newton) | `extract_multi_grid_inputs` | dummy rows so each grid keeps its own reference (proposed, also removes the reference move below) |
 | outer-loop and plain grids mixed; distributed and single slack mixed | `merge_ledgers` | probably never needed: one day shares one algorithm |
-| gradients (`keep_final_jacobian`), rows resumed from other rows' points (strategies, actions), per-row targets | the hook | the adjoint store by snapshot; the strategy points by snapshot |
+| gradients (`keep_final_jacobian`), per-row targets | the hook | the adjoint store by snapshot |
 | physical checks, `redistribute_slack`, `direct_base_case_factors`, array (tuple) mode, `keep_outer_trace` | not exposed | on demand |
 | branch flows on the device | `get_flows(p, rows)` computes the rows asked on the host from their V (rows x union branches for every row: ~40 GB for a full day's N-1) | a device kernel over the rows asked, if the host cost shows |
 | limit violations: the operational `violation_threshold` scaling, records on BATCH_UNSUPPORTED rows | not exposed | as `ContingencyAnalysisGPU` (`ViolationThresholdFacadeMixin`) |
@@ -319,7 +323,6 @@ contingencies by name and the limit violations the night after; `NROuterDist_*` 
 | `calibrate_tail_cudss` | refused (`NotImplementedError`) | measure on one grid's `ContingencyAnalysisGPU` (the union system is that size) |
 | rows taking out static generators, storage units, SVCs, HVDC lines | `element_rows` (ValueError) | their `MoreTrips` per snapshot, as the loads / generators (2026-12-17: branches at one or both ends, shunts, loads, generators are rows of the session, `set_rows`) |
 | a generator trip without the outer loops | the row (NOT_SIMULATED, `row_reasons`) | the buses it releases reserved per grid on the union ledger (`add_switchable_vm_buses` on each grid's, merged) and per-row slack weights per snapshot |
-| a strategy warm-started from its contingency with `outer_loops` (its contingency's loops resumed) | NotImplementedError at `add_strategies`: `strategy_warm_start=False` there | remedial step 3: per-snapshot resume points in `MultiGridOuterHook` (`keep_row_points` / `set_row_resume` per grid model) |
 | strategies moving elements to other buses (spare buses) | the row (NOT_SIMULATED, "bus moves need the union pattern") | remedial step 5: each grid's spare buses merged into the union |
 | `get_max_loading`, `violation_threshold`, `ResultRows`, `get_strategy_ran` | not exposed | remedial step 4 |
 | reruns with the outer loops build a new driver (one ANALYSIS per `compute()`; without them, same settings and rows reuse it) | the session | as `ContingencyAnalysisSession`, which goes cold there too: the outer hook's repeated runs on one driver, tested |

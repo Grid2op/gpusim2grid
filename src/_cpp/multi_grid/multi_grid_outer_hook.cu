@@ -378,14 +378,33 @@ void MultiGridOuterHook::set_row_overrides(outer::RowOverrides)
 
 void MultiGridOuterHook::keep_row_points(bool keep)
 {
-    if (keep) refuse("rows resumed from other rows' points (strategies) are not supported yet");
-    for (auto& m : models_) m->keep_row_points(false);
+    for (auto& m : models_) m->keep_row_points(keep);
 }
 
+// the batch's rows resuming from other rows' points (a strategy from its contingency's): each
+// snapshot's model gets its own rows, in its own numbering (a point is a row of the same snapshot)
 void MultiGridOuterHook::set_row_resume(std::vector<int> point_of_row)
 {
-    if (!point_of_row.empty()) refuse("rows resumed from other rows' points (strategies) are not supported yet");
-    for (auto& m : models_) m->set_row_resume({});
+    if (point_of_row.empty()) {
+        for (auto& m : models_) m->set_row_resume({});
+        return;
+    }
+    if (row0_.empty() || point_of_row.size() != static_cast<std::size_t>(n_rows_))
+        refuse("set_row_resume: set_rows() first, one entry per row of the batch");
+    for (std::size_t p = 0; p < models_.size(); ++p) {
+        const int r0 = row0_[p], n = row0_[p + 1] - r0;
+        std::vector<int> own(static_cast<std::size_t>(n), -1);
+        for (int r = 0; r < n; ++r) {
+            const int k = point_of_row[static_cast<std::size_t>(r0 + r)];
+            if (k < 0) continue;
+            const auto [q, kl] = local(k);
+            if (q != static_cast<int>(p))
+                refuse("set_row_resume: row " + std::to_string(r0 + r) + " resumes from row " + std::to_string(k)
+                       + ", of another snapshot");
+            own[static_cast<std::size_t>(r)] = kl;
+        }
+        models_[p]->set_row_resume(std::move(own));
+    }
 }
 
 void MultiGridOuterHook::set_diagnostics(const DiagnosticsConfig& diag)
