@@ -164,6 +164,16 @@ class LimitViolationType(IntEnum):
     #: A bus shunt sections regulate, off its target (BUS, kV).
     SHUNT_VOLTAGE_CONTROL = 20
     BATCH_UNSUPPORTED = 21
+    #: The outer loops rejected the converged state on its voltages (lightsim2grid
+    #: 1.3.2, OpenLoadFlow's UNREALISTIC_STATE): one GRID entry (value / limit NaN),
+    #: then one BUS entry per bus outside the realistic band -- element_id its
+    #: solver bus, value its voltage and limit the bound it crossed, kV. SOLVER.
+    UNREALISTIC_STATE = 22
+    #: An outer loop declared the solve failed (GRID). SOLVER.
+    OUTER_LOOP_FAILED = 23
+    #: The linear solver failed (GRID). Mirrors lightsim2grid; gpusim2grid never
+    #: reports it. SOLVER.
+    SOLVER_FAILED = 24
 
 
 class ViolationCategory(IntEnum):
@@ -178,7 +188,8 @@ class ViolationCategory(IntEnum):
         converged solution is NOT physically realizable, the control it assumes
         cannot happen. LOW_Q, HIGH_Q, HIGH_P (= HVDC_P_SATURATION), LOW_P,
         LOW_VOLTAGE_REMOTE_CONTROL, HIGH_VOLTAGE_REMOTE_CONTROL.
-    SOLVER : not a limit at all, what the solver did. NOT_SIMULATED, DIVERGENCE.
+    SOLVER : not a limit at all, what the solver did. NOT_SIMULATED, DIVERGENCE,
+        BATCH_UNSUPPORTED, UNREALISTIC_STATE, OUTER_LOOP_FAILED, SOLVER_FAILED.
     CONTROL : a control or automaton the solution did not apply: the state is
         reachable, just not the one an outer loop would settle in.
         LOW_VOLTAGE_AT_MIN_Q, HIGH_VOLTAGE_AT_MAX_Q, LOW_VOLTAGE_SVC_STANDBY,

@@ -9,7 +9,8 @@ In a module of their own: a test module never imports another test module.
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING, TypedDict, cast
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 import numpy as np
 
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
     from gpusim2grid._gpusim2grid import OuterRowResult
     from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
+    from gpusim2grid.contingency_analysis import LimitViolation
 
     OuterFacade = ContingencyAnalysisGPU | ScenarioSweepGPU | InjectionSweepGPU
     LsBatch = ScenarioSweepCPP | ContingencyAnalysisCPP | InjectionSweepCPP
@@ -41,6 +43,20 @@ CONVERGED, MAX_ITER, DIVERGED, NOT_SIMULATED = 0, 1, 2, 3
 
 
 OUTER_FAILED, OUTER_UNSTABLE, UNREALISTIC = 4, 5, 6
+
+
+
+class _Ls2gName(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+class _Ls2gViolation(Protocol):
+    """What these checks read of lightsim2grid's LimitViolation (untyped binding)."""
+    element_id: int
+    violation_type: _Ls2gName
+    value: float
+    limit: float
 
 
 def _case14(q_limit: float = 15., distributed: bool = True) -> LSGrid:
@@ -127,3 +143,31 @@ def _tvc() -> tuple[LSGrid, int]:
     assert grid.ac_pf(np.full(grid.total_bus(), 1. + 0j), MAX_IT, 1e-10).size > 0
     t = next(i for i, tr in enumerate(grid.get_trafos()) if tr.name == "T4-9-1")
     return grid, t
+
+
+def assert_outer_failure_records(
+    grid: LSGrid, ls_row: Sequence[object], gpu_row: Sequence[LimitViolation], vm_atol: float
+) -> None:
+    """A row the outer loops rejected reports what lightsim2grid's batch reports (1.3.2):
+    the same GRID entry (OUTER_LOOP_FAILED, UNREALISTIC_STATE or DIVERGENCE; value = limit =
+    NaN), then for an unrealistic state one BUS UNREALISTIC_STATE entry per rejected bus, in
+    the same order -- lightsim2grid's element_id the grid bus, ours the solver bus -- its
+    voltage and the bound it crossed in kV (compared in pu, to ``vm_atol``)."""
+    from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
+
+    assert len(gpu_row) == len(ls_row), (gpu_row, ls_row)
+    first = cast("_Ls2gViolation", ls_row[0])
+    assert gpu_row[0].element_type == ViolationElementType.GRID
+    assert gpu_row[0].violation_type.name == first.violation_type.name, (gpu_row[0], first.violation_type)
+    assert np.isnan(gpu_row[0].value) and np.isnan(gpu_row[0].limit)
+    to_grid = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
+    vn = np.asarray(grid.get_bus_vn_kv(), dtype=float)
+    for ours, raw in zip(gpu_row[1:], ls_row[1:], strict=True):
+        theirs = cast("_Ls2gViolation", raw)
+        assert ours.element_type == ViolationElementType.BUS
+        assert ours.violation_type == LimitViolationType.UNREALISTIC_STATE
+        assert theirs.violation_type.name == "UNREALISTIC_STATE"
+        bus = int(to_grid[ours.element_id])
+        assert bus == int(theirs.element_id), (ours, theirs.element_id)
+        np.testing.assert_allclose(ours.value / vn[bus], float(theirs.value) / vn[bus], rtol=0, atol=vm_atol)
+        np.testing.assert_allclose(ours.limit / vn[bus], float(theirs.limit) / vn[bus], rtol=0, atol=vm_atol)
