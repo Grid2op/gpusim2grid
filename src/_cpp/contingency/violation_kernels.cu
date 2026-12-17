@@ -197,24 +197,19 @@ struct ViolRowArgs {
     cuda_real_type         dn;           // 1 - rel_tol (LOW_VOLTAGE)
 };
 
-// The CURRENT violations of branch l: bit s of the result set when side s+1
-// violates, its value / limit / severity in value[s] / limit[s] / sev[s].
-// noinline, as eval_bus: every pass of the kernel evaluates an element through
-// this one function, so the passes agree on each severity to the last bit
-// (inlined at several call sites, the compiler could contract the complex
-// products into FMAs differently).
-__device__ __noinline__ int eval_branch(const ViolRowArgs& a, int l, cuda_real_type* value,
-                                        cuda_real_type* limit, cuda_real_type* sev)
+// The row's entry for branch l: -2 its shared block, -1 tripped (no current), k >= 0 the row's
+// own block k.
+__device__ __forceinline__ int branch_entry(const ViolRowArgs& a, int l)
 {
-    int own = -2;   // -2: the shared block, -1: tripped, k >= 0: the row's own block k
     for (int ti = 0; ti < a.t_count; ++ti)
-        if (a.trip[ti] == l) { own = a.trip_own != nullptr ? a.trip_own[ti] : -1; break; }
-    if (own == -1) return 0;   // Ybus was patched but yff_eff/yft_eff/ytf_eff/ytt_eff weren't -- would report a phantom current
+        if (a.trip[ti] == l) return a.trip_own != nullptr ? a.trip_own[ti] : -1;
+    return -2;
+}
 
-    const cuda_real_type lim1 = a.lim1[l];
-    const cuda_real_type lim2 = a.lim2[l];
-    if (isnan(lim1) && isnan(lim2)) return 0;   // no limit configured for this branch
-
+// The terminal currents of branch l (not tripped: `own` from branch_entry) in kA.
+__device__ __forceinline__ void branch_currents_ka(const ViolRowArgs& a, int l, int own,
+                                                   cuda_real_type& ka_or, cuda_real_type& ka_ex)
+{
     // branch_from/branch_to are in AC-solver bus numbering (see
     // concat_busids_to_solver, ls2g_bridge.cpp): a side that lightsim2grid
     // Kron-reduced away (isolated / half-open line, keep_half_open_lines)
@@ -248,8 +243,28 @@ __device__ __noinline__ int eval_branch(const ViolRowArgs& a, int l, cuda_real_t
         CudaFunHelper::my_cuCmul(ytf, Vi), CudaFunHelper::my_cuCmul(ytt, Vj))
         : CudaFunHelper::my_make_cuComplex(0., 0.);
     // *0.001: gpusim2grid's d_base_current_A is Amps-based; limits are kA.
-    const cuda_real_type ka_or = CudaFunHelper::my_cuCabs(I_or) * base_or * cuda_real_type(0.001);
-    const cuda_real_type ka_ex = CudaFunHelper::my_cuCabs(I_ex) * base_ex * cuda_real_type(0.001);
+    ka_or = CudaFunHelper::my_cuCabs(I_or) * base_or * cuda_real_type(0.001);
+    ka_ex = CudaFunHelper::my_cuCabs(I_ex) * base_ex * cuda_real_type(0.001);
+}
+
+// The CURRENT violations of branch l: bit s of the result set when side s+1
+// violates, its value / limit / severity in value[s] / limit[s] / sev[s].
+// noinline, as eval_bus: every pass of the kernel evaluates an element through
+// this one function, so the passes agree on each severity to the last bit
+// (inlined at several call sites, the compiler could contract the complex
+// products into FMAs differently).
+__device__ __noinline__ int eval_branch(const ViolRowArgs& a, int l, cuda_real_type* value,
+                                        cuda_real_type* limit, cuda_real_type* sev)
+{
+    const int own = branch_entry(a, l);
+    if (own == -1) return 0;   // Ybus was patched but yff_eff/yft_eff/ytf_eff/ytt_eff weren't -- would report a phantom current
+
+    const cuda_real_type lim1 = a.lim1[l];
+    const cuda_real_type lim2 = a.lim2[l];
+    if (isnan(lim1) && isnan(lim2)) return 0;   // no limit configured for this branch
+
+    cuda_real_type ka_or, ka_ex;
+    branch_currents_ka(a, l, own, ka_or, ka_ex);
 
     // beyond the limit by more than rel_tol (violation_rel_tol, lightsim2grid's
     // OperationalCheck.hpp): a value ON its limit up to rounding is not reported
@@ -1234,4 +1249,88 @@ __global__ void check_gen_p_violations_kernel(
 
     d_out_count[out_c]     = topk.finish();
     d_out_truncated[out_c] = topk.truncated ? 1 : 0;
+}
+
+
+// -----------------------------------------------------------------------------
+// max_loading_rows_kernel (see the header)
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(VIOL_BLOCK) max_loading_rows_kernel(
+    const cudaComplexType* __restrict__ d_V_results,
+    const int*             __restrict__ d_active_to_orig,
+    const int*             __restrict__ d_snap_of_active,
+    int n_active,
+    const int*             __restrict__ d_branch_from,
+    const int*             __restrict__ d_branch_to,
+    const cudaComplexType* __restrict__ d_yff_eff,
+    const cudaComplexType* __restrict__ d_yft_eff,
+    const cudaComplexType* __restrict__ d_ytf_eff,
+    const cudaComplexType* __restrict__ d_ytt_eff,
+    const cuda_real_type*  __restrict__ d_base_current_A,
+    const cuda_real_type*  __restrict__ d_base_current_ex_A,
+    const double*          __restrict__ d_lim1_ka,
+    const double*          __restrict__ d_lim2_ka,
+    const int*             __restrict__ d_branch_id,
+    TrippedBranchTable     trip_table,
+    int n_bus, int n_branches,
+    long long snap_branch_stride,
+          double*          __restrict__ d_rho,
+          int*             __restrict__ d_branch)
+{
+    const int act = blockIdx.x;
+    if (act >= n_active) return;
+    const int orig = d_active_to_orig ? d_active_to_orig[act] : act;
+    const int snap = d_snap_of_active ? d_snap_of_active[act] : 0;
+    const ptrdiff_t ol = static_cast<ptrdiff_t>(snap) * snap_branch_stride;
+    const int t_start = trip_table.d_start ? trip_table.d_start[act] : 0;
+    ViolRowArgs a{};
+    a.V = d_V_results + static_cast<ptrdiff_t>(orig) * n_bus;
+    a.from = d_branch_from + ol; a.to = d_branch_to + ol;
+    a.yff = d_yff_eff + ol; a.yft = d_yft_eff + ol; a.ytf = d_ytf_eff + ol; a.ytt = d_ytt_eff + ol;
+    a.base_A = d_base_current_A + ol; a.base_ex_A = d_base_current_ex_A + ol;
+    a.trip = trip_table.d_branch_flat ? trip_table.d_branch_flat + t_start : nullptr;
+    a.t_count = trip_table.d_count ? trip_table.d_count[act] : 0;
+    a.trip_own = trip_table.d_own ? trip_table.d_own + t_start : nullptr;
+    a.own_y = trip_table.d_own_y;
+    a.own_ft = trip_table.d_own_ft;
+    a.own_base = trip_table.d_own_base;
+    const double* lim1 = d_lim1_ka + ol;
+    const double* lim2 = d_lim2_ka + ol;
+    const int* id = d_branch_id ? d_branch_id + ol : nullptr;
+
+    double best = -1.;
+    int best_id = -1;
+    for (int l = threadIdx.x; l < n_branches; l += blockDim.x) {
+        const double l1 = lim1[l], l2 = lim2[l];
+        if (!(l1 > 0.) && !(l2 > 0.)) continue;   // no limit (NaN, <= 0): ignored
+        const int own = branch_entry(a, l);
+        if (own == -1) continue;                   // opened: no current
+        cuda_real_type ka_or, ka_ex;
+        branch_currents_ka(a, l, own, ka_or, ka_ex);
+        double v = -1.;
+        if (l1 > 0.) v = fmax(v, static_cast<double>(ka_or) / l1);
+        if (l2 > 0.) v = fmax(v, static_cast<double>(ka_ex) / l2);
+        const int b = id ? id[l] : l;
+        if (b >= 0 && (v > best || (v == best && (best_id < 0 || b < best_id)))) { best = v; best_id = b; }
+    }
+    __shared__ double s_v[VIOL_BLOCK];
+    __shared__ int s_b[VIOL_BLOCK];
+    s_v[threadIdx.x] = best;
+    s_b[threadIdx.x] = best_id;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const double ov = s_v[threadIdx.x + stride];
+            const int ob = s_b[threadIdx.x + stride];
+            if (ob >= 0 && (ov > s_v[threadIdx.x] || (ov == s_v[threadIdx.x] && (s_b[threadIdx.x] < 0 || ob < s_b[threadIdx.x])))) {
+                s_v[threadIdx.x] = ov;
+                s_b[threadIdx.x] = ob;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        d_rho[orig] = s_b[0] >= 0 ? s_v[0] : nan("");
+        d_branch[orig] = s_b[0];
+    }
 }

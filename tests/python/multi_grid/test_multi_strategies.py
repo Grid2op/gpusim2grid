@@ -17,7 +17,7 @@ from gpusim2grid import ContingencyAnalysisGPU, MultiGridContingencyAnalysisGPU,
 from gpusim2grid._typing import LSGrid
 from gpusim2grid.actions import Action
 from gpusim2grid.contingency_analysis._limit_violations import LimitViolation
-from gpusim2grid.contingency_analysis._strategies import StrategyCondition
+from gpusim2grid.contingency_analysis._strategies import ResultRows, StrategyCondition
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.multi_grid import rotated
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
@@ -111,6 +111,11 @@ def _multi(grids: list[LSGrid], outer: bool, **kw: Any) -> tuple[MultiGridContin
     return mg, [ctgs, actions, strategies]
 
 
+def _text(rows: list[list[LimitViolation]]) -> list[list[str]]:
+    """The records as text: a GRID record's NaN value / limit compare equal."""
+    return [[repr(v) for v in row] for row in rows]
+
+
 def _key(v: LimitViolation) -> tuple[int, int, int, int]:
     return (int(v.element_type), v.element_id, v.side, int(v.violation_type))
 
@@ -153,8 +158,26 @@ def _same_rows(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], inputs:
                 for k, x in ka.items():
                     if np.isfinite(x.value):
                         assert_allclose(x.value, kb[k].value, rtol=0, atol=solver_atol * 1e3)
+                        assert x.limit == pytest.approx(kb[k].limit), f"grid {p} row {r}: configured limit"
                 n_recs += len(a)
             assert not mg.get_violations_truncated(p).any()
+            # ResultRows: the contingencies' and the strategies' records, in row order
+            n_ctg = len(ctgs[p])
+            mine_all = _text(mg.get_violations(p))
+            assert _text(mg.get_violations(p, ResultRows.CONTINGENCIES)) == mine_all[:n_ctg]
+            assert _text(mg.get_violations(p, "STRATEGIES")) == mine_all[n_ctg:]
+            assert_array_equal(mg.get_V(p, ResultRows.STRATEGIES), v[n_ctg:])
+            # the strategies that ran, the most loaded branch of every row
+            assert_array_equal(mg.get_strategy_ran(p), own.get_strategy_ran(), err_msg=f"grid {p}")
+            rho, branch = mg.get_max_loading(p)
+            rho_own, branch_own = own.get_max_loading()
+            assert_array_equal(np.isnan(rho), np.isnan(rho_own), err_msg=f"grid {p}: rows with a loading")
+            ok = np.isfinite(rho_own)
+            assert ok.any()
+            assert_allclose(rho[ok], rho_own[ok], rtol=parity_tol("state"), atol=0, err_msg=f"grid {p}")
+            assert_array_equal(branch, branch_own, err_msg=f"grid {p}")
+            rho_s, _ = mg.get_max_loading(p, ResultRows.STRATEGIES)
+            assert_array_equal(rho_s, rho[n_ctg:])
             counts, own_counts = mg.get_violation_counts(p), own.get_violation_counts()
             for k in ("low_voltage", "high_voltage", "current"):
                 assert_array_equal(counts[k], own_counts[k], err_msg=f"grid {p} {k}")
@@ -177,19 +200,21 @@ def _same_rows(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], inputs:
 
 @pytest.mark.parametrize("warm", [False, True], ids=["from_n", "warm"])
 @pytest.mark.parametrize("condition", [StrategyCondition.TRUE, StrategyCondition.ANY_VIOLATION])
-def test_strategy_rows_are_their_own_grids(ieee14_day, solver_atol, warm, condition):
+@pytest.mark.parametrize("threshold", [1.0, 0.9])
+def test_strategy_rows_are_their_own_grids(ieee14_day, solver_atol, warm, condition, threshold):
     """Each strategy from its grid's N state or its contingency's (warm), all of them or only those
-    of a contingency violating a limit: every row is its grid's own analysis'."""
+    of a contingency violating a limit (at violation_threshold): every row is its grid's own
+    analysis' -- results, violations (the configured limits in the records), max loading."""
     grids = [with_current_limits(s.grid, 1.05) for s in ieee14_day]
     # every record kept (40 branch ends at most): with both sides of a branch limited at the same
     # factor of their base current, two records tie at the cut-off and rounding would pick one
-    kw = {"compute_limit_violations": True, "violation_capacity": 64,
+    kw = {"compute_limit_violations": True, "violation_capacity": 64, "violation_threshold": threshold,
           "strategy_warm_start": warm, "strategy_condition": condition}
     mg, inputs = _multi(grids, outer=False, **kw)
     assert not any(mg.get_batch_unsupported_reasons())
     n_recs, _ = _same_rows(mg, grids, inputs, False, solver_atol, **kw)
     assert n_recs > 0, "no violation on these grids: nothing compared"
-    if condition is StrategyCondition.ANY_VIOLATION:
+    if condition is StrategyCondition.ANY_VIOLATION and threshold == 1.0:
         # some contingencies violate nothing: their strategies are not run (NOT_SIMULATED)
         status = np.concatenate([mg.get_row_status(p)[len(inputs[0][p]):] for p in range(len(grids))])
         assert (status == 3).any() and (status == 0).any()

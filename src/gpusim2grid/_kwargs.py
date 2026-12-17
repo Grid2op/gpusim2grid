@@ -177,6 +177,7 @@ class MultiGridContingencyAnalysisKwargs(TypedDict, total=False):
     violation_tol: float
     violation_rel_tol: float
     violation_capacity: IntLike
+    violation_threshold: float
     max_iter_base: IntLike
     tol_base: float
     outer_loops: bool

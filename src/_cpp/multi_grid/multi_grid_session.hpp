@@ -75,6 +75,10 @@ struct MultiGridOptions {
     double          violation_tol = 1e-6;      // a row whose residual is above: DIVERGENCE
     double          violation_rel_tol = 1e-9;
     int             violation_capacity = 16;
+    // lightsim2grid's violation_threshold, ]0, 1]: every limit checked moves towards a healthy
+    // anchor, t * limit + (1 - t) * anchor (0 for currents, the bus nominal voltage clamped into
+    // [vmin, vmax] for voltages); the records keep the configured limit
+    double          violation_threshold = 1.0;
     int             device = -1;
     bool            outer_loops = false;       // every grid's outer loops, on the device (step 4)
 };
@@ -134,6 +138,11 @@ public:
         RealVect        value, limit;
     };
     Violations get_violations() const;
+    // Per row of the last run, the highest |I| / limit over the branches and their two sides (the
+    // grids' own current limits, not the threshold's; none: ignored) and the branch reaching it (its
+    // grid's own id, lines then trafos), reduced on the device: NaN / -1 for a row not solved or
+    // without a limited branch.
+    std::pair<RealVect, std::vector<int>> compute_max_loading();
 
     int n_snapshots() const { return static_cast<int>(graphs_.size()); }
     int n_bus() const { return n_union_bus_; }
@@ -160,6 +169,8 @@ public:
     int driver_build_counter() const { return driver_build_counter_; }
 
 private:
+    void _branch_tables();
+    void _upload_branch_tables();
     void _setup_violations();
     BatchTimings _solve();
     BatchDriverConfig _current_config() const;
@@ -192,6 +203,13 @@ private:
     std::vector<std::vector<int>>                row_vc_tripped_;        // per row, own ledger controllers
     std::vector<std::vector<std::pair<int, std::complex<double>>>> row_sbus_;   // per row, union buses
     std::vector<std::string>                     row_reason_;
+    // every grid's branches and limits on the union [P x n_ub] / [P x n_union_bus] (built once,
+    // _branch_tables): ends, admittances, nominal voltages, configured limits, own branch ids
+    int                                          n_ub_ = 0;
+    Eigen::VectorXi                              br_from_, br_to_, br_id_;
+    CplxVect                                     br_y_[4];
+    RealVect                                     bus_vn_, bus_vmin_, bus_vmax_, br_lim1_, br_lim2_;
+    double                                       viol_threshold_ = 1.0;   // the last run's
     // set_streaming: per row its contingency's row (empty: no streaming), the condition, the warm
     // start, per contingency row its strategies' V group (after the P N states); the last run's
     // released rows

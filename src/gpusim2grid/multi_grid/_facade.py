@@ -9,7 +9,7 @@ from __future__ import annotations
 import itertools
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
 import numpy as np
 
@@ -21,8 +21,9 @@ from ..contingency_analysis._scheduling import (
     SchedulingEngineMixin,
     resolve_scheduling,
 )
-from ..contingency_analysis._strategies import StrategyCondition
-from ._rows import element_rows
+from ..contingency_analysis._strategies import ResultRows, StrategyCondition
+from ..contingency_analysis._violation_threshold import check_threshold
+from ._rows import GridRows, element_rows
 from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 
 if TYPE_CHECKING:
@@ -30,16 +31,20 @@ if TYPE_CHECKING:
     from .._gpusim2grid import _MultiGridContingencySession as _Session
     from .._ls2g_utils import BranchDataArgs
     from .._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
-    from .._typing import ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
+    from .._typing import BoolArray, ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
     from ..actions import Action
     from ..contingency_analysis._scheduling import LinearSolverArg, SchedulingArg
     from ..contingency_analysis._strategies import (
         BranchY,
         CompiledAction,
         CtgElements,
+        ResultRowsLike,
         Strategy,
         StrategyConditionLike,
     )
+
+    #: the rows a per-grid query covers: :class:`ResultRows`, indices in the grid's list, None (all)
+    RowsArg: TypeAlias = ResultRowsLike | Sequence[IntLike] | IntArray | None
     from ..contingency_analysis.gpu_facade import ContingencyIds
     from ..enums import OuterLoopsBackendLike, SchedulingName
 
@@ -100,8 +105,12 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     :param compute_limit_violations: check every row against its grid's own limits (bus voltages,
         branch currents, lightsim2grid's), on the device: :meth:`get_violations`. Mutable, as
         ``violation_tol`` (a row whose residual is above: DIVERGENCE), ``violation_rel_tol`` (the
-        relative margin past a limit) and ``violation_capacity`` (the most severe records kept per
-        row and type), with :class:`~gpusim2grid.ContingencyAnalysisGPU`'s defaults.
+        relative margin past a limit), ``violation_capacity`` (the most severe records kept per
+        row and type) and ``violation_threshold`` (lightsim2grid's, ``]0, 1]``: every limit checked
+        moves towards a healthy anchor, ``t * limit + (1 - t) * anchor`` -- 0 for currents, the bus
+        nominal voltage clamped into ``[vmin, vmax]`` for voltages --, the records keeping the
+        configured limit; ``strategy_condition='ANY_VIOLATION'`` sees it too), with
+        :class:`~gpusim2grid.ContingencyAnalysisGPU`'s defaults.
     :param max_iter_base, tol_base: the grids' N-state solve / check.
     :param outer_loops: run every grid's outer loops on its rows (lightsim2grid's ``NROuter_*``
         loops), ``outer_loops_backend='device'`` only.
@@ -123,6 +132,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                  cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
                  compute_limit_violations: bool = False, violation_tol: float = 1e-6,
                  violation_rel_tol: float = 1e-9, violation_capacity: IntLike = 16,
+                 violation_threshold: float = 1.0,
                  max_iter_base: IntLike = 30, tol_base: float = 1e-8,
                  outer_loops: bool = False,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.DEVICE,
@@ -162,18 +172,20 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self.violation_tol = violation_tol
         self.violation_rel_tol = violation_rel_tol
         self.violation_capacity = violation_capacity
+        self.violation_threshold = violation_threshold
+        self._loading: tuple[FloatArray, IntArray] | None = None   # the last run's, once reduced
         self._violations: dict[str, NDArray[Any]] | None = None   # the last run's arrays, once downloaded
         self._branch_data: list[BranchDataArgs | None] = [None] * len(self._grids)   # get_flows
-        self._ctg: list[list[CtgElements]] | None = None   # per grid, its contingencies' ten lists
+        self._ctg: list[GridRows] | None = None   # per grid, its contingencies (by column)
         self._names: list[tuple[BranchKey, ...]] | None = None      # add_contingencies_by_name's
         self._actions: list[list[Action]] = [[] for _ in self._grids]
         self._compiled: list[list[CompiledAction]] = [[] for _ in self._grids]
         self._strategies: list[list[Strategy]] = [[] for _ in self._grids]
         self._row0: IntArray | None = None      # [P + 1] each grid's first row, once contingencies are set
         self._pushed = False                    # the session holds the rows of _ctg + _strategies
-        # per grid, per row: the branches it opens (no flow) and the blocks it changes (get_flows)
+        # per grid: per row the branches it opens (no flow), by row the blocks it changes (get_flows)
         self._opened: list[list[list[int]]] = []
-        self._blocks: list[list[dict[int, BranchY]]] = []
+        self._blocks: list[dict[int, dict[int, BranchY]]] = []
         self._timings: BatchTimings | None = None
         self._build_timings: dict[str, float] = {"keys and union numbering": t_union,
                                                   **dict(self._s.build_ms)}
@@ -265,6 +277,16 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self._s.violation_capacity = int(value)
 
     @property
+    def violation_threshold(self) -> float:
+        """lightsim2grid's ``violation_threshold`` (``]0, 1]``): the fraction of the way from a
+        healthy anchor to each limit the checks use. Mutable."""
+        return self._s.violation_threshold
+
+    @violation_threshold.setter
+    def violation_threshold(self, value: float) -> None:
+        self._s.violation_threshold = check_threshold(value)
+
+    @property
     def scheduling(self) -> SchedulingName:
         """Always ``'continuous'``: the only schedule the multi-grid batch takes."""
         return super().scheduling
@@ -301,9 +323,9 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         if len(contingencies) != self.n_grids:
             raise ValueError(f"one contingency list per grid: {self.n_grids} grids, "
                              f"{len(contingencies)} lists")
-        lists: list[list[CtgElements]] = []
+        lists: list[GridRows] = []
         for per_grid in contingencies:
-            rows: list[CtgElements] = []
+            rows = GridRows([])
             for c in per_grid:
                 if len(c) not in (4, 6, 10):
                     raise ValueError("each contingency must be (branch_ids, shunt_ids, load_ids, gen_ids), "
@@ -328,7 +350,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         if len(contingencies) != self.n_grids:
             raise ValueError(f"one contingency list per grid: {self.n_grids} grids, "
                              f"{len(contingencies)} lists")
-        self._set([[_branch_row([int(b) for b in c]) for c in per_grid] for per_grid in contingencies],
+        self._set([GridRows([[int(b) for b in c] for c in per_grid]) for per_grid in contingencies],
                   names=None)
 
     def add_contingencies_by_name(self, contingencies: Sequence[Sequence[BranchName]]) -> None:
@@ -341,22 +363,23 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         resolved = [tuple(self._branch_key(b) for b in c) for c in contingencies]
         own = self._own_branch_of_union()
         index = {k: u for u, k in enumerate(self._union.branch_keys)}
-        lists: list[list[CtgElements]] = []
+        lists: list[GridRows] = []
         for p in range(self.n_grids):
-            lists.append([_branch_row([int(own[p][index[k]]) for k in c if own[p][index[k]] >= 0])
-                          for c in resolved])
+            own_p = own[p]
+            cols = [[int(own_p[index[k]]) for k in c if own_p[index[k]] >= 0] for c in resolved]
+            lists.append(GridRows(cols))
         self._set(lists, names=resolved)
 
     def add_all_n1_contingencies(self) -> None:
         """Each grid's N-1: every branch in service in that grid, alone, in its branch order (lines
         then trafos). The grids' lists differ when their topologies do. Replaces the lists given
         before, and the strategies."""
-        lists: list[list[CtgElements]] = []
+        lists: list[GridRows] = []
         for grid in self._grids:
             lines = [i for i, el in enumerate(grid.get_lines()) if el.connected_global]
             n_lines = len(grid.get_lines())
             trafos = [n_lines + i for i, el in enumerate(grid.get_trafos()) if el.connected_global]
-            lists.append([_branch_row([b]) for b in lines + trafos])
+            lists.append(GridRows([[b] for b in lines + trafos]))
         self._set(lists, names=None)
 
     def get_contingencies(self, p: int) -> list[CtgElements]:
@@ -365,7 +388,8 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         at side 2, static generators, storage units, SVCs, HVDC lines)."""
         self._rows_check(p)
         assert self._ctg is not None
-        return [tuple(list(x) for x in c) for c in self._ctg[p]]
+        rows = self._ctg[p]
+        return [rows.row(i) for i in range(len(rows))]
 
     @property
     def strategy_condition(self) -> StrategyCondition:
@@ -464,6 +488,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                                "add_all_n1_contingencies() first")
         self._timings = None
         self._violations = None
+        self._loading = None
         if not self._pushed:
             self._push_rows()
         self._push_run_options()
@@ -511,12 +536,12 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         :meth:`get_row_status`."""
         return self._of(np.asarray(self._results().get_residuals(), dtype=np.float64), p, across)
 
-    def get_V(self, p: int, rows: Sequence[IntLike] | IntArray | None = None) -> ComplexArray:
+    def get_V(self, p: int, rows: RowsArg = None) -> ComplexArray:
         """Grid ``p``'s voltages, ``(n_rows, n_bus)`` in its own solver bus numbering (as its
-        own analysis' ``V_results``): its rows ``rows`` (indices in its list; None: all). NaN on
-        a masked island. Only these rows are downloaded."""
-        own = self.rows_of(p)
-        sel = own if rows is None else own[np.asarray(rows, dtype=np.int64)]
+        own analysis' ``V_results``): its rows ``rows`` (:class:`ResultRows` -- every row, its
+        contingencies, its strategies -- or indices in its list; None: all). NaN on a masked
+        island. Only these rows are downloaded."""
+        sel = self.rows_of(p)[self._picked(p, rows)]
         v = self.get_V_union(sel)
         return v[:, self._union.solver_to_union[p]]
 
@@ -548,16 +573,14 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             raise IndexError(f"grid {p}: there are {self.n_grids}")
         return np.asarray(self._s.get_V_base(p))[self._union.solver_to_union[p]]
 
-    def get_violations(self, p: int,
-                       rows: Sequence[IntLike] | IntArray | None = None) -> list[list[LimitViolation]]:
+    def get_violations(self, p: int, rows: RowsArg = None) -> list[list[LimitViolation]]:
         """Grid ``p``'s limit violations (``compute_limit_violations``), one list per row ``rows``
-        (indices in its list; None: all), as its own :meth:`ContingencyAnalysisGPU.get_violations`:
+        (as :meth:`get_V`), as its own :meth:`ContingencyAnalysisGPU.get_violations`:
         a bus by its solver id, a line / trafo by its own id; one GRID record for a row not simulated
         (NOT_SIMULATED) or not converged (DIVERGENCE). Per type, the ``violation_capacity`` most
         severe records (ties may be kept in another order than its own analysis')."""
         arr = self._violation_arrays()
-        own = self.rows_of(p)
-        sel = own if rows is None else own[np.asarray(rows, dtype=np.int64)]
+        sel = self.rows_of(p)[self._picked(p, rows)]
         counts = arr["count"]
         stride = len(arr["element_type"]) // max(len(counts), 1)
         status = self.get_row_status()
@@ -592,29 +615,28 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             out.append(recs)
         return out
 
-    def get_flows(self, p: int,
-                  rows: Sequence[IntLike] | IntArray | None = None) -> tuple[FloatArray, FloatArray]:
+    def get_flows(self, p: int, rows: RowsArg = None) -> tuple[FloatArray, FloatArray]:
         """Grid ``p``'s branch currents (A), origin and extremity side, ``(n_rows, n_branches)`` over
-        its own branches (lines then trafos), for its rows ``rows`` (indices in its list; None:
-        all): computed on the host from those rows' V and its own branch admittances, the formula of
+        its own branches (lines then trafos), for its rows ``rows`` (as :meth:`get_V`): computed on
+        the host from those rows' V and its own branch admittances, the formula of
         :meth:`ContingencyAnalysisGPU.compute_flows`; 0 on the branches a row trips, as there. A
         branch with a masked end (NaN V) is NaN. Only the rows asked are downloaded: a whole day's
         flows would be rows x branches."""
         from .._ls2g_utils import extract_branch_data
         from ..acpf_nr import compute_branch_flows_cpu
 
-        V = self.get_V(p, rows)
+        picked = self._picked(p, rows)
+        V = self.get_V(p, picked)
         bd = self._branch_data[p]
         if bd is None:
             bd = self._branch_data[p] = extract_branch_data(self._grids[p])[0]
         f, t, yff, yft, ytf, ytt, vn, sn = bd
         i_or, i_ex = compute_branch_flows_cpu(V, f, t, yff, yft, ytf, ytt, vn, sn)
         opened, blocks = self._opened[p], self._blocks[p]
-        picked = range(len(opened)) if rows is None else np.asarray(rows, dtype=np.int64).tolist()
         f_a, t_a = np.asarray(f), np.asarray(t)
-        for i, r in enumerate(picked):
+        for i, r in enumerate(int(x) for x in picked):
             # the branches whose admittance the row changes: their own block (a strategy's tap)
-            for b, y in blocks[r].items():
+            for b, y in blocks.get(r, {}).items():
                 y11, y12, y21, y22 = (np.asarray([y[k]], dtype=complex) for k in range(4))
                 o, e = compute_branch_flows_cpu(V[i], f_a[[b]], t_a[[b]], y11, y12, y21, y22, vn, sn)
                 i_or[i, b], i_ex[i, b] = float(o[0]), float(e[0])
@@ -636,6 +658,33 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         arr = self._violation_arrays()
         return self._of(np.asarray(arr["truncated"]) != 0, p, across)
 
+    def get_max_loading(self, p: int, rows: RowsArg = None) -> tuple[FloatArray, IntArray]:
+        """Grid ``p``'s rows ``rows`` (as :meth:`get_V`): ``(rho, branch)``, the highest
+        ``|I| / limit`` over its branches and their two sides (its own current limits, not the
+        threshold's; a branch without one ignored) and the branch reaching it (its own id, lines
+        then trafos), as :meth:`ContingencyAnalysisGPU.get_max_loading`. NaN / -1 for a row not
+        solved (not run, islanded, unsupported, NaN residual) or without a limited branch. Reduced
+        on the device for the whole batch once per run (no flow stored)."""
+        if self._loading is None:
+            res = self._results()
+            rho_d, branch_d = res.compute_max_loading()
+            rho: FloatArray = np.asarray(rho_d, dtype=np.float64)
+            branch: IntArray = np.asarray(branch_d, dtype=np.int64)
+            bad = ~np.isfinite(np.asarray(res.get_residuals(), dtype=np.float64)) | ~self._ran_rows()
+            rho[bad] = np.nan
+            branch[bad | ~np.isfinite(rho)] = -1
+            self._loading = (rho, branch)
+        sel = self.rows_of(p)[self._picked(p, rows)]
+        return self._loading[0][sel], self._loading[1][sel]
+
+    def get_strategy_ran(self, p: int) -> BoolArray:
+        """Grid ``p``'s strategies the last run solved (one per strategy): False for one its
+        contingency did not release (``strategy_condition``) or that cannot run
+        (:meth:`get_batch_unsupported_reasons`)."""
+        self._rows_check(p)
+        assert self._ctg is not None
+        return self._ran_rows()[self.rows_of(p)][len(self._ctg[p]):]
+
     def get_outer_results(self, p: int | None = None) -> list[OuterRowResult]:
         """With ``outer_loops``: each row's lightsim2grid ``OuterRowResult`` (its grid's own ids)."""
         if not self.outer_loops:
@@ -646,13 +695,37 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         return [res[int(i)] for i in self.rows_of(p)]
 
     # ---- helpers
-    def _set(self, lists: list[list[CtgElements]], names: list[tuple[BranchKey, ...]] | None) -> None:
+    def _picked(self, p: int, rows: RowsArg) -> IntArray:
+        """Grid ``p``'s rows ``rows`` covers, as indices in its list."""
+        n = len(self.rows_of(p))
+        if rows is None:
+            return np.arange(n, dtype=np.int64)
+        if isinstance(rows, str):
+            assert self._ctg is not None
+            n_ctg = len(self._ctg[p])
+            lo, hi = {ResultRows.ALL: (0, n), ResultRows.CONTINGENCIES: (0, n_ctg),
+                      ResultRows.STRATEGIES: (n_ctg, n)}[ResultRows(rows)]
+            return np.arange(lo, hi, dtype=np.int64)
+        return np.asarray(rows, dtype=np.int64)
+
+    def _ran_rows(self) -> BoolArray:
+        """Per batch row of the last run, whether it ran: no unsupported reason and, when the
+        strategies are streamed, released by its contingency."""
+        res = self._results()
+        ran: BoolArray = np.asarray([r == "" for r in res.row_reasons], dtype=bool)
+        released = np.asarray(res.streamed_rows, dtype=bool)
+        if released.size:
+            ran &= released
+        return ran
+
+    def _set(self, lists: list[GridRows], names: list[tuple[BranchKey, ...]] | None) -> None:
         self._s.set_rows([element_rows(rows) for rows in lists])   # checked by the session now
         self._ctg = lists
         self._names = names
         self._strategies = [[] for _ in self._grids]
         self._pushed = True
-        self._record_rows([[(list(c[0]) + list(c[4]) + list(c[5]), {}) for c in rows] for rows in lists])
+        self._opened = [rows.opened() for rows in lists]
+        self._blocks = [{} for _ in lists]
         self._update_row0()
 
     def _update_row0(self) -> None:
@@ -662,10 +735,6 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self._pushed = self._pushed and not any(self._strategies)
         self._timings = None
 
-    def _record_rows(self, rows: list[list[tuple[list[int], dict[int, BranchY]]]]) -> None:
-        self._opened = [[sorted(set(o)) for o, _ in per_grid] for per_grid in rows]
-        self._blocks = [[b for _, b in per_grid] for per_grid in rows]
-
     def _push_rows(self) -> None:
         """Hand the session every grid's rows: its contingencies, then its strategies (each its
         contingency's elements and its actions', ``strategy_row`` on its own grid)."""
@@ -674,35 +743,38 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
 
         assert self._ctg is not None
         lists: list[_cpp.MultiGridRowLists] = []
-        info: list[list[tuple[list[int], dict[int, BranchY]]]] = []
+        opened: list[list[list[int]]] = []
+        all_blocks: list[dict[int, dict[int, BranchY]]] = []
         for p, (grid, ctg) in enumerate(zip(self._grids, self._ctg, strict=True)):
-            rows: list[CtgElements] = list(ctg)
-            triplets: list[list[tuple[int, int, float, float]]] = [[] for _ in ctg]
-            reasons: list[str] = ["" for _ in ctg]
-            blocks: list[dict[int, BranchY]] = [{} for _ in ctg]
+            rows = ctg.copy() if self._strategies[p] else ctg
+            # by row (the strategies'): Ybus value changes, why it cannot run, the blocks it changes
+            triplets: dict[int, list[tuple[int, int, float, float]]] = {}
+            reasons: dict[int, str] = {}
+            blocks: dict[int, dict[int, BranchY]] = {}
             if self._strategies[p]:
                 bd = self._branch_data[p]
                 if bd is None:
                     bd = self._branch_data[p] = extract_branch_data(grid)[0]
                 n_lines = len(grid.get_lines())
                 for ci, acts in self._strategies[p]:
-                    row = strategy_row(ctg[ci], [self._compiled[p][a] for a in acts], n_lines, bd[0], bd[1])
+                    k = len(rows)
+                    elements = ctg.row(ci)
+                    row = strategy_row(elements, [self._compiled[p][a] for a in acts], n_lines, bd[0], bd[1])
                     why = row.reason if row.elements is None else _unsupported_kinds(row.elements)
                     if row.elements is None or why:
-                        rows.append(ctg[ci])   # never run: its reason says why
-                        triplets.append([])
-                        reasons.append(why)
-                        blocks.append({})
+                        rows.append(elements)   # never run: its reason says why
+                        reasons[k] = why
                         continue
                     rows.append(row.elements)
-                    triplets.append(list(row.triplets))
-                    reasons.append("")
-                    blocks.append(dict(row.branch_y))
+                    if row.triplets:
+                        triplets[k] = list(row.triplets)
+                    if row.branch_y:
+                        blocks[k] = dict(row.branch_y)
             lists.append(element_rows(rows, triplets, blocks, reasons))
-            info.append([(list(c[0]) + list(c[4]) + list(c[5]), b)
-                         for c, b in zip(rows, blocks, strict=True)])
+            opened.append(rows.opened())
+            all_blocks.append(blocks)
         self._s.set_rows(lists)
-        self._record_rows(info)
+        self._opened, self._blocks = opened, all_blocks
         if any(self._strategies) and (self._strategy_warm_start
                                       or self._strategy_condition is not StrategyCondition.TRUE):
             # each strategy released by its contingency as it finishes (the same grid's row)
@@ -793,11 +865,6 @@ def _as_ids(ids: ContingencyIds) -> list[int]:
     if isinstance(ids, (int, np.integer)):
         return [int(ids)]
     return sorted({int(el) for el in ids})
-
-
-def _branch_row(branches: list[int]) -> CtgElements:
-    """The ten lists of a contingency opening those branches at both ends."""
-    return (sorted(set(branches)), [], [], [], [], [], [], [], [], [])
 
 
 def _unsupported_kinds(elements: CtgElements) -> str:
