@@ -133,11 +133,30 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
         driver_base_->adopt_snapshot_features(states);
     }
     const AcPfNrState& b0 = *driver_base_;
+    // each grid's slack participants: some of the driver's (a participant bus the grid lacks has no
+    // P row in its ledger, so its base state leaves it out), its weights taken over the driver's
+    // table below (0 on the others)
+    std::vector<std::vector<int>> slack_pos(P);
     for (std::size_t p = 0; p < P; ++p) {
         const AcPfNrState& b = *bases_[p];
-        if (b.n_slack != b0.n_slack || b.h_slack_bus != b0.h_slack_bus || b.slack_col != b0.slack_col)
-            refuse(p, "its distributed slack's participant table differs from grid 0's on the union system");
+        if (b.slack_col != b0.slack_col)
+            refuse(p, "its distributed slack's column differs from grid 0's on the union system");
+        for (int bus : b.h_slack_bus) {
+            const auto it = std::find(b0.h_slack_bus.begin(), b0.h_slack_bus.end(), bus);
+            if (it == b0.h_slack_bus.end())
+                refuse(p, "slack participant bus " + std::to_string(bus) + " is not one of the union system's");
+            slack_pos[p].push_back(static_cast<int>(it - b0.h_slack_bus.begin()));
+        }
         if (b.dim_J != b0.dim_J) refuse(p, "its system is not the union system");
+    }
+    if (b0.slack_col >= 0 && b0.n_slack > 0) {
+        snap_slack_w_.assign(P * static_cast<size_t>(b0.n_slack), 0.);
+        for (std::size_t p = 0; p < P; ++p) {
+            const auto& w = bases_[p]->h_slack_w;
+            for (size_t k = 0; k < w.size(); ++k)
+                snap_slack_w_[p * static_cast<size_t>(b0.n_slack) + static_cast<size_t>(slack_pos[p][k])] =
+                    static_cast<double>(w[k]);
+        }
     }
 
     mark("base states");
@@ -215,8 +234,11 @@ MultiGridContingencySession::MultiGridContingencySession(MultiGridInputs inputs,
         if (outer_models.size() != P) throw std::invalid_argument("MultiGridContingencySession: one outer model per grid");
         std::vector<std::vector<int>> maps;
         for (const SnapshotGraph& g : graphs_) maps.push_back(g.solver_to_union);
+        // NROuterDist_*: the slots' slack weights on the driver base's participants, in its order
+        std::vector<int> slack_bus;
+        if (driver_base_->slack_col >= 0) slack_bus = driver_base_->h_slack_bus;
         outer_ = std::make_shared<MultiGridOuterHook>(std::move(outer_models), std::move(maps), n_union_bus_,
-                                                      driver_ledger_.switchable_vm_buses);
+                                                      driver_ledger_.switchable_vm_buses, std::move(slack_bus));
     } else if (!outer_models.empty()) {
         throw std::invalid_argument("MultiGridContingencySession: outer models without outer_loops");
     }
@@ -312,10 +334,8 @@ BatchTimings MultiGridContingencySession::run()
         }
     if (b0.slack_col >= 0 && b0.n_slack > 0) {
         sn.n_slack = b0.n_slack;
-        for (std::size_t p = 0; p < P; ++p) {
-            const auto& w = bases_[p]->h_slack_w;
-            sn.h_w.insert(sn.h_w.end(), w.begin(), w.end());
-        }
+        sn.h_w.resize(snap_slack_w_.size());
+        for (size_t k = 0; k < snap_slack_w_.size(); ++k) sn.h_w[k] = static_cast<cuda_real_type>(snap_slack_w_[k]);
     }
     sn.n_pin = static_cast<int>(pin_row_.size());
     sn.h_pin_row = pin_row_;

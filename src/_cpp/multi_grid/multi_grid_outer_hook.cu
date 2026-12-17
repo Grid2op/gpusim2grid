@@ -111,22 +111,23 @@ __global__ void merge_kernel(const int* __restrict__ idx, int n_p, const int* __
 // inert), the Sbus correction and |V| resets with their buses on the union
 struct CtlIn {
     const unsigned char* pin; const double* held_q; const unsigned char* plan_held; const double* v_set;
-    const int* hvdc;
+    const int* hvdc; const double* slack_w;
     const int* ds_slot; const int* ds_bus; const double* ds_p; const double* ds_q;
     const int* vr_slot; const int* vr_bus; const double* vr_vm;
 };
 struct CtlOut {
-    unsigned char* pin; double* held_q; unsigned char* plan_held; double* v_set; int* hvdc;
+    unsigned char* pin; double* held_q; unsigned char* plan_held; double* v_set; int* hvdc; double* slack_w;
     int* ds_slot; int* ds_bus; double* ds_p; double* ds_q;
     int* vr_slot; int* vr_bus; double* vr_vm;
 };
-struct Widths { int pin, ctrl, grp, hvdc, sbus, vr; };
+struct Widths { int pin, ctrl, grp, hvdc, sbus, vr, slack; };
 
 // one block per listed slot, its threads over the entries (a thread per slot walked every union
 // entry alone, strided across threads: ~1 ms a launch on a 7k-bus grid)
 __global__ void translate_controls_kernel(const int* __restrict__ idx, const int* __restrict__ slots, int n_p,
                                           CtlIn in, Widths wp, CtlOut out, Widths wu,
-                                          const int* __restrict__ pinmap, const int* __restrict__ bus_map)
+                                          const int* __restrict__ pinmap, const int* __restrict__ bus_map,
+                                          const int* __restrict__ slackmap)
 {
     const int j = blockIdx.x;
     if (j >= n_p) return;
@@ -137,6 +138,13 @@ __global__ void translate_controls_kernel(const int* __restrict__ idx, const int
         for (int k = t0; k < wu.pin; k += nt) out.pin[s * wu.pin + k] = 0;
         __syncthreads();   // the zeros before the snapshot's own pins
         for (int k = t0; k < wp.pin; k += nt) out.pin[s * wu.pin + pinmap[k]] = in.pin[s * wp.pin + k];
+    }
+    // a distributed-slack Newton's weights: the snapshot's participants on the union's, 0 elsewhere
+    // (a participant of another grid, or a bus this one lacks: no share)
+    if (out.slack_w != nullptr) {
+        for (int k = t0; k < wu.slack; k += nt) out.slack_w[s * wu.slack + k] = 0.;
+        __syncthreads();
+        for (int k = t0; k < wp.slack; k += nt) out.slack_w[s * wu.slack + slackmap[k]] = in.slack_w[s * wp.slack + k];
     }
     if (out.held_q != nullptr)
         for (int k = t0; k < wu.ctrl; k += nt)
@@ -178,19 +186,19 @@ __global__ void translate_controls_kernel(const int* __restrict__ idx, const int
 }  // namespace
 
 struct OuterHookDevice {
-    thrust::device_vector<int> wmap, pinmap, bus_map;   // every snapshot's, end to end
-    std::vector<long long> wmap_off, pinmap_off, bus_off;
+    thrust::device_vector<int> wmap, pinmap, bus_map, slackmap;   // every snapshot's, end to end
+    std::vector<long long> wmap_off, pinmap_off, bus_off, slackmap_off;
     thrust::device_vector<int> idx, sub, ints;
     thrust::device_vector<double> gather;
     // the controls a model writes, in its widths
     thrust::device_vector<unsigned char> pin, plan_held;
-    thrust::device_vector<double> held_q, v_set, ds_p, ds_q, vr_vm;
+    thrust::device_vector<double> held_q, v_set, ds_p, ds_q, vr_vm, slack_w;
     thrust::device_vector<int> hvdc, ds_slot, ds_bus, vr_slot, vr_bus;
 };
 
 MultiGridOuterHook::MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterHook>> models,
                                        std::vector<std::vector<int>> solver_to_union, int n_union_bus,
-                                       std::vector<int> pin_bus)
+                                       std::vector<int> pin_bus, std::vector<int> slack_bus)
     : models_(std::move(models)), to_union_(std::move(solver_to_union)), n_union_bus_(n_union_bus),
       d_(std::make_unique<OuterHookDevice>())
 {
@@ -205,8 +213,9 @@ MultiGridOuterHook::MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterH
         const outer::Layout& L = models_[p]->layout();
         if (L.n_bc > 0 || L.n_sc > 0) refuse("snapshot " + std::to_string(p) + ": BranchControl / ShuntControl "
                                              "(PhaseControl, TransformerVoltageControl, ShuntVoltageControl) are not supported yet");
-        if (!L.slack_bus.empty()) refuse("snapshot " + std::to_string(p) + ": a distributed-slack inner Newton "
-                                         "(NROuterDist_*) is not supported yet");
+        if (L.slack_bus.empty() != slack_bus.empty())
+            refuse("snapshot " + std::to_string(p) + ": distributed-slack (NROuterDist_*) and single-slack "
+                   "(NROuter_*) inner Newtons mixed");
         if (L.min_realistic_v != models_[0]->layout().min_realistic_v || L.max_realistic_v != models_[0]->layout().max_realistic_v)
             refuse("snapshot " + std::to_string(p) + ": its unrealistic-voltage band differs from snapshot 0's");
         const std::vector<int>& u = to_union_[p];
@@ -221,11 +230,13 @@ MultiGridOuterHook::MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterH
         n_grp_.push_back(L.n_grp);
         n_hvdc_.push_back(L.n_hvdc);
         n_pin_.push_back(static_cast<int>(L.pin_bus.size()));
+        n_slack_.push_back(static_cast<int>(L.slack_bus.size()));
         sbus_blk_.push_back(dv->sbus_block());
         vr_blk_.push_back(dv->vm_reset_block());
     }
     auto sorted = [](std::vector<int> v) { std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end()); return v; };
     layout_.pin_bus = std::move(pin_bus);
+    layout_.slack_bus = std::move(slack_bus);
     if (!std::is_sorted(layout_.pin_bus.begin(), layout_.pin_bus.end())) refuse("the switchable buses are not sorted");
     layout_.watch_bus = sorted(watch);
     layout_.realistic_bus = sorted(real);
@@ -237,11 +248,19 @@ MultiGridOuterHook::MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterH
     sbus_block_ = *std::max_element(sbus_blk_.begin(), sbus_blk_.end());
     vm_reset_block_ = *std::max_element(vr_blk_.begin(), vr_blk_.end());
 
-    std::vector<int> wm, pm, bm;
+    std::vector<int> wm, pm, bm, sm;
     for (std::size_t p = 0; p < P; ++p) {
         const outer::Layout& L = models_[p]->layout();
         const std::vector<int>& u = to_union_[p];
-        std::vector<int> w, k;
+        std::vector<int> w, k, sk;
+        for (int b : L.slack_bus) {
+            const int ub = u.at(static_cast<std::size_t>(b));
+            const auto it = std::find(layout_.slack_bus.begin(), layout_.slack_bus.end(), ub);
+            if (it == layout_.slack_bus.end())
+                refuse("snapshot " + std::to_string(p) + ": slack participant bus " + std::to_string(b) +
+                       " is not one of the union system's");
+            sk.push_back(static_cast<int>(it - layout_.slack_bus.begin()));
+        }
         for (int b : L.watch_bus)
             w.push_back(static_cast<int>(std::lower_bound(layout_.watch_bus.begin(), layout_.watch_bus.end(),
                                                           u[static_cast<std::size_t>(b)]) - layout_.watch_bus.begin()));
@@ -256,15 +275,19 @@ MultiGridOuterHook::MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterH
         d_->wmap_off.push_back(static_cast<long long>(wm.size()));
         d_->pinmap_off.push_back(static_cast<long long>(pm.size()));
         d_->bus_off.push_back(static_cast<long long>(bm.size()));
+        d_->slackmap_off.push_back(static_cast<long long>(sm.size()));
         wm.insert(wm.end(), w.begin(), w.end());
         pm.insert(pm.end(), k.begin(), k.end());
         bm.insert(bm.end(), u.begin(), u.end());
+        sm.insert(sm.end(), sk.begin(), sk.end());
         wmap_.push_back(std::move(w));
         pinmap_.push_back(std::move(k));
+        slackmap_.push_back(std::move(sk));
     }
     upload(d_->wmap, wm);
     upload(d_->pinmap, pm);
     upload(d_->bus_map, bm);
+    upload(d_->slackmap, sm);
 }
 
 MultiGridOuterHook::~MultiGridOuterHook() = default;
@@ -312,6 +335,7 @@ void MultiGridOuterHook::begin(int n_slots, int n_rows)
     d_->plan_held.resize(S * static_cast<std::size_t>(std::max(layout_.n_ctrl, 1)));
     d_->v_set.resize(S * static_cast<std::size_t>(std::max(layout_.n_grp, 1)));
     d_->hvdc.resize(S * static_cast<std::size_t>(std::max(layout_.n_hvdc, 1)));
+    d_->slack_w.resize(S * static_cast<std::size_t>(std::max(1, *std::max_element(n_slack_.begin(), n_slack_.end()))));
 }
 
 void MultiGridOuterHook::load(int, int) { refuse("the per-slot (host model) path is not used with device models"); }
@@ -527,8 +551,10 @@ void MultiGridOuterHook::move_slots(int n, const int*, const int*, const int* h_
 
 void MultiGridOuterHook::write_controls(int n, const int* d_slots, const ControlTargets& t, void* stream)
 {
-    if (t.slack_w != nullptr || t.sc_set != nullptr || t.bc_out != nullptr)
-        refuse("write_controls: slack weights / ShuntControl / BranchControl are not supported yet");
+    if (t.sc_set != nullptr || t.bc_out != nullptr)
+        refuse("write_controls: ShuntControl / BranchControl are not supported yet");
+    if ((t.slack_w != nullptr) != !layout_.slack_bus.empty())
+        refuse("write_controls: the driver's slack weights are not the union layout's");
     const std::size_t P = models_.size();
     stream_ = stream;
     auto cs = static_cast<cudaStream_t>(stream);
@@ -554,8 +580,8 @@ void MultiGridOuterHook::write_controls(int n, const int* d_slots, const Control
     grow(d_->ds_slot, nb); grow(d_->ds_bus, nb); grow(d_->ds_p, nb); grow(d_->ds_q, nb);
     grow(d_->vr_slot, nv); grow(d_->vr_bus, nv); grow(d_->vr_vm, nv);
     const Widths wu{static_cast<int>(layout_.pin_bus.size()), layout_.n_ctrl, layout_.n_grp, layout_.n_hvdc,
-                    sbus_block_, vm_reset_block_};
-    CtlOut out{t.pin, t.held_q, t.plan_held, t.v_set, t.hvdc, t.ds_slot, t.ds_bus, t.ds_p, t.ds_q,
+                    sbus_block_, vm_reset_block_, static_cast<int>(layout_.slack_bus.size())};
+    CtlOut out{t.pin, t.held_q, t.plan_held, t.v_set, t.hvdc, t.slack_w, t.ds_slot, t.ds_bus, t.ds_p, t.ds_q,
                t.vr_slot, t.vr_bus, t.vr_vm};
     for (std::size_t p = 0; p < P; ++p) {
         const int n_p = static_cast<int>(idx[p].size());
@@ -568,15 +594,17 @@ void MultiGridOuterHook::write_controls(int n, const int* d_slots, const Control
         tp.plan_held = raw(d_->plan_held);
         tp.v_set = raw(d_->v_set);
         tp.hvdc = raw(d_->hvdc);
+        tp.slack_w = t.slack_w != nullptr ? raw(d_->slack_w) : nullptr;
         tp.ds_slot = raw(d_->ds_slot); tp.ds_bus = raw(d_->ds_bus); tp.ds_p = raw(d_->ds_p); tp.ds_q = raw(d_->ds_q);
         tp.vr_slot = raw(d_->vr_slot); tp.vr_bus = raw(d_->vr_bus); tp.vr_vm = raw(d_->vr_vm);
         dev_[p]->write_controls(n_p, d_sl, tp, stream);
-        const Widths wp{n_pin_[p], n_ctrl_[p], n_grp_[p], n_hvdc_[p], sbus_blk_[p], vr_blk_[p]};
-        const CtlIn in{tp.pin, tp.held_q, tp.plan_held, tp.v_set, tp.hvdc, tp.ds_slot, tp.ds_bus, tp.ds_p, tp.ds_q,
+        const Widths wp{n_pin_[p], n_ctrl_[p], n_grp_[p], n_hvdc_[p], sbus_blk_[p], vr_blk_[p], n_slack_[p]};
+        const CtlIn in{tp.pin, tp.held_q, tp.plan_held, tp.v_set, tp.hvdc, tp.slack_w, tp.ds_slot, tp.ds_bus, tp.ds_p, tp.ds_q,
                        tp.vr_slot, tp.vr_bus, tp.vr_vm};
         translate_controls_kernel<<<n_p, BS, 0, cs>>>(d_idx, d_sl, n_p, in, wp, out, wu,
                                                                raw(d_->pinmap) + d_->pinmap_off[p],
-                                                               raw(d_->bus_map) + d_->bus_off[p]);
+                                                               raw(d_->bus_map) + d_->bus_off[p],
+                                                               raw(d_->slackmap) + d_->slackmap_off[p]);
         check_cuda(cudaGetLastError(), "write_controls: translate");
     }
 }

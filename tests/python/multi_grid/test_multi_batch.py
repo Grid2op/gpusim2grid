@@ -20,6 +20,7 @@ from gpusim2grid import _gpusim2grid
 from gpusim2grid._typing import LSGrid
 from gpusim2grid.multi_grid import GridUnion
 from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.multi_grid import rotated
 from tests.python.helpers.outer_device import needs_fp64
 
 pytestmark = [
@@ -154,14 +155,6 @@ def test_mixed_series_one_batch(ieee14_day, ieee14_vc_day):
                         err_msg=f"grid {p}")
 
 
-def _rotated(v: np.ndarray, ref: np.ndarray) -> np.ndarray:
-    """``v`` turned, row by row, by the angle that brings it onto ``ref`` (least squares over the
-    buses both have): a row's angles are known up to the bus its reference pins."""
-    ok = np.isfinite(v) & np.isfinite(ref)
-    rot = np.where(ok, ref * np.conj(np.where(ok, v, 0)), 0).sum(axis=1)
-    return v * np.exp(1j * np.angle(rot))[:, None]
-
-
 def _resolved(grid: LSGrid, edit: Callable[[LSGrid], None]) -> LSGrid:
     g = grid.copy()
     edit(g)
@@ -203,7 +196,7 @@ def test_grids_with_their_own_references(ieee14_day, case):
         rows = np.flatnonzero(snap == p)
         st_own, _, v_own = _own_analysis(grid, c)
         assert_array_equal(status[rows], st_own, err_msg=f"grid {p}")
-        v_p = _rotated(v[rows][:, union.solver_to_union[p]], v_own)
+        v_p = rotated(v[rows][:, union.solver_to_union[p]], v_own)
         assert_array_equal(np.isnan(v_p), np.isnan(v_own), err_msg=f"grid {p}: masked buses")
         assert_allclose(np.nan_to_num(v_p), np.nan_to_num(v_own), rtol=0, atol=parity_tol("state"),
                         err_msg=f"grid {p}")

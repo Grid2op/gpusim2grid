@@ -167,6 +167,9 @@ private:
     std::vector<std::complex<double>>            h_Ybus_vals_;           // [P x nnz_Y], RowMajor order
     int                                          nnz_Y_ = 0;
     std::vector<int>                             pin_row_, pin_diag_;    // the union of the absent pairs
+    // every grid's distributed-slack weights over the driver's participant table [P x n_slack]
+    // (0 where a grid has none: a participant of another grid, or a bus it lacks)
+    std::vector<double>                          snap_slack_w_;
     std::vector<unsigned char>                   pin_;                   // [P x n_pin] 1: absent in that grid
     std::vector<int>                             snap_of_row_;
     std::vector<Contingency>                     rows_;

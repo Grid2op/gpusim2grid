@@ -35,10 +35,13 @@ struct OuterHookDevice;   // device buffers, in the .cu
 class MultiGridOuterHook final : public outer::OuterHook, public outer::DeviceOuterHook {
 public:
     // models[p]: snapshot p's device model (also a DeviceOuterHook); solver_to_union[p] its buses
-    // on the union; pin_bus: the driver's switchable buses (its ledger's, union numbering, sorted)
+    // on the union; pin_bus: the driver's switchable buses (its ledger's, union numbering, sorted);
+    // slack_bus: around a distributed-slack Newton (NROuterDist_*), the driver base state's buses of
+    // the slack_absorbed column in its order (union numbering; every grid's participants), empty
+    // with a single-slack Newton
     MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterHook>> models,
                        std::vector<std::vector<int>> solver_to_union, int n_union_bus,
-                       std::vector<int> pin_bus);
+                       std::vector<int> pin_bus, std::vector<int> slack_bus = {});
     ~MultiGridOuterHook() override;
     MultiGridOuterHook(const MultiGridOuterHook&) = delete;
     MultiGridOuterHook& operator=(const MultiGridOuterHook&) = delete;
@@ -95,8 +98,8 @@ private:
     int n_union_bus_ = 0;
     outer::Layout layout_;
     // per snapshot: its widths, its watched buses' and pins' positions in the union's
-    std::vector<int> n_watch_, n_ctrl_, n_grp_, n_hvdc_, n_pin_, sbus_blk_, vr_blk_;
-    std::vector<std::vector<int>> wmap_, pinmap_;
+    std::vector<int> n_watch_, n_ctrl_, n_grp_, n_hvdc_, n_pin_, n_slack_, sbus_blk_, vr_blk_;
+    std::vector<std::vector<int>> wmap_, pinmap_, slackmap_;
     int sbus_block_ = 0, vm_reset_block_ = 0;
     std::vector<int> row0_;            // first row of each snapshot (and the total at the end)
     int n_rows_ = 0;

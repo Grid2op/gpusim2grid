@@ -205,3 +205,55 @@ def n1_contingencies(grid: LSGrid) -> list[list[int]]:
     n_lines = len(grid.get_lines())
     trafos = [n_lines + i for i, el in enumerate(grid.get_trafos()) if el.connected_global]
     return [[b] for b in lines + trafos]
+
+
+def rotated(v: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """``v`` turned, row by row, by the angle that brings it onto ``ref`` (least squares over the
+    buses both have): a row's angles are known up to the bus its reference pins."""
+    ok = np.isfinite(v) & np.isfinite(ref)
+    rot = np.where(ok, ref * np.conj(np.where(ok, v, 0)), 0).sum(axis=1)
+    return v * np.exp(1j * np.angle(rot))[:, None]
+
+
+#: the distributed-slack series' variants: (load scale, the generator that does not take part in
+#: the slack -- None: all do, 4 is the reference's --, the margin of its capped units in MW, the
+#: slack generator in place of generator 4 -- None: generator 4, on bus 0 -- whose bus is the reference)
+DIST_VARIANTS: list[tuple[float, int | None, float, int | None]] = [
+    (1.0, None, 0.3, None), (1.04, 2, 0.3, None), (0.97, 3, 0.5, None), (1.02, 4, 0.3, None),
+    (0.99, None, 0.3, 0),
+]
+
+
+def ieee14_dist_series() -> list[Snapshot]:
+    """lightsim2grid's distributed-slack test grid (``outer_model_cpu._case14_dist``: pandapower's
+    case14, every generator taking part in the slack, NROuterDist_KLU), one snapshot per
+    ``DIST_VARIANTS``: two units capped just above their "n" output, so the contingencies with more
+    losses push them past it and DistributedSlack parks them in the middle of a row; one generator
+    out of the slack, so the grids' participants differ (the reference's too, in the fourth); the
+    last one's angle reference on another bus (as lightsim2grid's slack generator moving during a
+    day)."""
+    from tests.python.helpers.outer_device import MAX_IT, TOL_MVA
+    from tests.python.helpers.outer_model_cpu import _case14_dist
+
+    def solved(load_scale: float, out_of_slack: int | None, max_p: np.ndarray, ref_gen: int | None) -> LSGrid:
+        grid = _case14_dist(load_scale=load_scale, max_p=max_p)
+        n_gen = len(grid.get_generators())
+        if out_of_slack is not None:
+            part = [g != out_of_slack for g in range(n_gen)]
+            grid.set_gen_can_participate_slack(part, np.full(n_gen, 300.))
+        if ref_gen is not None:   # another slack generator (lightsim2grid's pick per snapshot)
+            grid.remove_gen_slackbus(4)
+            grid.add_gen_slackbus(ref_gen, 1.)
+        if grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size == 0:
+            raise RuntimeError("a snapshot of the distributed-slack series did not converge")
+        return grid
+
+    out: list[Snapshot] = []
+    for load_scale, out_of_slack, margin, ref_gen in DIST_VARIANTS:
+        free = solved(load_scale, out_of_slack, np.full(5, 300.), ref_gen)
+        p_n = np.asarray(free.get_gen_res()[0], dtype=float)
+        max_p = np.full(len(p_n), 300.)
+        max_p[0], max_p[4] = p_n[0] + margin, p_n[4] + 2 * margin
+        out.append(Snapshot(f"dist_{load_scale}_{out_of_slack}_{ref_gen}",
+                            solved(load_scale, out_of_slack, max_p, ref_gen)))
+    return out

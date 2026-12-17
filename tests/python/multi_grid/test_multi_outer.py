@@ -20,6 +20,7 @@ from gpusim2grid._typing import LSGrid
 from gpusim2grid.enums import LinearSolverKindName
 from gpusim2grid.multi_grid import GridUnion
 from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.multi_grid import rotated
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
 
 pytestmark = [requires_gpu, needs_fp64, needs_outer_loops]
@@ -61,8 +62,10 @@ def _multi(grids: list[LSGrid], ctgs: list[list[list[int]]],
 
 
 def _same_rows(union: GridUnion, session: Any, grids: list[LSGrid], ctgs: list[list[list[int]]],
-               linear_solver: LinearSolverKindName = "cudss") -> int:
-    """Every row against its own grid's analysis; returns how many rows the loops acted on."""
+               linear_solver: LinearSolverKindName = "cudss", up_to_an_angle: bool = False) -> int:
+    """Every row against its own grid's analysis; returns how many rows the loops acted on.
+    ``up_to_an_angle``: V compared up to a constant angle per row (a grid moved onto the batch's
+    angle reference)."""
     n_rows = sum(len(c) for c in ctgs)
     status = np.asarray(session.get_row_status())
     iters = np.asarray(session.get_row_iterations())
@@ -83,6 +86,8 @@ def _same_rows(union: GridUnion, session: Any, grids: list[LSGrid], ctgs: list[l
         conv = np.asarray(own.get_row_status()) == 0
         v_own = own.V_results.to_numpy().reshape(len(c), -1)[conv]
         v_p = v[rows][:, union.solver_to_union[p]][conv]
+        if up_to_an_angle:
+            v_p = rotated(v_p, v_own)
         assert_array_equal(np.isnan(v_p), np.isnan(v_own), err_msg=f"grid {p}: masked buses")
         assert_allclose(np.nan_to_num(v_p), np.nan_to_num(v_own), rtol=0, atol=parity_tol("state"),
                         err_msg=f"grid {p}")
@@ -119,6 +124,29 @@ def test_held_controller_grids(ieee14_standby_day):
     ctgs = [_n1(g) for g in grids]
     union, session, _ = _multi(grids, ctgs)
     assert _same_rows(union, session, grids, ctgs) > 0, "the loops never acted: nothing compared"
+
+
+@pytest.mark.parametrize("linear_solver", ["cudss", "own_lu"])
+def test_distributed_slack_inner_newton(ieee14_dist_day, linear_solver):
+    """NROuterDist_KLU grids: the slack shared inside each inner Newton by per-slot weights, every
+    grid's on the union's participants (0 on another grid's); participants differing between grids
+    (the reference's too), units DistributedSlack parks in the middle of rows; the last grid's angle
+    reference elsewhere, moved onto the others' (its rows up to a constant angle: no N-1 of IEEE 14
+    strands either reference, so its rows are its own analysis' otherwise)."""
+    grids = [s.grid for s in ieee14_dist_day]
+    ctgs = [_n1(g) for g in grids]
+    union, session, _ = _multi(grids, ctgs, linear_solver)
+    acted = _same_rows(union, session, grids, ctgs, linear_solver, up_to_an_angle=True)
+    assert acted > 0, "the loops never acted: nothing compared"
+
+
+def test_distributed_and_single_slack_grids_are_refused(ieee14_dist_day, ieee14_outer_day):
+    grids = [ieee14_dist_day[0].grid, ieee14_outer_day[0].grid]
+    union = GridUnion.build(grids)
+    with pytest.raises(ValueError):
+        _gpusim2grid._multi_grid_session(  # pyright: ignore[reportPrivateUsage]
+            grids, [m.tolist() for m in union.solver_to_union], [m.tolist() for m in union.branch_to_union],
+            union.n_bus, outer_loops=True)
 
 
 def test_one_outer_grid_is_its_own_analysis(ieee14_outer_day):

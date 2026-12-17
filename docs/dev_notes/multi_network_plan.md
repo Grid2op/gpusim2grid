@@ -264,8 +264,24 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   `set_hold_frozen_regulators` holds): their outputs are a `[P x n_ctrl]` table
   (`AcPfNrState::d_vc_qoff`, 0 for a grid holding none), read by snapshot like the other tables;
   a loaded slot starts from its own grid's row (`ContingencyBatch::gather_by_snapshot`).
-- **Refused in v1**: the host backend, `NROuterDist_*` (per-slot slack weights), BranchControl /
-  ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients,
+- **`NROuterDist_*`** (2026-12-17): the union `Layout::slack_bus` is the driver base state's
+  slack participants (every grid's, `slack_participant_buses` on the union, its order); each model
+  writes its weights over its own participants and `write_controls` scatters them onto the union's
+  (`slackmap_`, 0 on another grid's participant: no share), the gathered `slack_absorbed` goes back
+  as is. One angle reference (`common_outer_reference`, `multi_grid_bridge.cpp`): lightsim2grid
+  picks the slack generator per snapshot (on the PtFige day of 2024-05-20, 08:00 already holds
+  its angle elsewhere than 00:00), so the grids' outer ledgers move (`move_reference`) to the reference most grids
+  use, when every grid has it among its slack participants (else the lowest union bus every grid
+  has there; none: refused); each grid's model keeps its own ledger -- the solution rotates by a
+  constant, the loops decide on magnitudes and angle differences. A row stranding the batch's
+  reference is not simulated, as a grid's own analysis on that reference. Distributed- and
+  single-slack grids are not mixed (refused). Pinned on `ieee14_dist_series` (participants
+  differing between grids, the reference's too; units parked in the middle of rows; one grid
+  with another slack generator, moved), cuDSS and own LU. A grid's participants are some of the
+  driver's (a participant bus it lacks has no P row there): its weights go over the driver's
+  table, 0 on the others (`snap_slack_w_`). PtFige day, 200 contingencies per hour, own LU: every
+  row its grid's (statuses, Newton / outer iterations; V 2e-12), 1.6 s end to end vs 2.1 s.
+- **Refused in v1**: the host backend, BranchControl / ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients,
   strategy resume points.
 - Pinned in `tests/python/multi_grid/test_multi_outer.py`: every row = its grid's own
   `ContingencyAnalysisGPU(outer_loops=True, outer_loops_backend="device")` row (status, Newton
@@ -276,14 +292,13 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
 ## 4. Known limitations (kept up to date: update with every step)
 
 As of step 4 and the facade (2026-12-16; `init_from_n_powerflow`, the run options, the
-contingencies by name and the limit violations the night after). "Refused" = a clear error at construction, never a wrong result.
+contingencies by name and the limit violations the night after; `NROuterDist_*` 2026-12-17). "Refused" = a clear error at construction, never a wrong result.
 
 **Refused, could come on the same structure**
 
 | limitation | where | what it would take |
 |---|---|---|
 | `outer_loops_backend="host"` | binding | the composite hook's per-slot host methods (load / controls / on_solved / move) split by snapshot as its device methods are |
-| `NROuterDist_*` grids (distributed slack inside the inner Newton) | `MultiGridOuterHook` | a union `Layout::slack_bus` (every grid's participants), the models' per-slot slack weights scattered onto it in `write_controls` (0 elsewhere) |
 | BranchControl / ShuntControl (PhaseControl, TransformerVoltageControl, ShuntVoltageControl) | `merge_ledgers`, `adopt_snapshot_features`, the hook | the outer ledgers' merge of their rows / columns, the `bc_*` / `sc_*` tables by snapshot, per-snapshot tap / shunt reset |
 | grids with different unrealistic-voltage bands (loaded with other OLF parameters) | the hook | the band per snapshot in `oc_unrealistic_kernel` |
 | several slack participants per grid, none common to every grid (plain Newton) | `extract_multi_grid_inputs` | dummy rows so each grid keeps its own reference (proposed, also removes the reference move below) |
@@ -299,9 +314,11 @@ contingencies by name and the limit violations the night after). "Refused" = a c
 
 **Accepted, worth knowing**
 
-- **Reference move.** With several participants and one common to every grid, every grid's angle
-  reference moves to it: a row's angles then differ from its own grid's reference by that row's
-  constant (|V| and flows unchanged). Dummy rows (above) would remove it.
+- **Reference move.** With several participants and one common to every grid (a plain Newton, or
+  `NROuterDist_*` grids whose slack generators differ), every grid's angle reference moves to it: a
+  row's angles then differ from its own grid's reference by that row's constant (|V| and flows
+  unchanged), and a row stranding that bus is not simulated where its grid's own analysis would
+  be. Dummy rows (above) would remove it.
 - **Bus key** = (voltage level, rank of the bus in it): a split shifts the ranks after it, so the
   union grows (a cost, never a result). A key by smallest busbar section would keep it minimal;
   `GridUnion.build(keys=...)` takes one.
