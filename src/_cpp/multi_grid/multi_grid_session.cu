@@ -516,12 +516,17 @@ CplxVect MultiGridContingencySession::get_V_rows(const std::vector<int>& rows) c
     solver_->cs.synchronize();
     const int n_rows = static_cast<int>(solver_->n_contingencies);
     CplxVect out(static_cast<Eigen::Index>(rows.size()) * n_union_bus_);
-    static_assert(sizeof(cudaComplexType) == sizeof(eigen_cplx_type), "complex layouts differ");
+    // the device's precision (float in an FP32 build) to the host's
+    const size_t nb = static_cast<size_t>(n_union_bus_);
+    std::vector<cudaComplexType> h(nb);
     for (size_t i = 0; i < rows.size(); ++i) {
         if (rows[i] < 0 || rows[i] >= n_rows) throw std::out_of_range("get_V_rows: a row out of range");
-        cudaMemcpy(out.data() + i * static_cast<size_t>(n_union_bus_),
-                   thrust::raw_pointer_cast(solver_->d_V_results.data()) + static_cast<size_t>(rows[i]) * n_union_bus_,
-                   sizeof(cudaComplexType) * static_cast<size_t>(n_union_bus_), cudaMemcpyDeviceToHost);
+        const cudaError_t err = cudaMemcpy(
+            h.data(), thrust::raw_pointer_cast(solver_->d_V_results.data()) + static_cast<size_t>(rows[i]) * nb,
+            sizeof(cudaComplexType) * nb, cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) throw std::runtime_error(std::string("get_V_rows: ") + cudaGetErrorString(err));
+        for (size_t j = 0; j < nb; ++j)
+            out[static_cast<Eigen::Index>(i * nb + j)] = eigen_cplx_type(h[j].x, h[j].y);
     }
     return out;
 }
