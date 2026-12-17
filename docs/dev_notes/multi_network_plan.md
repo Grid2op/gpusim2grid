@@ -317,11 +317,18 @@ contingencies by name and the limit violations the night after; `NROuterDist_*` 
 | limit violations: the operational `violation_threshold` scaling, records on BATCH_UNSUPPORTED rows | not exposed | as `ContingencyAnalysisGPU` (`ViolationThresholdFacadeMixin`) |
 | chunked scheduling, `handle_disconnected_grid=False` | not exposed by the facade (the session takes them, untested) | a test each against `ContingencyAnalysisGPU` |
 | `calibrate_tail_cudss` | refused (`NotImplementedError`) | measure on one grid's `ContingencyAnalysisGPU` (the union system is that size) |
-| contingencies tripping elements other than branches (generators, loads, shunts, HVDC...) | not exposed | `ContingencyBatch`'s element trips per snapshot |
+| rows taking out static generators, storage units, SVCs, HVDC lines | `element_rows` (ValueError) | their `MoreTrips` per snapshot, as the loads / generators (2026-12-17: branches at one or both ends, shunts, loads, generators are rows of the session, `set_rows`) |
+| a generator trip without the outer loops | the row (NOT_SIMULATED, `row_reasons`) | the buses it releases reserved per grid on the union ledger (`add_switchable_vm_buses` on each grid's, merged) and per-row slack weights per snapshot |
+| element contingencies and strategies on the facade | session only (`set_rows`) | remedial step 1, in progress |
 | reruns with the outer loops build a new driver (one ANALYSIS per `compute()`; without them, same settings and rows reuse it) | the session | as `ContingencyAnalysisSession`, which goes cold there too: the outer hook's repeated runs on one driver, tested |
 
 **Accepted, worth knowing**
 
+- **cuDSS is not run-to-run reproducible on a multi-grid batch** (2026-12-17): the same NROuterDist
+  batch gave a row 3 or 4 Newton iterations from one run to the next (it sits at the tolerance where
+  "already converged, no step" decides); on own LU 8 runs were identical, and each grid's own
+  `ContingencyAnalysisGPU` on cuDSS too. `CUDSS_CONFIG_DETERMINISTIC_MODE` is not set (an option
+  to measure first); the NROuterDist parity test runs on own LU.
 - **Reference move.** With several participants and one common to every grid (a plain Newton, or
   `NROuterDist_*` grids whose slack generators differ), every grid's angle reference moves to it: a
   row's angles then differ from its own grid's reference by that row's constant (|V| and flows

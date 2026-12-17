@@ -92,9 +92,11 @@ public:
     MultiGridContingencySession(const MultiGridContingencySession&) = delete;
     MultiGridContingencySession& operator=(const MultiGridContingencySession&) = delete;
 
-    // The contingencies of every grid: branch_ids[p][c] the branches (grid p's own ids,
-    // lines then trafos) contingency c of grid p trips. Rows: grid 0's, then grid 1's ...
-    void set_contingencies(const std::vector<std::vector<std::vector<int>>>& branch_ids);
+    // The rows of every grid: rows[p] what each row of grid p takes out, in its own ids (see
+    // SnapshotRowLists: contingencies, strategies). Rows: grid 0's, then grid 1's ... A row that
+    // cannot run yet is not simulated, its reason in row_reasons().
+    void set_rows(const std::vector<SnapshotRowLists>& rows);
+    const std::vector<std::string>& row_reasons() const { return row_reason_; }
 
     BatchTimings run();
 
@@ -173,7 +175,12 @@ private:
     std::vector<unsigned char>                   pin_;                   // [P x n_pin] 1: absent in that grid
     std::vector<int>                             snap_of_row_;
     std::vector<Contingency>                     rows_;
-    std::vector<std::vector<int>>                own_branches_;          // per row, its grid's own branch ids
+    std::vector<std::vector<int>>                own_branches_;          // per row, the own branches it opens
+    std::vector<std::vector<int>>                row_loads_, row_gens_;  // per row, own ids
+    std::vector<std::vector<int>>                row_pv_to_pq_;          // per row, own buses it releases
+    std::vector<std::vector<int>>                row_vc_tripped_;        // per row, own ledger controllers
+    std::vector<std::vector<std::pair<int, std::complex<double>>>> row_sbus_;   // per row, union buses
+    std::vector<std::string>                     row_reason_;
     std::shared_ptr<MultiGridOuterHook>          outer_;
     std::unique_ptr<MultiGridDeviceData>         dev_;
     std::unique_ptr<BatchPfDriver<ContingencyBatch>> solver_;

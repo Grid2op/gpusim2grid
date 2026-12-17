@@ -20,6 +20,7 @@ from ..contingency_analysis._scheduling import (
     SchedulingEngineMixin,
     resolve_scheduling,
 )
+from ._rows import branch_rows
 from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 
 if TYPE_CHECKING:
@@ -484,7 +485,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
 
     # ---- helpers
     def _set(self, lists: list[list[list[int]]], names: list[tuple[BranchKey, ...]] | None) -> None:
-        self._s.set_contingencies(lists)
+        self._s.set_rows(branch_rows(lists))
         self._contingencies = lists
         self._names = names
         self._row0 = np.concatenate([[0], np.cumsum([len(c) for c in lists])]).astype(np.int64)
