@@ -654,9 +654,10 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         # a spare bus is at its parent's voltage level
         vn_own: FloatArray = np.asarray(vn, dtype=np.float64)
         parents: IntArray = np.asarray(self._spares[p][0], dtype=np.int64)
-        vn_all: FloatArray = np.empty(vn_own.shape[0] + parents.shape[0], dtype=np.float64)
-        vn_all[:vn_own.shape[0]] = vn_own
-        vn_all[vn_own.shape[0]:] = vn_own[parents]
+        n_own = int(vn_own.shape[0])
+        vn_all: FloatArray = np.empty(n_own + int(parents.shape[0]), dtype=np.float64)
+        vn_all[:n_own] = vn_own
+        vn_all[n_own:] = vn_own[parents]
         for i, r in enumerate(int(x) for x in picked):
             i_or[i, opened[r]] = 0.
             i_ex[i, opened[r]] = 0.
@@ -886,9 +887,10 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         buses, then its spare buses."""
         base: IntArray = np.asarray(self._grids[p].id_ac_solver_to_me(), dtype=np.int64)
         spare: IntArray = np.asarray(self._spares[p][2], dtype=np.int64)
-        out: IntArray = np.empty(base.shape[0] + spare.shape[0], dtype=np.int64)
-        out[:base.shape[0]] = base
-        out[base.shape[0]:] = spare
+        n_base = int(base.shape[0])
+        out: IntArray = np.empty(n_base + int(spare.shape[0]), dtype=np.int64)
+        out[:n_base] = base
+        out[n_base:] = spare
         return out
 
     def _branch_key(self, b: BranchName) -> BranchKey:
