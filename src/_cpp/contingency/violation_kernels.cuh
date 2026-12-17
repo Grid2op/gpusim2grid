@@ -212,6 +212,38 @@ __global__ void check_limit_violations_kernel(
     long long snap_branch_stride = 0);
 
 // -----------------------------------------------------------------------------
+// max_loading_rows_kernel -- per solved row, the highest |I| / limit over the branches and their
+// two sides and the branch reaching it, reduced on the device from the rows' converged V
+// (d_V_results, by original row) without storing their flows: one block of VIOL_BLOCK threads per
+// ACTIVE row (grid n_active). The currents are check_limit_violations_kernel's (the same helper:
+// tripped-branch table, the rows' own blocks; a multi-grid batch's per-snapshot tables at
+// snap_branch_stride, d_snap_of_active). Limits in kA, [n_snap x n_branches], NaN / <= 0 ignored;
+// d_branch_id the branch id reported (and ranking ties: the lowest), -1 a branch to skip (null:
+// the index). Writes d_rho / d_branch at the row's original index (NaN / -1: no limited branch).
+// -----------------------------------------------------------------------------
+__global__ void max_loading_rows_kernel(
+    const cudaComplexType* __restrict__ d_V_results,
+    const int*             __restrict__ d_active_to_orig,
+    const int*             __restrict__ d_snap_of_active,
+    int n_active,
+    const int*             __restrict__ d_branch_from,
+    const int*             __restrict__ d_branch_to,
+    const cudaComplexType* __restrict__ d_yff_eff,
+    const cudaComplexType* __restrict__ d_yft_eff,
+    const cudaComplexType* __restrict__ d_ytf_eff,
+    const cudaComplexType* __restrict__ d_ytt_eff,
+    const cuda_real_type*  __restrict__ d_base_current_A,
+    const cuda_real_type*  __restrict__ d_base_current_ex_A,
+    const double*          __restrict__ d_lim1_ka,
+    const double*          __restrict__ d_lim2_ka,
+    const int*             __restrict__ d_branch_id,
+    TrippedBranchTable     trip_table,
+    int n_bus, int n_branches,
+    long long snap_branch_stride,
+          double*          __restrict__ d_rho,
+          int*             __restrict__ d_branch);
+
+// -----------------------------------------------------------------------------
 // check_bus_q_violations_kernel  (compute_physical_violations, lightsim2grid
 // PR #206 parity -- see BusQCheck.hpp there and bus_q_check_data.hpp here)
 //

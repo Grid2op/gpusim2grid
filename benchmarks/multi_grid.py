@@ -138,6 +138,10 @@ def main(args: argparse.Namespace) -> None:
           f"(tail {t.n_tail_rounds}), occupancy {t.occupancy:.2f}")
     print("  phases (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in _phases(t).items()))
     print("  build (wall ms): " + ", ".join(f"{k} {v:.0f}" for k, v in mg.build_timings.items()))
+    t0 = time.perf_counter()
+    rho = np.concatenate([mg.get_max_loading(p)[0] for p in range(mg.n_grids)])
+    print(f"  get_max_loading (every row, reduced on the device): {1e3 * (time.perf_counter() - t0):.0f} ms, "
+          f"{int(np.isfinite(rho).sum())} rows with a limited branch")
 
     if args.skip_per_grid:
         return

@@ -3799,6 +3799,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
                           if (v < 1) throw std::invalid_argument("violation_capacity must be >= 1");
                           s.opt.violation_capacity = v;
                       })
+        .def_property("violation_threshold", [](const MGS& s) { return s.opt.violation_threshold; },
+                      [](MGS& s, double v) {
+                          if (!(v > 0. && v <= 1.))
+                              throw std::invalid_argument("violation_threshold must be in ]0, 1]");
+                          s.opt.violation_threshold = v;
+                      })
+        .def("compute_max_loading", &MGS::compute_max_loading,
+             "Per row of the last run: (rho, branch), the highest |I| / limit over the branches and "
+             "their two sides (the grids' own current limits, not the threshold's) and the branch "
+             "reaching it (its grid's own id), reduced on the device; NaN / -1: none.")
         .def_property_readonly("build_ms", [](const MGS& s) { return s.build_ms; },
                                "The construction's wall time by phase: (phase, ms) pairs, in order.")
         .def_property_readonly("driver_build_counter", &MGS::driver_build_counter,

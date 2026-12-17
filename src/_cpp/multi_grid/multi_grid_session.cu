@@ -11,6 +11,7 @@
 #include "../contingency/batch_sources/contingency_batch.cuh"
 #include "multi_grid_session.hpp"
 
+#include <cmath>
 #include <limits>
 
 #include <algorithm>
@@ -25,6 +26,9 @@
 #include "../mask_config_builder.cuh"  // build_mask_config
 #include "multi_grid_outer_hook.hpp"
 #include "../contingency/stream_feed.cuh"   // StreamFeed, stream_groups
+#include "../contingency/violation_kernels.cuh"   // max_loading_rows_kernel, VIOL_BLOCK
+#include "../contingency/limit_violation_types.hpp"
+#include "../cuda_utils.h"   // upload_h2d
 
 namespace multi_grid {
 
@@ -557,46 +561,130 @@ BatchDriverConfig MultiGridContingencySession::_current_config() const
 
 // Every grid's branch data and limits on the union numbering, one grid after the other: a
 // branch a grid lacks has no ends (-1) and no limit; a bus it lacks, no limit (1 pu there).
-void MultiGridContingencySession::_setup_violations()
+void MultiGridContingencySession::_branch_tables()
 {
+    if (n_ub_ > 0) return;
     const std::size_t P = graphs_.size();
     int n_ub = 0;
     for (const SnapshotGraph& g : graphs_)
         for (int u : g.branch_to_union) n_ub = std::max(n_ub, u + 1);
     n_ub = std::max(n_ub, 1);
     const Eigen::Index nb = n_ub, nbus = n_union_bus_;
+    const Eigen::Index Pi = static_cast<Eigen::Index>(P);
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    Eigen::VectorXi from = Eigen::VectorXi::Constant(static_cast<Eigen::Index>(P) * nb, -1), to = from;
-    CplxVect y[4];
-    for (auto& v : y) v = CplxVect::Zero(static_cast<Eigen::Index>(P) * nb);
-    RealVect vn = RealVect::Ones(static_cast<Eigen::Index>(P) * nbus);
-    RealVect vmin = RealVect::Constant(static_cast<Eigen::Index>(P) * nbus, nan), vmax = vmin;
-    RealVect lim1 = RealVect::Constant(static_cast<Eigen::Index>(P) * nb, nan), lim2 = lim1;
+    br_from_ = Eigen::VectorXi::Constant(Pi * nb, -1);
+    br_to_ = br_from_;
+    br_id_ = br_from_;
+    for (auto& v : br_y_) v = CplxVect::Zero(Pi * nb);
+    bus_vn_ = RealVect::Ones(Pi * nbus);
+    bus_vmin_ = RealVect::Constant(Pi * nbus, nan);
+    bus_vmax_ = bus_vmin_;
+    br_lim1_ = RealVect::Constant(Pi * nb, nan);
+    br_lim2_ = br_lim1_;
     for (std::size_t p = 0; p < P; ++p) {
         const SnapshotGraph& g = graphs_[p];
         const Eigen::Index ob = static_cast<Eigen::Index>(p) * nbus, ol = static_cast<Eigen::Index>(p) * nb;
         for (std::size_t b = 0; b < g.solver_to_union.size(); ++b) {
             const Eigen::Index u = ob + g.solver_to_union[b];
             const Eigen::Index i = static_cast<Eigen::Index>(b);
-            vn(u) = g.bus_vn_kv(i);
-            if (g.bus_vmin_kv.size() > i) { vmin(u) = g.bus_vmin_kv(i); vmax(u) = g.bus_vmax_kv(i); }
+            bus_vn_(u) = g.bus_vn_kv(i);
+            if (g.bus_vmin_kv.size() > i) { bus_vmin_(u) = g.bus_vmin_kv(i); bus_vmax_(u) = g.bus_vmax_kv(i); }
         }
         const CplxVect* src[4] = {&g.yff_eff, &g.yft_eff, &g.ytf_eff, &g.ytt_eff};
         for (std::size_t k = 0; k < g.branch_to_union.size(); ++k) {
             const Eigen::Index i = static_cast<Eigen::Index>(k);
             const Eigen::Index l = ol + g.branch_to_union[k];
             const int f = g.branch_from(i), t = g.branch_to(i);
-            from(l) = f >= 0 ? g.solver_to_union[static_cast<std::size_t>(f)] : -1;
-            to(l) = t >= 0 ? g.solver_to_union[static_cast<std::size_t>(t)] : -1;
-            for (int j = 0; j < 4; ++j) y[j](l) = (*src[j])(i);
-            if (g.limit_a1_ka.size() > i) { lim1(l) = g.limit_a1_ka(i); lim2(l) = g.limit_a2_ka(i); }
+            br_from_(l) = f >= 0 ? g.solver_to_union[static_cast<std::size_t>(f)] : -1;
+            br_to_(l) = t >= 0 ? g.solver_to_union[static_cast<std::size_t>(t)] : -1;
+            br_id_(l) = static_cast<int>(k);
+            for (int j = 0; j < 4; ++j) br_y_[j](l) = (*src[j])(i);
+            if (g.limit_a1_ka.size() > i) { br_lim1_(l) = g.limit_a1_ka(i); br_lim2_(l) = g.limit_a2_ka(i); }
         }
     }
-    solver_->upload_snapshot_branch_admittances(static_cast<int>(P), from, to, y[0], y[1], y[2], y[3], vn,
-                                                graphs_[0].sn_mva);
+    n_ub_ = n_ub;
+}
+
+void MultiGridContingencySession::_upload_branch_tables()
+{
+    _branch_tables();
+    solver_->upload_snapshot_branch_admittances(static_cast<int>(graphs_.size()), br_from_, br_to_, br_y_[0],
+                                                br_y_[1], br_y_[2], br_y_[3], bus_vn_, graphs_[0].sn_mva);
+}
+
+void MultiGridContingencySession::_setup_violations()
+{
+    _upload_branch_tables();
+    // the limits the checks use at violation_threshold (lightsim2grid's effective limits)
+    const double t = opt.violation_threshold;
+    viol_threshold_ = t;
+    RealVect vmin = bus_vmin_, vmax = bus_vmax_, lim1 = br_lim1_, lim2 = br_lim2_;
+    if (t != 1.0) {
+        for (Eigen::Index b = 0; b < vmin.size(); ++b) {
+            const double lo = bus_vmin_(b), hi = bus_vmax_(b);
+            if (std::isfinite(lo) && std::isfinite(hi) && lo > hi)
+                throw std::runtime_error("MultiGridContingencySession: inconsistent voltage limits (vmin > vmax)");
+            double anchor = bus_vn_(b);
+            if (std::isfinite(lo)) anchor = std::max(anchor, lo);
+            if (std::isfinite(hi)) anchor = std::min(anchor, hi);
+            vmin(b) = t * lo + (1.0 - t) * anchor;
+            vmax(b) = t * hi + (1.0 - t) * anchor;
+        }
+        lim1 *= t;
+        lim2 *= t;
+    }
     // n_lines = every union branch: the records name a union branch (the facade maps it back)
     solver_->set_violation_limits(vmin, vmax, lim1, lim2, opt.violation_tol, opt.violation_rel_tol,
-                                  opt.violation_capacity, n_ub);
+                                  opt.violation_capacity, n_ub_);
+}
+
+std::pair<RealVect, std::vector<int>> MultiGridContingencySession::compute_max_loading()
+{
+    if (!solver_) throw std::runtime_error("MultiGridContingencySession::compute_max_loading: run() first");
+    _upload_branch_tables();
+    const int n_rows = static_cast<int>(rows_.size());
+    const auto& src = solver_->source_;
+    const std::vector<int>& a2o = src.active_to_orig();
+    const int n_active = static_cast<int>(a2o.size());
+    const cudaStream_t cs = static_cast<cudaStream_t>(solver_->cs);
+    thrust::device_vector<double> d_l1, d_l2;
+    thrust::device_vector<int> d_id, d_a2o;
+    upload_h2d(d_l1, br_lim1_.data(), static_cast<size_t>(br_lim1_.size()), cs);
+    upload_h2d(d_l2, br_lim2_.data(), static_cast<size_t>(br_lim2_.size()), cs);
+    upload_h2d(d_id, br_id_.data(), static_cast<size_t>(br_id_.size()), cs);
+    upload_h2d(d_a2o, a2o.data(), a2o.size(), cs);
+    thrust::device_vector<double> d_rho(static_cast<size_t>(std::max(n_rows, 1)),
+                                        std::numeric_limits<double>::quiet_NaN());
+    thrust::device_vector<int> d_br(static_cast<size_t>(std::max(n_rows, 1)), -1);
+    if (n_active > 0)
+        max_loading_rows_kernel<<<static_cast<unsigned>(n_active), VIOL_BLOCK, 0, cs>>>(
+            thrust::raw_pointer_cast(solver_->d_V_results.data()), thrust::raw_pointer_cast(d_a2o.data()),
+            src.snaps_.snap_of_active(), n_active,
+            thrust::raw_pointer_cast(solver_->d_branch_from.data()),
+            thrust::raw_pointer_cast(solver_->d_branch_to.data()),
+            thrust::raw_pointer_cast(solver_->d_yff_eff.data()),
+            thrust::raw_pointer_cast(solver_->d_yft_eff.data()),
+            thrust::raw_pointer_cast(solver_->d_ytf_eff.data()),
+            thrust::raw_pointer_cast(solver_->d_ytt_eff.data()),
+            thrust::raw_pointer_cast(solver_->d_base_current_A.data()),
+            thrust::raw_pointer_cast(solver_->d_base_current_ex_A.data()),
+            thrust::raw_pointer_cast(d_l1.data()), thrust::raw_pointer_cast(d_l2.data()),
+            thrust::raw_pointer_cast(d_id.data()), src.tripped_branch_table(),
+            n_union_bus_, n_ub_, static_cast<long long>(n_ub_),
+            thrust::raw_pointer_cast(d_rho.data()), thrust::raw_pointer_cast(d_br.data()));
+    RealVect rho(n_rows);
+    std::vector<int> branch(static_cast<size_t>(n_rows));
+    if (n_rows > 0) {
+        cudaMemcpyAsync(rho.data(), thrust::raw_pointer_cast(d_rho.data()), sizeof(double) * static_cast<size_t>(n_rows),
+                        cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(branch.data(), thrust::raw_pointer_cast(d_br.data()), sizeof(int) * static_cast<size_t>(n_rows),
+                        cudaMemcpyDeviceToHost, cs);
+    }
+    cudaStreamSynchronize(cs);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("MultiGridContingencySession::compute_max_loading: ") + cudaGetErrorString(e));
+    return {rho, branch};
 }
 
 MultiGridContingencySession::Violations MultiGridContingencySession::get_violations() const
@@ -629,6 +717,25 @@ MultiGridContingencySession::Violations MultiGridContingencySession::get_violati
     v.type = ints(s.d_viol_type);
     v.value = reals(s.d_viol_value);
     v.limit = reals(s.d_viol_limit);
+    // the configured limit in every voltage / current record (the kernel wrote the threshold's)
+    if (viol_threshold_ != 1.0 && v.count.size() > 0) {
+        const Eigen::Index stride = v.type.size() / v.count.size();
+        const Eigen::Index nbus = n_union_bus_, nb = n_ub_;
+        for (Eigen::Index r = 0; r < v.count.size(); ++r) {
+            const Eigen::Index p = snap_of_row_[static_cast<size_t>(r)];
+            for (Eigen::Index k = r * stride; k < r * stride + std::max(0, v.count(r)); ++k) {
+                const int id = v.element_id(k);
+                switch (static_cast<LimitViolationType>(v.type(k))) {
+                case LimitViolationType::LOW_VOLTAGE:  v.limit(k) = bus_vmin_(p * nbus + id); break;
+                case LimitViolationType::HIGH_VOLTAGE: v.limit(k) = bus_vmax_(p * nbus + id); break;
+                case LimitViolationType::CURRENT:
+                    v.limit(k) = (v.side(k) == 1 ? br_lim1_ : br_lim2_)(p * nb + id);
+                    break;
+                default: break;
+                }
+            }
+        }
+    }
     return v;
 }
 

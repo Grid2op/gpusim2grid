@@ -290,6 +290,14 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   The driver now hands it its host list (`DeviceOuterHook::write_controls`' `h_slots`):
   14 ms, `residual` 1.93 s, compute unchanged (13.1 s).
 - **Refused in v1**: the host backend, BranchControl / ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients.
+- **Results** (remedial step 4): `violation_threshold` (the session moves the limits it checks and
+  writes each grid's configured one back into the records), `get_max_loading` (one block per
+  active row reduces |I| / limit on the device from `d_V_results`, the violation kernel's current
+  helper, no flow stored: 0.53 s for the full PtFige day's 253k rows; the single-grid analysis
+  still stores every row's flows first and could take it), `ResultRows` on the per-grid getters,
+  `get_strategy_ran`. The rows are stored by column (`GridRows`: a day of N-1 is one branch list
+  per row, not ten): building the full day's rows went 252 ms -> 3.0 s with step 1's element
+  rows, 0.43 s since.
 - **Strategy resume points** (remedial step 3): `MultiGridOuterHook::set_row_resume` splits the
   batch's points by snapshot, each model keeping and resuming its own rows (a point is a row of
   the same grid); `export_points` already passed each model its own rows. On IEEE 14 the warm
@@ -324,7 +332,6 @@ contingencies by name and the limit violations the night after; `NROuterDist_*` 
 | rows taking out static generators, storage units, SVCs, HVDC lines | `element_rows` (ValueError) | their `MoreTrips` per snapshot, as the loads / generators (2026-12-17: branches at one or both ends, shunts, loads, generators are rows of the session, `set_rows`) |
 | a generator trip without the outer loops | the row (NOT_SIMULATED, `row_reasons`) | the buses it releases reserved per grid on the union ledger (`add_switchable_vm_buses` on each grid's, merged) and per-row slack weights per snapshot |
 | strategies moving elements to other buses (spare buses) | the row (NOT_SIMULATED, "bus moves need the union pattern") | remedial step 5: each grid's spare buses merged into the union |
-| `get_max_loading`, `violation_threshold`, `ResultRows`, `get_strategy_ran` | not exposed | remedial step 4 |
 | reruns with the outer loops build a new driver (one ANALYSIS per `compute()`; without them, same settings and rows reuse it) | the session | as `ContingencyAnalysisSession`, which goes cold there too: the outer hook's repeated runs on one driver, tested |
 
 **Accepted, worth knowing**
