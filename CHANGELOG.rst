@@ -3,6 +3,8 @@ Change Log
 
 [0.4.1] (unreleased)
 --------------------
+- [FIXED] ``Action.apply_to`` opens one end of a branch alone again: lightsim2grid 1.3.2's ``deactivate_*_side*``
+  opens both while the grid synchronises the ends (its default), so half-open branches came out disconnected.
 - [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
 - [ADDED] ``gpusim2grid.enums``: str enums of the string options (``Strategy``, ``Scheduling``, ``LinearSolverKind``...),
   exported at top level; a member is its string, so the facades take either.
