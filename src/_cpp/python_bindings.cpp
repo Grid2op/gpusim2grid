@@ -3691,15 +3691,29 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readonly("type", &MGS::Violations::type)
         .def_readonly("value", &MGS::Violations::value)
         .def_readonly("limit", &MGS::Violations::limit);
+    pybind11::class_<multi_grid::SnapshotRowLists>(m, "MultiGridRowLists",
+        "One grid's rows in a multi-grid batch, its own ids: per row the branches it opens at both "
+        "ends, at side 1 / side 2 only, the shunts, loads and generators it takes out, and Ybus value "
+        "changes (row, col, re, im) in its solver numbering, subtracted (a transformer's new tap). "
+        "A list left empty is none on every row; otherwise one entry per row.")
+        .def(pybind11::init<>())
+        .def_readwrite("branches", &multi_grid::SnapshotRowLists::branches)
+        .def_readwrite("side1", &multi_grid::SnapshotRowLists::side1)
+        .def_readwrite("side2", &multi_grid::SnapshotRowLists::side2)
+        .def_readwrite("shunts", &multi_grid::SnapshotRowLists::shunts)
+        .def_readwrite("loads", &multi_grid::SnapshotRowLists::loads)
+        .def_readwrite("gens", &multi_grid::SnapshotRowLists::gens)
+        .def_readwrite("triplets", &multi_grid::SnapshotRowLists::triplets);
     pybind11::class_<multi_grid::MultiGridContingencySession,
                      std::shared_ptr<multi_grid::MultiGridContingencySession>>(
         m, "_MultiGridContingencySession",
         "P solved grids' contingency analyses in ONE batch, every grid on the union system "
         "of their Jacobians (multi_grid/), each row its own grid's contingency. Results on the "
         "union numbering; rows grid by grid.")
-        .def("set_contingencies", &multi_grid::MultiGridContingencySession::set_contingencies,
-             pybind11::arg("branch_ids"),
-             "branch_ids[p][c]: the branches (grid p's own ids, lines then trafos) its contingency c trips")
+        .def("set_rows", &multi_grid::MultiGridContingencySession::set_rows, pybind11::arg("rows"),
+             "rows[p]: grid p's rows (MultiGridRowLists, its own ids); rows grid by grid")
+        .def_property_readonly("row_reasons", &multi_grid::MultiGridContingencySession::row_reasons,
+             "Per row, why it is not simulated because the batch cannot run it yet ('' otherwise)")
         .def("run", &multi_grid::MultiGridContingencySession::run, pybind11::call_guard<pybind11::gil_scoped_release>())
         .def_property_readonly("n_snapshots", &multi_grid::MultiGridContingencySession::n_snapshots)
         .def_property_readonly("n_bus", &multi_grid::MultiGridContingencySession::n_bus)

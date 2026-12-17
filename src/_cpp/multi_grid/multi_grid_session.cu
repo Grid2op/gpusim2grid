@@ -249,24 +249,50 @@ MultiGridContingencySession::~MultiGridContingencySession() = default;
 
 int MultiGridContingencySession::dim_J() const { return driver_base_->dim_J; }
 
-void MultiGridContingencySession::set_contingencies(const std::vector<std::vector<std::vector<int>>>& branch_ids)
+void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& lists)
 {
-    if (branch_ids.size() != graphs_.size())
-        throw std::invalid_argument("MultiGridContingencySession::set_contingencies: one list per grid");
+    if (lists.size() != graphs_.size())
+        throw std::invalid_argument("MultiGridContingencySession::set_rows: one list per grid");
+    const bool outer = static_cast<bool>(outer_);
     std::vector<Contingency> rows;
     std::vector<int> snap;
+    std::vector<std::vector<int>> opened, loads, gens, pv_to_pq, vc_tripped;
+    std::vector<std::vector<std::pair<int, std::complex<double>>>> sbus;
+    std::vector<std::string> reason;
     for (std::size_t p = 0; p < graphs_.size(); ++p) {
-        std::vector<Contingency> r = build_snapshot_rows(graphs_[p], dev_->cfg[p], branch_ids[p],
-                                                         opt.handle_disconnected_grid);
-        snap.insert(snap.end(), r.size(), static_cast<int>(p));
-        for (Contingency& c : r) rows.push_back(std::move(c));
+        const SnapshotRowLists& L = lists[p];
+        SnapshotRows b = build_snapshot_rows(graphs_[p], dev_->cfg[p], L, opt.handle_disconnected_grid,
+                                             outer ? &in_.own_ledgers[p] : nullptr);
+        const std::size_t n = L.size();
+        snap.insert(snap.end(), n, static_cast<int>(p));
+        for (std::size_t r = 0; r < n; ++r) {
+            // what its loops see it open: every branch, at both ends or one
+            std::vector<int> o = L.branches[r];
+            if (!L.side1.empty()) o.insert(o.end(), L.side1[r].begin(), L.side1[r].end());
+            if (!L.side2.empty()) o.insert(o.end(), L.side2[r].begin(), L.side2[r].end());
+            std::sort(o.begin(), o.end());
+            o.erase(std::unique(o.begin(), o.end()), o.end());
+            const bool runs = b.reason[r].empty();
+            opened.push_back(std::move(o));
+            loads.push_back(runs && !L.loads.empty() ? L.loads[r] : std::vector<int>());
+            gens.push_back(runs && !L.gens.empty() ? L.gens[r] : std::vector<int>());
+            vc_tripped.push_back(b.rows[r].vc_tripped);
+            rows.push_back(std::move(b.rows[r]));
+        }
+        for (auto& v : b.pv_to_pq) pv_to_pq.push_back(std::move(v));
+        for (auto& v : b.sbus) sbus.push_back(std::move(v));
+        for (auto& v : b.reason) reason.push_back(std::move(v));
     }
     solver_.reset();
     rows_ = std::move(rows);
     snap_of_row_ = std::move(snap);
-    own_branches_.clear();
-    for (const auto& per_grid : branch_ids)
-        for (const auto& c : per_grid) own_branches_.push_back(c);
+    own_branches_ = std::move(opened);
+    row_loads_ = std::move(loads);
+    row_gens_ = std::move(gens);
+    row_pv_to_pq_ = std::move(pv_to_pq);
+    row_vc_tripped_ = std::move(vc_tripped);
+    row_sbus_ = std::move(sbus);
+    row_reason_ = std::move(reason);
 }
 
 std::vector<int> MultiGridContingencySession::disconnected() const
@@ -286,7 +312,7 @@ std::vector<std::vector<int>> MultiGridContingencySession::masked_buses() const
 
 BatchTimings MultiGridContingencySession::run()
 {
-    if (rows_.empty()) throw std::runtime_error("MultiGridContingencySession::run: no contingency (set_contingencies)");
+    if (rows_.empty()) throw std::runtime_error("MultiGridContingencySession::run: no row (set_rows)");
     const std::size_t P = graphs_.size();
     const bool continuous = opt.scheduling == BatchScheduling::Continuous;
     if (continuous)
@@ -315,6 +341,10 @@ BatchTimings MultiGridContingencySession::run()
     mg.mask_mode = opt.handle_disconnected_grid;
     ContingencyBatch source(rows, Y_outer_.data(), Y_inner_.data(), opt.batch_size, mg);
     source.slot_sbus_ = true;
+    // the loads and generators a row takes out, added to its grid's Sbus row
+    bool any_ds = false;
+    for (const auto& ds : row_sbus_) any_ds = any_ds || !ds.empty();
+    if (any_ds) source.set_row_sbus_host({}, 0, row_sbus_);
 
     multi_grid::SnapshotSlots& sn = source.snaps_;
     const AcPfNrState& b0 = *driver_base_;
@@ -379,7 +409,31 @@ BatchTimings MultiGridContingencySession::run()
             ov.branch_off.resize(n);
             ov.vc_tripped.resize(n);
             ov.hvdc_off.resize(n);
-            for (size_t r = 0; r < n; ++r) ov.branch_off[r] = own_branches_[r0 + r];
+            for (size_t r = 0; r < n; ++r) {
+                ov.branch_off[r] = own_branches_[r0 + r];
+                ov.vc_tripped[r] = row_vc_tripped_[r0 + r];
+            }
+            // ... the generators and loads it takes out, the buses that leaves PQ
+            const size_t n_gen = static_cast<size_t>(graphs_[p].gen.n_gen);
+            const size_t n_load = static_cast<size_t>(graphs_[p].trip.n_load);
+            bool any_gen = false, any_load = false;
+            for (size_t r = 0; r < n; ++r) {
+                any_gen = any_gen || !row_gens_[r0 + r].empty();
+                any_load = any_load || !row_loads_[r0 + r].empty();
+            }
+            if (any_gen) {
+                ov.gen_off.assign(n * n_gen, 0);
+                ov.pq_buses.resize(n);
+                for (size_t r = 0; r < n; ++r) {
+                    for (int gid : row_gens_[r0 + r]) ov.gen_off[r * n_gen + static_cast<size_t>(gid)] = 1;
+                    ov.pq_buses[r] = row_pv_to_pq_[r0 + r];
+                }
+            }
+            if (any_load) {
+                ov.load_off.assign(n * n_load, 0);
+                for (size_t r = 0; r < n; ++r)
+                    for (int l : row_loads_[r0 + r]) ov.load_off[r * n_load + static_cast<size_t>(l)] = 1;
+            }
             outer_->set_snapshot_overrides(p, std::move(ov));
             r0 += n;
         }

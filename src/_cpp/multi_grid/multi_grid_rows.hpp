@@ -19,6 +19,10 @@
 // unresolved: the batch resolves them on the union Ybus pattern.
 // =============================================================================
 
+#include <complex>
+#include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Core"
@@ -26,6 +30,9 @@
 
 #include "../contingency_analysis_helper.hpp"   // Contingency, MaskConfig
 #include "../dtypes.hpp"
+#include "../element_trip_data.hpp"
+#include "../gen_contingency_data.hpp"
+#include "../ledger_data.hpp"
 
 namespace multi_grid {
 
@@ -40,6 +47,27 @@ struct SnapshotGraph {
     RealVect        limit_a1_ka, limit_a2_ka;                     // per branch (NaN: none)
     std::vector<int> solver_to_union;                             // own bus -> union bus
     std::vector<int> branch_to_union;                             // own branch -> union branch
+    ElementTripData  trip;                                        // shunts, loads, ... (own numbering)
+    GenContingencyData gen;                                       // generators (own numbering)
+};
+
+// One grid's rows, in its own ids: per row the elements it takes out, the lists of
+// ContingencyAnalysisSession::build_contingencies_full (branches opened at both ends, at side 1
+// / side 2 only, shunts, loads, generators), and Ybus value changes of its own (own solver
+// buses, subtracted from the row's Ybus as a trip's: a transformer's new tap). A list left
+// empty is none on every row; otherwise it has one entry per row.
+struct SnapshotRowLists {
+    std::vector<std::vector<int>> branches, side1, side2, shunts, loads, gens;
+    std::vector<std::vector<std::tuple<int, int, double, double>>> triplets;
+    std::size_t size() const { return branches.size(); }
+};
+
+// The rows build_snapshot_rows makes of one grid's lists.
+struct SnapshotRows {
+    std::vector<Contingency> rows;                                            // union numbering
+    std::vector<std::vector<std::pair<int, std::complex<double>>>> sbus;      // union buses, sorted, one per bus
+    std::vector<std::vector<int>> pv_to_pq;                                   // own buses a row releases (PQ)
+    std::vector<std::string> reason;                                          // why a row cannot run ("" when it can)
 };
 
 // The bus-level part of a snapshot's MaskConfig (built on the union system from its base
@@ -48,13 +76,16 @@ struct SnapshotGraph {
 // are kept as they are: the check only tests their sign.
 MaskConfig own_mask_config(const MaskConfig& union_cfg, const std::vector<int>& solver_to_union);
 
-// The rows of one snapshot tripping `branch_ids` (own branch ids, one list per row), on the
-// union numbering: triplets (unresolved), masked buses (handle_disconnected_grid: largest
-// component kept, `mask_mode`; else a split row is disconnected), stranded groups,
-// tripped_branches as UNION branch ids.
-std::vector<Contingency> build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union_cfg,
-                                             const std::vector<std::vector<int>>& branch_ids,
-                                             bool mask_mode);
+// The rows of one snapshot taking out `lists`' elements, on the union numbering: triplets
+// (unresolved), masked buses (handle_disconnected_grid: largest component kept, `mask_mode`;
+// else a split row is disconnected), stranded groups, tripped_branches as UNION branch ids,
+// the Sbus change of its loads and generators. `outer_ledger`: the grid's own ledger with the
+// outer loops (nullptr: none). A generator trip needs it (the loops' ledger reserves the buses
+// it may release; without them the batch has no reserved pair per row yet): a row that cannot
+// run has its reason and is not simulated (Contingency::skip).
+SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union_cfg,
+                                 const SnapshotRowLists& lists, bool mask_mode,
+                                 const LedgerData* outer_ledger);
 
 // Append src's streams to dst's, its segments after dst's (the ranges shifted): the mask
 // entries of the snapshots' rows, each built with its own snapshot's config, in row order.

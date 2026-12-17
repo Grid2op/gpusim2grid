@@ -19,6 +19,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from gpusim2grid import _gpusim2grid
 from gpusim2grid._typing import LSGrid
 from gpusim2grid.multi_grid import GridUnion
+from gpusim2grid.multi_grid._rows import branch_rows
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.multi_grid import rotated
 from tests.python.helpers.outer_device import needs_fp64
@@ -60,7 +61,7 @@ def _multi(grids: list[LSGrid], ctgs: list[list[list[int]]]) -> tuple[GridUnion,
     session = _gpusim2grid._multi_grid_session(  # pyright: ignore[reportPrivateUsage]
         grids, [m.tolist() for m in union.solver_to_union], [m.tolist() for m in union.branch_to_union],
         union.n_bus, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
-    session.set_contingencies(ctgs)
+    session.set_rows(branch_rows(ctgs))
     session.run()
     return union, session
 

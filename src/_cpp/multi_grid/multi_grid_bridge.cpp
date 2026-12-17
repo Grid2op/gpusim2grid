@@ -272,6 +272,9 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
         g.limit_a1_ka = ld.limit_a1_ka; g.limit_a2_ka = ld.limit_a2_ka;
         g.solver_to_union = solver_to_union[p];
         g.branch_to_union = branch_to_union[p];
+        // what a row may take out besides branches (shunts, loads, generators)
+        g.trip = extract_element_trip_data(grid, static_cast<int>(g.Ybus.rows()));
+        g.gen = extract_gen_contingency_data(grid, static_cast<int>(g.Ybus.rows()));
         graphs.push_back(std::move(g));
     }
     mark("graphs, branch data, limits");

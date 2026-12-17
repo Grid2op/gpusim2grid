@@ -4,7 +4,10 @@
 
 #include "multi_grid_rows.hpp"
 
+#include "../gen_contingency_rows.hpp"
+
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -64,46 +67,144 @@ MaskConfig own_mask_config(const MaskConfig& union_cfg, const std::vector<int>& 
     return cfg;
 }
 
-std::vector<Contingency> build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union_cfg,
-                                             const std::vector<std::vector<int>>& branch_ids,
-                                             bool mask_mode)
+SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union_cfg,
+                                 const SnapshotRowLists& L, bool mask_mode, const LedgerData* outer_ledger)
 {
+    static const char* who = "[multi_grid] rows";
     const int n_own = static_cast<int>(g.Ybus.rows());
     if (static_cast<int>(g.solver_to_union.size()) != n_own)
         throw std::invalid_argument("[multi_grid] solver_to_union must have one entry per bus of the grid");
     if (g.branch_to_union.size() != static_cast<size_t>(g.branch_from.size()))
         throw std::invalid_argument("[multi_grid] branch_to_union must have one entry per branch of the grid");
+    const size_t n = L.size();
+    const auto sized = [n](const auto& v, const char* what) {
+        if (!v.empty() && v.size() != n)
+            throw std::invalid_argument(std::string("[multi_grid] rows: ") + what + " must have one list per row, or none");
+    };
+    sized(L.side1, "side1"); sized(L.side2, "side2"); sized(L.shunts, "shunts"); sized(L.loads, "loads");
+    sized(L.gens, "gens"); sized(L.triplets, "triplets");
+    static const std::vector<int> none;
+    const auto at = [&none](const std::vector<std::vector<int>>& v, size_t r) -> const std::vector<int>& {
+        return v.empty() ? none : v[r];
+    };
+    const int n_bra = static_cast<int>(g.branch_from.size());
 
-    std::vector<Contingency> rows;
-    rows.reserve(branch_ids.size());
-    for (const auto& ids : branch_ids)
-        rows.push_back(build_contingency_from_branch_ids(ids, g.branch_from, g.branch_to,
-                                                         g.yff_eff, g.yft_eff, g.ytf_eff, g.ytt_eff));
+    SnapshotRows out;
+    out.rows.reserve(n);
+    out.sbus.assign(n, {});
+    out.pv_to_pq.assign(n, {});
+    out.reason.assign(n, std::string());
+    for (size_t r = 0; r < n; ++r) {
+        for (const auto* ids : {&L.branches[r], &at(L.side1, r), &at(L.side2, r)})
+            element_trips::check_ids(*ids, n_bra, "branch", who);
+        element_trips::check_ids(at(L.shunts, r), g.trip.n_shunt, "shunt", who);
+        element_trips::check_ids(at(L.loads, r), g.trip.n_load, "load", who);
+        element_trips::check_ids(at(L.gens, r), g.gen.n_gen, "generator", who);
+        Contingency c = build_contingency_from_branch_ids(L.branches[r], g.branch_from, g.branch_to,
+                                                          g.yff_eff, g.yft_eff, g.ytf_eff, g.ytt_eff);
+        // the branches opened at one end only: their kept end stays, Kron-reduced
+        if (!at(L.side1, r).empty())
+            append_one_side_trips(c, L.side1[r], 1, g.branch_from, g.branch_to, g.yff_eff, g.yft_eff, g.ytf_eff, g.ytt_eff);
+        if (!at(L.side2, r).empty())
+            append_one_side_trips(c, L.side2[r], 2, g.branch_from, g.branch_to, g.yff_eff, g.yft_eff, g.ytf_eff, g.ytt_eff);
+        for (const auto& t : element_trips::shunt_triplets(g.trip, at(L.shunts, r)))
+            c.triplets.push_back({t.bus, t.bus, t.re, t.im});
+        if (!L.triplets.empty())
+            for (const auto& [i, j, re, im] : L.triplets[r]) {
+                if (i < 0 || j < 0 || i >= n_own || j >= n_own)
+                    throw std::out_of_range("[multi_grid] rows: a triplet outside the grid's buses");
+                c.triplets.push_back({i, j, re, im});
+            }
+        // the loads and generators it takes out leave its Sbus (own buses here)
+        if (!at(L.loads, r).empty() || !at(L.gens, r).empty())
+            out.sbus[r] = element_trips::sbus_delta(g.trip, at(L.loads, r), at(L.gens, r), g.gen.bus,
+                                                    g.gen.vreg_on, g.gen.target_q_mvar);
+        out.rows.push_back(std::move(c));
+    }
+
+    // generator trips: the buses a row leaves without a local regulator turn PQ on it, which the
+    // outer loops' ledger reserved (ReactiveLimits holds every bus a machine regulates); a
+    // controller of a voltage-control group leaves its group by value
+    bool any_gen = false;
+    for (size_t r = 0; r < n && !L.gens.empty(); ++r) any_gen = any_gen || !L.gens[r].empty();
+    if (any_gen) {
+        for (size_t r = 0; r < n; ++r) {
+            const std::vector<int>& gens = L.gens[r];
+            if (gens.empty()) continue;
+            if (outer_ledger == nullptr) {
+                out.reason[r] = "a generator trip in a multi-grid batch needs the outer loops (not supported "
+                                "without them yet)";
+                continue;
+            }
+            for (int gid : gens) {
+                out.reason[r] = gen_contingency::gen_unsupported(g.gen, gid, false, false);
+                if (!out.reason[r].empty()) break;
+            }
+            if (out.reason[r].empty()) {
+                std::vector<int> sorted = gens;
+                std::sort(sorted.begin(), sorted.end());
+                sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+                std::vector<int> tripped = gen_contingency::tripped_controllers(*outer_ledger, sorted, {}, {});
+                out.reason[r] = gen_contingency::tripped_controllers_unsupported(*outer_ledger, tripped);
+                if (out.reason[r].empty()) out.rows[r].vc_tripped = std::move(tripped);
+            }
+        }
+        std::vector<int> required;
+        std::vector<std::vector<int>> slack_off;
+        gen_contingency::prepare_rows(g.gen, static_cast<int>(n),
+                                      [&](int r, gen_contingency::RowOff& off) {
+                                          if (out.reason[static_cast<size_t>(r)].empty()) off.gens = L.gens[static_cast<size_t>(r)];
+                                      },
+                                      outer_ledger, required, out.pv_to_pq, slack_off);
+        if (outer_ledger != nullptr) {
+            const std::vector<int>& sw = outer_ledger->switchable_vm_buses;
+            for (size_t r = 0; r < n; ++r)
+                for (int b : out.pv_to_pq[r])
+                    if (std::find(sw.begin(), sw.end(), b) == sw.end()) {
+                        out.reason[r] = "releases bus " + std::to_string(b) + ", which the outer loops' ledger has not reserved";
+                        out.pv_to_pq[r].clear();
+                        break;
+                    }
+        }
+    }
+    for (size_t r = 0; r < n; ++r)
+        if (!out.reason[r].empty()) {
+            out.rows[r].skip = true;   // not simulated (compute_component_masks / check_connectivity)
+            out.rows[r].vc_tripped.clear();
+            out.sbus[r].clear();
+        }
+
     // the check reads the patches' positions in the grid's own Ybus
-    resolve_indices(rows, g.Ybus.outerIndexPtr(), g.Ybus.innerIndexPtr());
+    resolve_indices(out.rows, g.Ybus.outerIndexPtr(), g.Ybus.innerIndexPtr());
     if (mask_mode)
-        compute_component_masks(rows, g.Ybus, own_mask_config(union_cfg, g.solver_to_union), n_own,
+        compute_component_masks(out.rows, g.Ybus, own_mask_config(union_cfg, g.solver_to_union), n_own,
                                 /*union_pattern=*/false);
     else
-        check_connectivity(rows, g.Ybus, n_own, /*union_pattern=*/false);
+        check_connectivity(out.rows, g.Ybus, n_own, /*union_pattern=*/false);
 
-    for (Contingency& r : rows) {
-        for (Triplet& t : r.triplets) {
+    for (size_t r = 0; r < n; ++r) {
+        Contingency& c = out.rows[r];
+        for (Triplet& t : c.triplets) {
             t.row = to_union(g.solver_to_union, t.row, "triplet");
             t.col = to_union(g.solver_to_union, t.col, "triplet");
             t.k = -1;
         }
-        for (int& b : r.masked_buses) b = to_union(g.solver_to_union, b, "masked bus");
-        std::sort(r.masked_buses.begin(), r.masked_buses.end());
-        for (int& br : r.tripped_branches) {
+        for (int& b : c.masked_buses) b = to_union(g.solver_to_union, b, "masked bus");
+        std::sort(c.masked_buses.begin(), c.masked_buses.end());
+        for (int& br : c.tripped_branches) {
             if (br < 0 || br >= static_cast<int>(g.branch_to_union.size()))
                 throw std::out_of_range("[multi_grid] tripped branch out of range");
             br = g.branch_to_union[static_cast<size_t>(br)];
         }
-        if (!r.own_branches.empty() || !r.empty_effective.empty())
-            throw std::logic_error("[multi_grid] a branch-trip row has no own branch blocks nor empty buses");
+        if (!c.own_branches.empty() || !c.empty_effective.empty())
+            throw std::logic_error("[multi_grid] a row has no own branch blocks nor empty buses here");
+        // one entry per union bus, sorted (the device adds them without atomics)
+        std::map<int, std::complex<double>> merged;
+        for (const auto& [b, ds] : out.sbus[r])
+            if (b >= 0) merged[to_union(g.solver_to_union, b, "Sbus change")] += ds;
+        out.sbus[r].assign(merged.begin(), merged.end());
     }
-    return rows;
+    return out;
 }
 
 namespace {
