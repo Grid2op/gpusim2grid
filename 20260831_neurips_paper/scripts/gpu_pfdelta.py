@@ -186,11 +186,11 @@ if __name__ == "__main__":
         tol_base=TOL_PF,
         device=args.device,
         nb_iter=args.nb_iter,
-    )
+     batch_size=args.batch_size)
     sweep.set_injections_from_elements(load_p[row_idx_main], load_q[row_idx_main], gen_p[row_idx_main])
     sweep.set_gen_v(gen_v[row_idx_main])
     sweep.set_topology([branch_ids_per_scenario[i] for i in row_idx_main])
-    sweep.compute(batch_size=args.batch_size)
+    sweep.compute()
 
     n_bus = sweep.n_bus
     voltages_all = np.full((offset, n_bus), np.nan, dtype=complex)
@@ -246,11 +246,11 @@ if __name__ == "__main__":
                 tol_base=TOL_PF,
                 device=args.device,
                 nb_iter=args.nb_iter,
-            )
+             batch_size=args.batch_size)
             sweep_g.set_injections_from_elements(load_p[rows], load_q[rows], gen_p[rows])
             sweep_g.set_gen_v(gen_v[rows])
             sweep_g.set_topology([branch_ids_per_scenario[i] for i in rows])
-            sweep_g.compute(batch_size=args.batch_size)
+            sweep_g.compute()
             _scatter_results(rows, sweep_g)
             gen_outage_timings.append(sweep_g.timings.to_dict())
 

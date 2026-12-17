@@ -140,7 +140,7 @@ def _run(
     if strategies is None:
         strategies = [(c, [a]) for c in range(len(CONTINGENCIES)) for a in range(len(ACTIONS))]
     ca.add_strategies(strategies)
-    ca.compute(batch_size=4)
+    ca.compute()
     return ca
 
 
@@ -224,7 +224,7 @@ def test_a_noop_strategy_gives_its_contingency_back(
     n_ctg: int = 4
     ca.set_actions([Action()])
     ca.add_strategies([(c, [0]) for c in range(n_ctg)])
-    ca.compute(batch_size=4)
+    ca.compute()
     V: np.ndarray = batch_V_global(ca, 2 * n_ctg, grid.total_bus())
     V_ctg, V_str = V[:n_ctg], V[n_ctg:]
     on: np.ndarray = np.isfinite(V_ctg)
@@ -333,7 +333,7 @@ def test_bus_splits_under_the_outer_loops(case14_two_busbars: LSGrid, settings: 
     ca.add_contingencies_by_branch_id(SPLIT_CONTINGENCIES)
     ca.set_actions(actions)
     ca.add_strategies(strategies)
-    ca.compute(batch_size=4)
+    ca.compute()
     n_ctg: int = len(SPLIT_CONTINGENCIES)
     V: np.ndarray = _strategies_V(ca, n_ctg, grid.total_bus())
     status: np.ndarray = ca.get_row_status()[n_ctg:]
@@ -392,7 +392,7 @@ def test_generator_moves_under_the_outer_loops(case14_gen_moves: LSGrid, setting
     ca.add_contingencies_by_branch_id(SPLIT_CONTINGENCIES)
     ca.set_actions(actions)
     ca.add_strategies(strategies)
-    ca.compute(batch_size=4)
+    ca.compute()
     n_ctg: int = len(SPLIT_CONTINGENCIES)
     V: np.ndarray = _strategies_V(ca, n_ctg, grid.total_bus())
     status: np.ndarray = ca.get_row_status()[n_ctg:]
@@ -436,7 +436,7 @@ def test_generator_moves_resume_their_contingency(case14_gen_moves: LSGrid, sett
     ca.add_contingencies_by_branch_id(SPLIT_CONTINGENCIES)
     ca.set_actions(actions)
     ca.add_strategies(strategies)
-    ca.compute(batch_size=4)
+    ca.compute()
     n_ctg: int = len(SPLIT_CONTINGENCIES)
     results = ca.get_outer_results()
     ctg_frozen: list[set[int]] = [_frozen_at_end(nn(r).decisions) for r in results[:n_ctg]]

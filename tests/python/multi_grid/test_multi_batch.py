@@ -49,9 +49,9 @@ def _n1(grid: LSGrid) -> list[list[int]]:
 def _own_analysis(grid: LSGrid, ctgs: list[list[int]]) -> tuple[Any, Any, Any]:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=NB_ITER, tol=TOL, scheduling="continuous",
-                                handle_disconnected_grid=True, reference_slack="grid")
+                                handle_disconnected_grid=True, reference_slack="grid", batch_size=BATCH)
     ca.add_contingencies_by_branch_id(ctgs)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     v = ca.V_results.to_numpy().reshape(len(ctgs), -1)
     return np.asarray(ca.get_row_status()), np.asarray(ca.get_row_iterations()), v
 

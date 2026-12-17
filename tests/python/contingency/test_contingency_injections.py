@@ -94,9 +94,9 @@ def test_ca_matches_one_off_powerflows_and_lightsim2grid(case, solver_atol, resi
 
     from gpusim2grid import ContingencyAnalysisGPU
 
-    ca = ContingencyAnalysisGPU(case["grid"], nb_iter=10, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(case["grid"], nb_iter=10, **GPU_TOL, batch_size=4)
     ca.add_contingencies(TRIPS)
-    ca.compute(batch_size=4)
+    ca.compute()
     assert np.all(ca.last_residuals() < residual_atol)
     V = ca.V_results.to_numpy().reshape(len(TRIPS), case["n_bus"])
     assert ca.get_contingencies() == [tuple(sorted(el) for el in t) + ([], [], [], [], [], []) for t in TRIPS]
@@ -121,7 +121,7 @@ def test_ca_shortcuts_append(case, solver_atol):
     unknown id."""
     from gpusim2grid import ContingencyAnalysisGPU
 
-    ca = ContingencyAnalysisGPU(case["grid"], nb_iter=10, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(case["grid"], nb_iter=10, **GPU_TOL, batch_size=8)
     ca.add_contingencies_by_branch_id([[3], [5]])
     ca.add_contingency_shunt(0)
     ca.add_contingency_load([3, 1])
@@ -132,12 +132,12 @@ def test_ca_shortcuts_append(case, solver_atol):
                                       ([], [0], [], [], [], []) + nothing, ([], [], [1, 3], [], [],
                                                                             []) + nothing,
                                       ([], [], [], [1], [], []) + nothing]
-    ca.compute(batch_size=8)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(5, case["n_bus"])
-    ref = ContingencyAnalysisGPU(case["grid"], nb_iter=10, **GPU_TOL)
+    ref = ContingencyAnalysisGPU(case["grid"], nb_iter=10, **GPU_TOL, batch_size=8)
     ref.add_contingencies([((3,), (), (), ()), ((5,), (), (), ()), ((), (0,), (), ()),
                            ((), (), (1, 3), ()), ((), (), (), (1,))])
-    ref.compute(batch_size=8)
+    ref.compute()
     np.testing.assert_allclose(V, ref.V_results.to_numpy().reshape(5, case["n_bus"]), rtol=0.,
                                atol=solver_atol)
     with pytest.raises(RuntimeError, match="no shunt with id"):
@@ -182,17 +182,17 @@ def test_ca_redistribute_slack_matches_lightsim2grid(solver_atol):
     ls.compute(1.0 * v_ref, MAX_IT, TOL)
     assert all(ls.converged_mask())
 
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, redistribute_slack=True, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, redistribute_slack=True, **GPU_TOL, batch_size=4)
     ca.add_contingencies(trips)
-    ca.compute(batch_size=4)
+    ca.compute()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(len(trips), -1)
     assert np.all(np.isfinite(V))
     np.testing.assert_allclose(V, _ls_rows(ls, trips)[:, buses], atol=10 * solver_atol)
     assert ca.get_slack_redistribution_report()["nb_saturated"][0] >= 1
-    off = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    off = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     off.add_contingencies(trips)
-    off.compute(batch_size=4)
+    off.compute()
     moved = np.abs(V - off.V_results.to_numpy().reshape(len(trips), -1)).max(axis=1)
     assert moved[0] > 100 * solver_atol
     assert moved[1] < solver_atol
@@ -219,9 +219,10 @@ def test_ca_outer_loops_match_lightsim2grid(solver_atol):
         warnings.simplefilter("ignore")
         # lightsim2grid's tol is in MVA, the GPU's per unit
         ca = ContingencyAnalysisGPU(grid, outer_loops=True, scheduling="continuous", nb_iter=30,
-                                    init_from_n_powerflow=True, tol=TOL / grid.get_sn_mva(), ir_n_steps=1)
+                                    init_from_n_powerflow=True, tol=TOL / grid.get_sn_mva(), ir_n_steps=1,
+                                    batch_size=4)
     ca.add_contingencies(trips)
-    ca.compute(batch_size=4)
+    ca.compute()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(len(trips), -1)
     np.testing.assert_allclose(V, _ls_rows(ls, trips)[:, buses], rtol=0., atol=solver_atol)
@@ -292,7 +293,8 @@ def test_ca_one_side_trips_match_lightsim2grid(outer_loops, solver_atol):
     ca.add_contingencies(ONE_SIDE_TRIPS)
     # both ends: a trip
     assert ca.get_contingencies()[3] == ([4], [], [], [], [], [], [], [], [], [])
-    ca.compute(batch_size=4)
+    ca.batch_size = 4
+    ca.compute()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(len(ONE_SIDE_TRIPS), -1)
     trips_ls = [((4,), (), (), (), (), ()) if k == 3 else t for k, t in enumerate(ONE_SIDE_TRIPS)]
@@ -340,12 +342,12 @@ def test_sweep_shunt_and_load_masks(case, solver_atol):
     load_p, load_q = grid.get_loads_res_full()[:2]
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=np.float64)
     rep = lambda a: np.repeat(np.asarray(a, dtype=np.float64)[None, :], n_rows, axis=0)   # noqa: E731
-    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     sw.set_contingency_loads(load_off)          # before the injections: applied anyway
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
     sw.set_topology(topology)
     sw.set_contingency_shunts(shunt_off)
-    sw.compute(batch_size=4)
+    sw.compute()
     V = sw.solver.V_results.to_numpy().reshape(n_rows, case["n_bus"])
 
     ls = ScenarioSweepCPP(grid)
@@ -402,10 +404,10 @@ def test_sweep_redistribute_slack_counts_a_tripped_shunt(outer_loops, solver_ato
                           if outer_loops else dict(nb_iter=10, **GPU_TOL))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        sw = ScenarioSweepGPU(grid, redistribute_slack=True, **kw)
+        sw = ScenarioSweepGPU(grid, redistribute_slack=True, **kw, batch_size=4)
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
     sw.set_contingency_shunts(shunt_off)
-    sw.compute(batch_size=4)
+    sw.compute()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = sw.solver.V_results.to_numpy().reshape(n_rows, -1)
 
@@ -423,9 +425,9 @@ def test_sweep_redistribute_slack_counts_a_tripped_shunt(outer_loops, solver_ato
     # the same trip through the contingency analysis, which counts it already
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        ca = ContingencyAnalysisGPU(grid, redistribute_slack=True, **kw)
+        ca = ContingencyAnalysisGPU(grid, redistribute_slack=True, **kw, batch_size=1)
     ca.add_contingency_shunt(0)
-    ca.compute(batch_size=1)
+    ca.compute()
     np.testing.assert_allclose(V[0], ca.V_results.to_numpy(), rtol=0., atol=10 * solver_atol)
     if not outer_loops:
         # the shunt's 8 MW (at 1 pu, load convention) come back to the units

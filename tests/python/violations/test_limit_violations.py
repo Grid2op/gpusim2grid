@@ -617,7 +617,7 @@ def test_handle_disconnected_grid_masks_excluded_from_violations(solver_atol):
     grid, n_bus, spur_line_id, spur_bus = _solved_spur_grid(distributed_slack=False)
 
     ca = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True,
-                                precision=None, nb_iter=15, tol_base=1e-10)
+                                precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     n_lines = len(grid.get_lines())
     n_branches = nn(ca.n_branches)
     # Tight vmin high enough to violate every live bus AND the masked bus (if
@@ -630,7 +630,7 @@ def test_handle_disconnected_grid_masks_excluded_from_violations(solver_atol):
     ca.compute_limit_violations = True
 
     ca.add_contingencies_by_branch_id([[int(spur_line_id)]])
-    ca.compute(batch_size=8)
+    ca.compute()
 
     assert np.isfinite(ca.last_residuals()[0]), "masked contingency must actually be solved, not skipped"
     violations = ca.get_violations()[0]
@@ -666,7 +666,7 @@ def test_not_simulated_contingency_reports_grid_entry():
     grid, n_bus, spur_line_id, _ = _solved_spur_grid(distributed_slack=False)
 
     ca = ContingencyAnalysisGPU(grid, handle_disconnected_grid=False,
-                                precision=None, nb_iter=15, tol_base=1e-10)
+                                precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     n_lines = len(grid.get_lines())
     n_branches = nn(ca.n_branches)
     ca.solver._s.set_limits(np.full(n_bus, np.nan), np.full(n_bus, np.nan),
@@ -675,7 +675,7 @@ def test_not_simulated_contingency_reports_grid_entry():
     ca.compute_limit_violations = True
 
     ca.add_contingencies_by_branch_id([[int(spur_line_id)]])
-    ca.compute(batch_size=8)
+    ca.compute()
 
     assert np.isnan(ca.last_residuals()[0]), "contingency must be pre-check-dropped, not solved"
     violations = ca.get_violations()[0]
@@ -696,7 +696,7 @@ def test_set_limits_from_grid_without_configured_limits(ieee14_base_case):
     from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
     grid = ieee14_base_case["grid"]
     n_branch = len(grid.get_lines()) + len(grid.get_trafos())
-    sw = ScenarioSweepGPU(grid, nb_iter=6, tol_base=1e-10)
+    sw = ScenarioSweepGPU(grid, nb_iter=6, tol_base=1e-10, batch_size=2)
     _, _, a1, a2, n_lines = sw._extract_limits_arrays()
     assert a1.shape == (n_branch,) and a2.shape == (n_branch,)
     assert np.all(np.isnan(a1)) and np.all(np.isnan(a2))
@@ -707,7 +707,7 @@ def test_set_limits_from_grid_without_configured_limits(ieee14_base_case):
     gen_p = np.asarray(grid.get_gen_target_p())
     rep = lambda a: np.repeat(np.asarray(a)[None, :], 2, axis=0)   # noqa: E731
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
-    sw.compute(batch_size=2)
+    sw.compute()
     assert sw.get_violations() == [[], []]
     # the constructor-time path (bridge factory) must accept it too
     ca = ContingencyAnalysisGPU(grid, nb_iter=6, tol_base=1e-10, compute_limit_violations=True)

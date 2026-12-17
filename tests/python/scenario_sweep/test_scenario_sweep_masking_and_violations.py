@@ -53,12 +53,12 @@ def test_flag_off_skips_islanding_scenario():
 
     grid, n_bus, spur_line, _ = _solved_spur_grid(distributed_slack=False)
     sweep = ScenarioSweepGPU(grid, handle_disconnected_grid=False,
-                             precision=None, nb_iter=15, tol_base=1e-10)
+                             precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     sn_mva = grid.get_sn_mva()
     Sbus = grid.get_Sbus_solver()
     sweep.set_injections((Sbus.real * sn_mva)[None, :], (Sbus.imag * sn_mva)[None, :], sn_mva)
     sweep.set_topology([[int(spur_line)]])
-    sweep.compute(batch_size=8)
+    sweep.compute()
     V = sweep.V_results.to_numpy().reshape(1, n_bus)[0]
     assert np.isnan(sweep.last_residuals()[0])
     assert np.all(np.isnan(V))
@@ -77,12 +77,12 @@ def test_masked_scenario_matches_ls2g(solver_atol):
     V_ref = _ls2g_masked_reference(grid, n_bus, spur_line)
 
     sweep = ScenarioSweepGPU(grid, handle_disconnected_grid=True,
-                             precision=None, nb_iter=15, tol_base=1e-10)
+                             precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     sn_mva = grid.get_sn_mva()
     Sbus = grid.get_Sbus_solver()
     sweep.set_injections((Sbus.real * sn_mva)[None, :], (Sbus.imag * sn_mva)[None, :], sn_mva)
     sweep.set_topology([[int(spur_line)]])
-    sweep.compute(batch_size=8)
+    sweep.compute()
     V_gpu = sweep.V_results.to_numpy().reshape(1, n_bus)[0]
     residual = sweep.last_residuals()[0]
 
@@ -120,10 +120,10 @@ def test_masked_row_independent_of_other_rows_own_injection(solver_atol):
     q_mvar = np.stack([q_base_mvar * 1.0, q_base_mvar * 0.95])
 
     sweep = ScenarioSweepGPU(grid, handle_disconnected_grid=True,
-                             precision=None, nb_iter=15, tol_base=1e-10)
+                             precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     sweep.set_injections(p_mw, q_mvar, sn_mva)
     sweep.set_topology([[int(spur_line)], []])
-    sweep.compute(batch_size=8)
+    sweep.compute()
 
     V_gpu = sweep.V_results.to_numpy().reshape(2, n_bus)
     residuals = sweep.last_residuals()
@@ -263,7 +263,7 @@ def test_masked_bus_excluded_from_violations():
     grid, n_bus, spur_line_id, spur_bus = _solved_spur_grid(distributed_slack=False)
 
     sweep = ScenarioSweepGPU(grid, handle_disconnected_grid=True,
-                             precision=None, nb_iter=15, tol_base=1e-10)
+                             precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     n_lines = len(grid.get_lines())
     n_branches = sweep.n_branches
     bus_vmin_kv = np.full(n_bus, 1e6)   # absurdly high -> "violates" if checked
@@ -277,7 +277,7 @@ def test_masked_bus_excluded_from_violations():
     Sbus = grid.get_Sbus_solver()
     sweep.set_injections((Sbus.real * sn_mva)[None, :], (Sbus.imag * sn_mva)[None, :], sn_mva)
     sweep.set_topology([[int(spur_line_id)]])
-    sweep.compute(batch_size=8)
+    sweep.compute()
 
     assert np.isfinite(sweep.last_residuals()[0]), "masked scenario must actually be solved"
     violations = sweep.get_violations()[0]
@@ -305,7 +305,7 @@ def test_not_simulated_scenario_reports_grid_entry():
     grid, n_bus, spur_line_id, _ = _solved_spur_grid(distributed_slack=False)
 
     sweep = ScenarioSweepGPU(grid, handle_disconnected_grid=False,
-                             precision=None, nb_iter=15, tol_base=1e-10)
+                             precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     n_lines = len(grid.get_lines())
     n_branches = sweep.n_branches
     sweep.solver._s.set_limits(np.full(n_bus, np.nan), np.full(n_bus, np.nan),
@@ -317,7 +317,7 @@ def test_not_simulated_scenario_reports_grid_entry():
     Sbus = grid.get_Sbus_solver()
     sweep.set_injections((Sbus.real * sn_mva)[None, :], (Sbus.imag * sn_mva)[None, :], sn_mva)
     sweep.set_topology([[int(spur_line_id)]])
-    sweep.compute(batch_size=8)
+    sweep.compute()
 
     assert np.isnan(sweep.last_residuals()[0]), "scenario must be pre-check-dropped, not solved"
     violations = sweep.get_violations()[0]

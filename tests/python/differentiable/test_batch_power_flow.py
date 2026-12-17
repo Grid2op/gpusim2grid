@@ -73,12 +73,12 @@ class TestForward:
         assert V.shape == (n, pf.n_bus) and V.is_cuda
         assert np.all(pf.last_residuals() < 1e-6)
 
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=n)
         sw.set_injections_from_elements(load_p.cpu().numpy(), load_q.cpu().numpy(),
                                         gen_p.cpu().numpy())
         sw.set_topology([[], [3], [pf.n_line + 0], []])
         sw.set_gen_v(gen_v.cpu().numpy())
-        Vref = torch.from_dlpack(sw.compute(batch_size=n)).cpu().numpy()
+        Vref = torch.from_dlpack(sw.compute()).cpu().numpy()
         np.testing.assert_allclose(V.cpu().numpy(), Vref, atol=solver_atol)
         # Each input differs from the others' rows (the batch is really mixed).
         assert not np.allclose(Vref[0], Vref[1]) and not np.allclose(Vref[0], Vref[2])
@@ -100,11 +100,11 @@ class TestForward:
         line_status, _ = _all_connected(pf, 2)
         line_status[0, 5] = False
         V = pf(line_status=line_status)
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
         lp, lq, gp = (a.cpu().numpy() for a in _base_inputs(pf, 2))
         sw.set_injections_from_elements(lp, lq, gp)
         sw.set_topology([[5], []])
-        Vref = torch.from_dlpack(sw.compute(batch_size=2)).cpu().numpy()
+        Vref = torch.from_dlpack(sw.compute()).cpu().numpy()
         np.testing.assert_allclose(V.cpu().numpy(), Vref, atol=solver_atol)
         assert not np.allclose(Vref[0], Vref[1])
 
@@ -322,7 +322,7 @@ class TestAdjointPrimitives:
         grid, n_bus, spur_line, _ = _solved_spur_grid(distributed_slack=False)
         v0 = grid.dc_pf(np.ones(n_bus, dtype=complex), 1, 1e-6)
         grid.ac_pf(v0.copy(), 30, 1e-3)
-        sw = ScenarioSweepGPU(grid, nb_iter=1, tol_base=1e-1)
+        sw = ScenarioSweepGPU(grid, nb_iter=1, tol_base=1e-1, batch_size=3)
         sw.solver.fixed_batch_capacity = True
         sw.solver.keep_final_jacobian = True
         load_p, load_q = (np.asarray(a) for a in grid.get_loads_res_full()[:2])
@@ -330,7 +330,7 @@ class TestAdjointPrimitives:
         rep = lambda a: np.repeat(a[None, :], 3, axis=0)   # noqa: E731
         sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
         sw.set_topology([[], [int(spur_line)], [int(spur_line)]])   # 2 rows dropped
-        sw.compute(batch_size=3)
+        sw.compute()
         sol = sw.solver
         assert sol.capacity == 3 and sol.n_active == 1
         J_all = torch.from_dlpack(sol.j_values_dlpack()).cpu().numpy()
@@ -344,13 +344,13 @@ class TestAdjointPrimitives:
         # a two-chunk forward into them would write out of bounds.
         from gpusim2grid import ScenarioSweepGPU
         grid = ieee14_base_case["grid"]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
         n = 4
         load_p, load_q = (np.asarray(a) for a in grid.get_loads_res_full()[:2])
         gen_p = np.asarray(grid.get_gen_target_p())
         rep = lambda a: np.repeat(a[None, :], n, axis=0)   # noqa: E731
         sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
-        sw.compute(batch_size=2)
+        sw.compute()
         sol = sw.solver
         assert sol.capacity == 2 and sol.n_active == 4
         J = torch.from_dlpack(sol.j_values_dlpack()).clone()
@@ -779,7 +779,7 @@ class TestGenStatus:
         assert torch.isfinite(V).all()
         assert pf.reserved_switchable_buses.size == 3
 
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=n)
         sw.set_injections_from_elements(load_p.cpu().numpy(), load_q.cpu().numpy(),
                                         gen_p.cpu().numpy())
         sw.set_topology([[], [], [3], []])
@@ -787,7 +787,7 @@ class TestGenStatus:
         gv = gen_v.cpu().numpy().copy()
         gv[~gs.cpu().numpy()] = np.nan
         sw.set_gen_v(gv)
-        sw.compute(batch_size=n)
+        sw.compute()
         V_ref = sw.solver.V_results.to_numpy().reshape(n, pf.n_bus)
         np.testing.assert_allclose(V.cpu().numpy(), V_ref, atol=solver_atol)
 

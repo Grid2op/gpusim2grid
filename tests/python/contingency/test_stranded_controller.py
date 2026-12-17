@@ -118,9 +118,9 @@ def _reference(setup: Setup, trafo_off: int, gens_off: Iterable[int] = (),
 def _gpu_ca(model: LSGrid, branch: int, **kw: Any) -> tuple[ComplexArray, float]:
     from gpusim2grid import ContingencyAnalysisGPU
     g = ContingencyAnalysisGPU(model, handle_disconnected_grid=True, nb_iter=15,
-                               tol_base=1e-10, **kw)
+                               tol_base=1e-10, **kw, batch_size=8)
     g.add_contingencies_by_branch_id([[int(branch)]])
-    g.compute(batch_size=8)
+    g.compute()
     n_bus = model.get_Ybus_solver().shape[0]
     return g.V_results.to_numpy().reshape(1, n_bus)[0], g.last_residuals()[0]
 
@@ -128,12 +128,12 @@ def _gpu_ca(model: LSGrid, branch: int, **kw: Any) -> tuple[ComplexArray, float]
 def _gpu_ss(model: LSGrid, branch: int, **kw: Any) -> tuple[ComplexArray, float, int]:
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(model, handle_disconnected_grid=True, nb_iter=15,
-                          tol_base=1e-10, **kw)
+                          tol_base=1e-10, **kw, batch_size=4)
     sn = model.get_sn_mva()
     S = model.get_Sbus_solver()
     sw.set_injections((S.real * sn)[None, :], (S.imag * sn)[None, :], sn)
     sw.set_topology([[int(branch)]])
-    sw.compute(batch_size=4)
+    sw.compute()
     n_bus = model.get_Ybus_solver().shape[0]
     return (sw.solver.V_results.to_numpy().reshape(1, n_bus)[0],
             sw.last_residuals()[0], sw.get_disconnected()[0])
@@ -275,9 +275,9 @@ def test_flag_off_still_skips():
     model, V0 = _case14(_remote_gen)
     from gpusim2grid import ContingencyAnalysisGPU
     g = ContingencyAnalysisGPU(model, handle_disconnected_grid=False, nb_iter=15,
-                               tol_base=1e-10)
+                               tol_base=1e-10, batch_size=8)
     g.add_contingencies_by_branch_id([[int(_branch_id(model, TRAFO_BEHIND))]])
-    g.compute(batch_size=8)
+    g.compute()
     assert np.isnan(g.last_residuals()[0])
 
 
@@ -346,9 +346,9 @@ def test_stranded_group_of_two_matches_lightsim2grid_batch(solver_atol):
     rows = {int(list(c)[0]): i for i, c in enumerate(ls.my_defaults())}
     V_ls = np.asarray(ls.get_voltages())
 
-    g = ContingencyAnalysisGPU(model, handle_disconnected_grid=True, nb_iter=15, tol_base=1e-10)
+    g = ContingencyAnalysisGPU(model, handle_disconnected_grid=True, nb_iter=15, tol_base=1e-10, batch_size=8)
     g.add_contingencies_by_branch_id([[int(b)] for b in branches])
-    g.compute(batch_size=8)
+    g.compute()
     V = g.V_results.to_numpy().reshape(len(branches), n_bus)
     assert np.all(np.isfinite(g.last_residuals()))
     live = np.ones(n_bus, dtype=bool)

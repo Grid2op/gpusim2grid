@@ -199,7 +199,7 @@ ca = g2g.ContingencyAnalysisGPU(
 ca.add_contingencies_by_branch_id(...)            # C rows, as today
 ca.set_actions(actions)                           # A gpusim2grid.actions.Action (§ 7)
 ca.add_strategies(ctg_idx, action_idx)            # or [(c, [a, ...]), ...]; rows after the C
-ca.compute(batch_size=...)                        # contingencies, then their strategies, streamed
+ca.compute()                                       # contingencies, then their strategies, streamed
 rho, branch = ca.get_max_loading()                # on the device, per row
 ```
 

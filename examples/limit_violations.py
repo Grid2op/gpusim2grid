@@ -80,17 +80,17 @@ def main(case: str = "case14") -> None:
     # Unconstrained baseline screen: used only to derive an illustrative
     # thermal envelope below (not needed in normal usage where the grid
     # already carries real operating limits).
-    baseline = ContingencyAnalysisGPU(grid, nb_iter=8)
+    baseline = ContingencyAnalysisGPU(grid, nb_iter=8, batch_size=256)
     baseline.add_contingencies_by_branch_id(cont)
-    baseline.compute(batch_size=256)
+    baseline.compute()
     _configure_illustrative_limits(grid, baseline, n_ctg, n_lines, n_trafos)
 
     # Bus/branch limits are extracted from `grid` automatically at
     # construction (bridge path); set_limits_from_grid() is also available
     # to (re-)pull them later, e.g. after changing limits on the grid.
-    ca = ContingencyAnalysisGPU(grid, compute_limit_violations=True, nb_iter=8)
+    ca = ContingencyAnalysisGPU(grid, compute_limit_violations=True, nb_iter=8, batch_size=256)
     ca.add_contingencies_by_branch_id(cont)
-    ca.compute(batch_size=256)
+    ca.compute()
 
     converged = ca.converged()
     violations = ca.get_violations()

@@ -366,13 +366,13 @@ class TestScenarioSweepFacade:
         n_bus = d["n_bus"]
         branch_data, n_lines, n_trafos = branch_data_arrays(ieee14_grid)
 
-        sweep = ScenarioSweepGPU(ieee14_grid, nb_iter=10)
+        sweep = ScenarioSweepGPU(ieee14_grid, nb_iter=10, batch_size=2)
         scales = [1.0, 0.95]
         p_mw, q_mvar, sn_mva = _scaled_injections(ieee14_base_case, scales)
         sweep.set_injections(p_mw, q_mvar, sn_mva)
         sweep.set_topology([[], [0]])
 
-        V_dlpack = sweep.compute(batch_size=2)
+        V_dlpack = sweep.compute()
         try:
             import torch
             _ = torch.from_dlpack(V_dlpack).cpu().numpy()
@@ -408,7 +408,8 @@ class TestScenarioSweepFacade:
 
         sweep.set_injections_from_elements(load_p, load_q, gen_p)
         sweep.set_topology([[], [0], []])
-        sweep.compute(batch_size=n_scen)
+        sweep.batch_size = n_scen
+        sweep.compute()
         res = sweep.last_residuals()
         assert res.shape == (n_scen,)
         assert np.isfinite(res[0]) and np.isfinite(res[2])
@@ -417,11 +418,11 @@ class TestScenarioSweepFacade:
         """compute() must work without ever calling set_topology()."""
         from gpusim2grid import ScenarioSweepGPU
 
-        sweep = ScenarioSweepGPU(ieee14_grid, nb_iter=10)
+        sweep = ScenarioSweepGPU(ieee14_grid, nb_iter=10, batch_size=2)
         scales = [1.0, 1.05]
         p_mw, q_mvar, sn_mva = _scaled_injections(ieee14_base_case, scales)
         sweep.set_injections(p_mw, q_mvar, sn_mva)
-        sweep.compute(batch_size=2)
+        sweep.compute()
         res = sweep.last_residuals()
         assert np.all(np.isfinite(res))
         assert np.abs(res).max() < _RESIDUAL_TOL

@@ -83,11 +83,11 @@ def _remote(viols: Iterable[Any]) -> list[tuple[int, int, float, float]]:
 
 def _gpu_ca(grid: LSGrid, branches: Iterable[int]) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, batch_size=8)
     ca.physical_violation_tol_mva = 0.
     ca.physical_violation_tol_vm_pu = 0.
     ca.add_contingencies_by_branch_id([[int(b)] for b in branches])
-    ca.compute(batch_size=8)
+    ca.compute()
     return ca
 
 

@@ -51,6 +51,7 @@ def main(case: str = "case118") -> None:
         compute_limit_violations=True,
         violation_threshold=0.95,  # a 5 % margin on every limit
         strategy_condition=StrategyCondition.ANY_VIOLATION,  # a contingency's actions run if it violates
+        batch_size=BATCH,
     )  # each action starts from its own contingency's converged state (strategy_warm_start, default)
     ctgs: list[list[int]] = [[b] for b in range(0, n_lines, 4)]
     ca.add_contingencies_by_branch_id(ctgs)
@@ -65,7 +66,7 @@ def main(case: str = "case118") -> None:
     ca.add_strategies(c_idx.ravel(), a_idx.ravel())
     ctg_of: np.ndarray = c_idx.ravel()
 
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     counts = ca.get_violation_counts()
     violating: np.ndarray = (counts["low_voltage"] + counts["high_voltage"] + counts["current"])[:n_ctg] > 0
     rho_all, branch_all = ca.get_max_loading()  # per row: the contingencies, then the strategies

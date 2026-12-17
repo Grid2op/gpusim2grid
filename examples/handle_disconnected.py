@@ -39,9 +39,9 @@ def _screen(grid: LSGrid, cont: Sequence[Sequence[int]],
             handle_disconnected_grid: bool) -> tuple[int, ComplexArray]:
     """Run the N-1 screen and return (n_skipped, voltages [n_ctg, n_bus])."""
     ca = ContingencyAnalysisGPU(
-        grid, handle_disconnected_grid=handle_disconnected_grid, nb_iter=8)
+        grid, handle_disconnected_grid=handle_disconnected_grid, nb_iter=8, batch_size=256)
     ca.add_contingencies_by_branch_id(cont)
-    ca.compute(batch_size=256)
+    ca.compute()
     n_bus = grid.get_bus_vn_kv().shape[0]
     V = ca.V_results.to_numpy().reshape(len(cont), n_bus)   # host copy
     n_skipped = int(np.isnan(ca.last_residuals()).sum())

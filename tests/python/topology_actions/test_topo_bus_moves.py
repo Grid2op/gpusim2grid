@@ -63,7 +63,7 @@ def _run(
     ca.add_contingencies_by_branch_id(ctgs)
     ca.set_actions(actions)
     ca.add_strategies(strategies)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     return ca, batch_V_global(ca, len(ctgs) + len(strategies), grid.total_bus())
 
 
@@ -206,7 +206,7 @@ def test_flows_of_moved_branches(settings: dict[str, Any], solver_atol: float):
     ca.add_contingencies_by_branch_id([[]])
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     ca.compute_flows()
     nb = nn(ca.n_branches)
     n_lines = len(grid.get_lines())
@@ -227,7 +227,7 @@ def test_loading_and_current_violations_of_moved_branches(settings: dict[str, An
     ca.add_contingencies_by_branch_id([[]])
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     _, ref = oracle(grid, action=a)
     i1: np.ndarray = np.concatenate([ref.get_line_res1()[3], ref.get_trafo_res1()[3]])
     i2: np.ndarray = np.concatenate([ref.get_line_res2()[3], ref.get_trafo_res2()[3]])
@@ -267,11 +267,11 @@ def test_pattern_reused_across_runs_when_the_union_is_unchanged():
     ca.add_contingencies_by_branch_id([[], [7]])
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     n0: int = ca.solver._s.base_state_generation
     d0: int = ca.solver._s.driver_build_counter
     ca.add_strategies([(1, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     assert ca.solver._s.base_state_generation == n0
     assert ca.solver._s.driver_build_counter == d0 + 1
     load = next(el.id for el in grid.get_loads() if el.bus_id == 8)
@@ -279,7 +279,7 @@ def test_pattern_reused_across_runs_when_the_union_is_unchanged():
     other = Action(load_bus={load: bus2(grid, 8)}, line_bus1={line8: bus2(grid, 8)})
     ca.set_actions([a, other])
     ca.add_strategies([(0, [1])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     assert ca.solver._s.base_state_generation == n0 + 1
 
 
@@ -369,10 +369,10 @@ def test_spare_bus_has_its_substation_voltage_limits(threshold: float, reread: b
     ca.add_contingencies_by_branch_id([[]])
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     if reread:
         ca.set_limits_from_grid()
-        ca.compute(batch_size=BATCH)
+        ca.compute()
     spare: int = int(np.flatnonzero(np.asarray(ca.batch_bus_ids) == bus2(grid, SUB))[0])
     low = {v.element_id: v for v in ca.get_violations()[1] if v.violation_type.name == "LOW_VOLTAGE"}
     assert set(low) == {SUB, spare}, low
@@ -488,7 +488,7 @@ def test_bus_released_when_its_contingency_trips_the_other_regulator(solver_atol
     ca.add_contingency(storage_ids=[0])
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     assert not ca.get_batch_unsupported_reasons()[1]
     V = batch_V_global(ca, 2, grid.total_bus())
     V_ref, _ = oracle(grid, action=a, apply=lambda g: g.deactivate_storage(0))
@@ -523,7 +523,7 @@ def test_branch_opened_at_one_end_and_moved_at_the_other(
         ca.add_contingency(branch_ids_side1=[LINE_2_3])
         ca.set_actions([Action.combine([split, moved])])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     assert not ca.get_batch_unsupported_reasons()[1]
     V = batch_V_global(ca, 2, grid.total_bus())
     V_ref, ref = oracle(grid, action=Action.combine([split, moved, opened]))
@@ -574,7 +574,7 @@ def test_bus_left_with_tripped_ends_only_is_empty(opened_by: str, solver_atol: f
         ref_action = Action.combine([move, Action(line_bus2={line: -1})])
         ca.set_actions([ref_action])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     assert not ca.get_batch_unsupported_reasons()[1]
     assert np.isfinite(ca.last_residuals()[1])
     V = batch_V_global(ca, 2, grid.total_bus())
@@ -596,7 +596,7 @@ def test_current_counts_of_moved_branches_past_the_capacity(settings: dict[str, 
     ca.add_contingencies_by_branch_id([[]])
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     _, ref = oracle(grid, action=a)
     i1: np.ndarray = np.concatenate([ref.get_line_res1()[3], ref.get_trafo_res1()[3]])
     i2: np.ndarray = np.concatenate([ref.get_line_res2()[3], ref.get_trafo_res2()[3]])

@@ -42,12 +42,12 @@ def main(case: str = "case14", batch_size: int = 64, scale_lo: float = 0.5, scal
     p_mw = scales[:, None] * p_base_mw[None, :]
     q_mvar = scales[:, None] * q_base_mvar[None, :]
 
-    sweep = InjectionSweepGPU(grid, nb_iter=10, max_iter_base=10, tol_base=1e-6)
+    sweep = InjectionSweepGPU(grid, nb_iter=10, max_iter_base=10, tol_base=1e-6, batch_size=batch_size)
     sweep.set_injections(p_mw, q_mvar, sn_mva)
 
     print(f"Sweeping {n_scenarios} load-scaling scenarios "
           f"(scale in [{scale_lo}, {scale_hi}]) on the GPU (batch_size={batch_size}) ...")
-    sweep.compute(batch_size=batch_size)
+    sweep.compute()
     sweep.compute_flows()
 
     residuals = sweep.last_residuals()

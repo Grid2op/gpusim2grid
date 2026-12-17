@@ -94,9 +94,9 @@ def test_injection_sweep_distributed_slack_base_case(solver_atol):
     p_mw = (Sbus.real * sn).reshape(1, n_bus)
     q_mvar = (Sbus.imag * sn).reshape(1, n_bus)
 
-    sweep = InjectionSweepGPU(grid, nb_iter=12)
+    sweep = InjectionSweepGPU(grid, nb_iter=12, batch_size=4)
     sweep.set_injections(p_mw, q_mvar, sn)
-    sweep.compute(batch_size=4)
+    sweep.compute()
 
     V = sweep.V_results.to_numpy().reshape(1, n_bus)
     assert sweep.last_residuals()[0] < 10 * solver_atol
@@ -112,10 +112,10 @@ def test_contingency_distributed_slack_converges(solver_atol):
     from gpusim2grid import ContingencyAnalysisGPU
 
     grid = _solved_multislack_grid()
-    ca = ContingencyAnalysisGPU(grid, init_from_n_powerflow=True, nb_iter=12)
+    ca = ContingencyAnalysisGPU(grid, init_from_n_powerflow=True, nb_iter=12, batch_size=8)
     n_ctg = min(5, len(grid.get_lines()))
     ca.add_contingencies_by_branch_id([[c] for c in range(n_ctg)])
-    ca.compute(batch_size=8)
+    ca.compute()
 
     res = ca.last_residuals()
     finite = res[np.isfinite(res)]
@@ -182,9 +182,9 @@ def test_injection_sweep_voltage_control_shared_bus_base_case(solver_atol):
     p_mw = (Sbus.real * sn).reshape(1, n_bus)
     q_mvar = (Sbus.imag * sn).reshape(1, n_bus)
 
-    sweep = InjectionSweepGPU(model, nb_iter=12)
+    sweep = InjectionSweepGPU(model, nb_iter=12, batch_size=4)
     sweep.set_injections(p_mw, q_mvar, sn)
-    sweep.compute(batch_size=4)
+    sweep.compute()
 
     V = sweep.V_results.to_numpy().reshape(1, n_bus)
     assert sweep.last_residuals()[0] < 10 * solver_atol
@@ -202,10 +202,10 @@ def test_contingency_voltage_control_shared_bus_converges(solver_atol):
     from gpusim2grid import ContingencyAnalysisGPU
 
     model = _solved_shared_bus_vc_grid()
-    ca = ContingencyAnalysisGPU(model, init_from_n_powerflow=True, nb_iter=12)
+    ca = ContingencyAnalysisGPU(model, init_from_n_powerflow=True, nb_iter=12, batch_size=8)
     n_ctg = min(5, len(model.get_lines()))
     ca.add_contingencies_by_branch_id([[c] for c in range(n_ctg)])
-    ca.compute(batch_size=8)
+    ca.compute()
 
     res = ca.last_residuals()
     finite = res[np.isfinite(res)]
@@ -403,9 +403,9 @@ def test_injection_sweep_single_slack_mode_matches(solver_atol):
     out = {}
     for uds in (True, False):
         sweep = InjectionSweepGPU(grid, nb_iter=6, tol_base=1e-10,
-                                  use_distributed_slack=uds)
+                                  use_distributed_slack=uds, batch_size=n_ts)
         sweep.set_injections_from_elements(lp, lq, gp)
-        sweep.compute(batch_size=n_ts)
+        sweep.compute()
         out[uds] = sweep.V_results.to_numpy().reshape((n_ts, -1))
         assert np.isfinite(out[uds]).all()
 

@@ -82,11 +82,11 @@ def _top_built(ca: ContingencyAnalysisGPU) -> bool:
 
 
 def test_cudss_default(case118, clean_env):
-    ca = _n1(case118)
+    ca = _n1(case118, batch_size=64)
     before = ca.effective_options()
     assert before["linear_solver"].origin == "default"
     assert before["linear_solver"].note == "not run yet"
-    ca.compute(batch_size=64)
+    ca.compute()
     rep = ca.effective_options()
     ls = rep["linear_solver"]
     assert (ls.value, ls.origin, ls.applied) == ("cudss", "default", "cudss")
@@ -101,8 +101,8 @@ def test_cudss_default(case118, clean_env):
 
 def test_own_lu_argument_and_applied_values(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_EPS", "1e-10")
-    ca = _n1(case118, "own_lu")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", batch_size=64)
+    ca.compute()
     rep = ca.effective_options()
     assert (rep["linear_solver"].origin, rep["linear_solver"].applied) == ("argument", "own_lu")
     eps = rep["own_lu.pivot_eps"]
@@ -122,8 +122,8 @@ def test_linear_solver_set_to_none_is_the_default(case118, clean_env):
 def test_low_rank_taken_is_counted(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
     clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK", "1")
-    ca = _n1(case118, "own_lu")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", batch_size=64)
+    ca.compute()
     if not _top_built(ca):
         pytest.skip("own LU top not compiled in")
     rep = ca.effective_options()
@@ -140,8 +140,8 @@ def test_low_rank_off_reports_its_reason(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
     clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK", "1")
     clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_MAX_MB", "0.001")
-    ca = _n1(case118, "own_lu")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", batch_size=64)
+    ca.compute()
     if not _top_built(ca):
         pytest.skip("own LU top not compiled in")
     lr = ca.effective_options()["own_lu.low_rank"]
@@ -151,8 +151,8 @@ def test_low_rank_off_reports_its_reason(case118, clean_env):
 
 def test_variable_without_effect_warns(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
-    ca = _n1(case118)
-    ca.compute(batch_size=64)
+    ca = _n1(case118, batch_size=64)
+    ca.compute()
     rep = ca.effective_options()
     assert "GPUSIM2GRID_OWN_LU_TOP is set but has no effect: linear_solver is not 'own_lu'" in rep.warnings
     assert ca.timings.options_warnings == rep.warnings
@@ -164,9 +164,9 @@ def test_scenario_and_injection_sweeps_report_too(case14, clean_env):
     sn = case14.get_sn_mva()
     scale = np.random.default_rng(0).uniform(0.95, 1.05, size=(8, Sbus.shape[0]))
     for cls in (InjectionSweepGPU, ScenarioSweepGPU):
-        sw = cls(case14, precision=PREC, nb_iter=10, linear_solver="own_lu")
+        sw = cls(case14, precision=PREC, nb_iter=10, linear_solver="own_lu", batch_size=8)
         sw.set_injections(Sbus.real * sn * scale, Sbus.imag * sn * scale, sn)
-        sw.compute(batch_size=8)
+        sw.compute()
         rep = sw.effective_options()
         assert rep["linear_solver"].applied == "own_lu", cls.__name__
         assert sw.timings.to_dict()["options"][0]["origin"] == "argument"
@@ -183,8 +183,9 @@ def test_low_rank_by_argument_equals_by_variable(case118, clean_env):
     """The same options through linear_solver_options or through the environment: the same
     solver, the same rows (bit for bit: the same arithmetic)."""
     from gpusim2grid import OwnLuOptions
-    by_arg = _n1(case118, "own_lu", linear_solver_options=OwnLuOptions(top=True, low_rank=True))
-    by_arg.compute(batch_size=64)
+    by_arg = _n1(case118, "own_lu", linear_solver_options=OwnLuOptions(top=True, low_rank=True),
+                 batch_size=64)
+    by_arg.compute()
     if not _top_built(by_arg):
         pytest.skip("own LU top not compiled in")
     rep = by_arg.effective_options()
@@ -194,8 +195,8 @@ def test_low_rank_by_argument_equals_by_variable(case118, clean_env):
 
     clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
     clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK", "1")
-    by_env = _n1(case118, "own_lu")
-    by_env.compute(batch_size=64)
+    by_env = _n1(case118, "own_lu", batch_size=64)
+    by_env.compute()
     assert by_env.effective_options()["own_lu.low_rank"].origin == "env_var"
     assert by_env.effective_options()["own_lu.low_rank"].note == lr.note
     a, b = _rows(by_arg), _rows(by_env)
@@ -207,8 +208,8 @@ def test_low_rank_by_argument_equals_by_variable(case118, clean_env):
 def test_argument_beats_the_variable(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
     clean_env.setenv("GPUSIM2GRID_OWN_LU_EPS", "1e-10")
-    ca = _n1(case118, "own_lu", linear_solver_options={"top": False, "pivot_eps": 1e-11})
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", linear_solver_options={"top": False, "pivot_eps": 1e-11}, batch_size=64)
+    ca.compute()
     rep = ca.effective_options()
     top, eps = rep["own_lu.top"], rep["own_lu.pivot_eps"]
     assert (top.origin, top.applied, top.overridden) == ("argument", "False",
@@ -220,43 +221,43 @@ def test_argument_beats_the_variable(case118, clean_env):
 def test_changing_a_field_takes_effect_on_the_next_run(case118, clean_env):
     """The OwnLuOptions object is kept: a field changed after the run reaches the next one,
     through a new driver; an unchanged one reuses the driver."""
-    ca = _n1(case118, "own_lu")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", batch_size=64)
+    ca.compute()
     s = ca._inner._s
     builds = s.driver_build_counter
-    ca.compute(batch_size=64)
+    ca.compute()
     assert s.driver_build_counter == builds                  # nothing changed: hot
     ca.linear_solver_options.pivot_eps = 1e-9
-    ca.compute(batch_size=64)
+    ca.compute()
     assert s.driver_build_counter == builds + 1               # a new driver for the new options
     eps = ca.effective_options()["own_lu.pivot_eps"]
     assert (eps.value, eps.origin, eps.applied) == ("1e-09", "argument", "1e-09")
     ca.linear_solver_options = None
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca.effective_options()["own_lu.pivot_eps"].origin == "default"
 
 
 def test_own_lu_only_settings_leave_a_cudss_driver_alone(case118, clean_env):
     """What only the own LU reads (its options, the low-rank residual check) must not rebuild
     a cuDSS driver (a new ANALYSIS, the hot path lost); what cuDSS reads still does."""
-    ca = _n1(case118, "cudss")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "cudss", batch_size=64)
+    ca.compute()
     s = ca._inner._s
     builds = s.driver_build_counter
     ca.diagnostics.low_rank_check = True
     ca.linear_solver_options.pivot_eps = 1e-9
-    ca.compute(batch_size=64)
+    ca.compute()
     assert s.driver_build_counter == builds                  # hot
     ca.diagnostics.count_pivots = True                       # read by cuDSS too
-    ca.compute(batch_size=64)
+    ca.compute()
     assert s.driver_build_counter == builds + 1
 
 
 def test_invalid_field_is_refused_at_the_next_run(case118, clean_env):
-    ca = _n1(case118, "own_lu")
+    ca = _n1(case118, "own_lu", batch_size=64)
     ca.linear_solver_options.low_rank_max_rows = 40
     with pytest.raises(ValueError, match=r"low_rank_max_rows must be \[1, 16\]"):
-        ca.compute(batch_size=64)
+        ca.compute()
 
 
 # ------------------------------------------------------------- one resolver (item 2)
@@ -266,8 +267,8 @@ def test_variables_changed_between_runs_take_effect(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
     clean_env.delenv("GPUSIM2GRID_TOP_LU_PDL", raising=False)
     clean_env.delenv("GPUSIM2GRID_ASYNC_TIMERS", raising=False)
-    ca = _n1(case118, "own_lu")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", batch_size=64)
+    ca.compute()
     if not _top_built(ca):
         pytest.skip("own LU top not compiled in")
     rep = ca.effective_options()
@@ -278,13 +279,13 @@ def test_variables_changed_between_runs_take_effect(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_ASYNC_TIMERS", "1")
     clean_env.setenv("GPUSIM2GRID_OWN_LU_PLAN_CACHE", "0")
     try:
-        ca.compute(batch_size=64)
+        ca.compute()
         rep = ca.effective_options()
         assert (rep["own_lu.pdl"].origin, rep["own_lu.pdl"].applied) == ("env_var", "False")
         assert rep["own_lu.plan_cache"].applied == "False"
         assert rep["async_timers"].applied == "True"
         clean_env.setenv("GPUSIM2GRID_OWN_LU_TOP", "0")
-        ca.compute(batch_size=64)
+        ca.compute()
         assert ca.effective_options()["own_lu.top"].applied == "False"
     finally:
         clean_env.delenv("GPUSIM2GRID_ASYNC_TIMERS")
@@ -294,16 +295,16 @@ def test_variables_changed_between_runs_take_effect(case118, clean_env):
 
 def test_malformed_variable_is_refused_at_run(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_K", "abc")
-    ca = _n1(case118, "own_lu")
+    ca = _n1(case118, "own_lu", batch_size=64)
     with pytest.raises(ValueError, match="GPUSIM2GRID_OWN_LU_LOWRANK_K='abc': expected an integer"):
-        ca.compute(batch_size=64)
+        ca.compute()
 
 
 def test_malformed_own_lu_variable_leaves_a_cudss_run_alone(case118, clean_env):
     """The own LU variables do nothing with cuDSS: a stale malformed one is reported, not refused."""
     clean_env.setenv("GPUSIM2GRID_OWN_LU_LOWRANK_K", "abc")
-    ca = _n1(case118, "cudss")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "cudss", batch_size=64)
+    ca.compute()
     rep = ca.effective_options()
     assert rep["own_lu.low_rank_max_rows"].value == "invalid"
     assert any("ignored: linear_solver is not 'own_lu'" in w for w in rep.warnings), rep.warnings
@@ -335,31 +336,31 @@ def no_defaults() -> Iterator[None]:
 
 def test_process_defaults_reach_a_facade_built_before(case118, clean_env, no_defaults):
     import gpusim2grid
-    ca = _n1(case118)                                  # linear_solver not given
-    ca.compute(batch_size=64)
+    ca = _n1(case118, batch_size=64)                                  # linear_solver not given
+    ca.compute()
     assert ca.effective_options()["linear_solver"].applied == "cudss"
     gpusim2grid.set_default_options(linear_solver="own_lu", linear_solver_options={"pivot_eps": 1e-10})
     assert ca.linear_solver == "own_lu"
-    ca.compute(batch_size=64)
+    ca.compute()
     rep = ca.effective_options()
     assert (rep["linear_solver"].origin, rep["linear_solver"].applied) == ("process_default", "own_lu")
     assert (rep["own_lu.pivot_eps"].origin, rep["own_lu.pivot_eps"].applied) == ("process_default", "1e-10")
     # an argument beats the process default, field by field
-    explicit = _n1(case118, "cudss", linear_solver_options={"pivot_eps": 1e-11})
+    explicit = _n1(case118, "cudss", linear_solver_options={"pivot_eps": 1e-11}, batch_size=64)
     explicit.linear_solver = "own_lu"
-    explicit.compute(batch_size=64)
+    explicit.compute()
     eps = explicit.effective_options()["own_lu.pivot_eps"]
     assert (eps.origin, eps.applied, eps.overridden) == ("argument", "1e-11", ["process_default 1e-10"])
 
 
 def test_options_block_for_a_timed_region(case118, clean_env, no_defaults):
     import gpusim2grid
-    ca = _n1(case118)
+    ca = _n1(case118, batch_size=64)
     with gpusim2grid.options(async_timers=True):
-        ca.compute(batch_size=64)
+        ca.compute()
         at = ca.effective_options()["async_timers"]
         assert (at.value, at.origin, at.applied) == ("True", "process_default", "True")
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca.effective_options()["async_timers"].applied == "False"
 
 
@@ -368,9 +369,9 @@ def test_diagnostics_travel_with_the_timings(case118, clean_env):
     """BatchedLu's launch structure is measured on every run, with nothing asked: it is in
     diagnostic_data(), timings.diagnostics and timings.to_dict()["diagnostics"] alike."""
     from gpusim2grid import DiagnosticsReport
-    ca = _n1(case118, "own_lu", linear_solver_options={"top": False})
+    ca = _n1(case118, "own_lu", linear_solver_options={"top": False}, batch_size=64)
     assert len(ca.diagnostic_data()) == 0                      # before the first run
-    ca.compute(batch_size=64)
+    ca.compute()
     diag = ca.diagnostic_data()
     # the chunk capacity (rebalanced over the active rows)
     assert 0 < diag["forward/own_lu", "matrices"] <= 64
@@ -388,8 +389,8 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
     residual check with low_rank_check=True. The counters are the run's: a hot re-run
     reports its own."""
     opts = {"top": True, "low_rank": True}
-    ca = _n1(case118, "own_lu", linear_solver_options=opts)
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", linear_solver_options=opts, batch_size=64)
+    ca.compute()
     if not _top_built(ca):
         pytest.skip("own LU top not compiled in")
     if _cpp.is_fp32:
@@ -401,7 +402,7 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
     assert lr["matrices classified"] == ap.low_rank_matrices_seen
     assert not any(k.startswith("phase:") or k.startswith("check:") for k in lr)
     note1 = ca.effective_options()["own_lu.low_rank"].note
-    ca.compute(batch_size=64)                                   # hot: same driver, its own counts
+    ca.compute()                                   # hot: same driver, its own counts
     assert ca.solver._s.driver_build_counter == 1
     assert ca.diagnostic_data()["forward/low_rank", "candidates"] == lr["candidates"]
     # the report's too: this run's, not the driver's life
@@ -410,7 +411,7 @@ def test_low_rank_counts_without_asking_and_profile_on_demand(case118, clean_env
         (ap.low_rank_matrices_taken, ap.low_rank_matrices_seen, ap.low_rank_factorizations)
     assert ca.effective_options()["own_lu.low_rank"].note == note1   # "N of M matrices took the path ..."
     ca.diagnostics = {"profile": True, "low_rank_check": True}    # a new driver
-    ca.compute(batch_size=64)
+    ca.compute()
     d3 = ca.diagnostic_data()
     phases = [e for e in d3.select("forward/low_rank") if e["name"].startswith("phase:")]
     assert phases and all(e["unit"] == "ms" and e["count"] > 0 for e in phases)
@@ -431,8 +432,8 @@ def test_low_rank_candidates_are_the_matrices_taken(case118, clean_env):
 
     def run(min_matrices: int) -> tuple:
         opts = {"top": True, "low_rank": True, "low_rank_max_rows": 2, "low_rank_min_matrices": min_matrices}
-        ca = _n1(case118, "own_lu", linear_solver_options=opts)
-        ca.compute(batch_size=64)
+        ca = _n1(case118, "own_lu", linear_solver_options=opts, batch_size=64)
+        ca.compute()
         if not _top_built(ca):
             pytest.skip("own LU top not compiled in")
         d = ca.diagnostic_data()
@@ -448,27 +449,27 @@ def test_low_rank_candidates_are_the_matrices_taken(case118, clean_env):
 def test_count_pivots_by_argument_or_variable(case118, clean_env):
     """count_pivots fills timings.cudss_npivots_* whichever way it is asked for, the
     argument winning over the variable."""
-    ca = _n1(case118, "own_lu")
-    ca.compute(batch_size=64)
+    ca = _n1(case118, "own_lu", batch_size=64)
+    ca.compute()
     assert ca.timings.cudss_npivots_reads == 0
     ca.diagnostics.count_pivots = True                          # a field of the kept object
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca.timings.cudss_npivots_reads > 0
     clean_env.setenv("GPUSIM2GRID_COUNT_PIVOTS", "1")
     ca.diagnostics.count_pivots = False
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca.timings.cudss_npivots_reads == 0
     e = ca.effective_options()["diag.count_pivots"]
     assert (e.value, e.origin, e.overridden) == ("False", "argument", ["env_var GPUSIM2GRID_COUNT_PIVOTS=1"])
     ca.diagnostics = None
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca.timings.cudss_npivots_reads > 0
     assert ca.effective_options()["diag.count_pivots"].origin == "env_var"
 
 
 def test_dump_j_by_argument(case118, clean_env, tmp_path):
-    ca = _n1(case118, "own_lu", diagnostics={"dump_j": tmp_path, "dump_j_max": 1})
-    ca.compute(batch_size=16)
+    ca = _n1(case118, "own_lu", diagnostics={"dump_j": tmp_path, "dump_j_max": 1}, batch_size=16)
+    ca.compute()
     metas = list(tmp_path.glob("h*_meta.txt"))
     assert len(metas) == 1
     h = metas[0].name.split("_")[0]
@@ -478,20 +479,20 @@ def test_dump_j_by_argument(case118, clean_env, tmp_path):
 
 def test_retired_variable_is_reported(case118, clean_env):
     clean_env.setenv("GPUSIM2GRID_OWN_LU_STATS", "1")
-    ca = _n1(case118)
-    ca.compute(batch_size=64)
+    ca = _n1(case118, batch_size=64)
+    ca.compute()
     assert any("GPUSIM2GRID_OWN_LU_STATS no longer does anything" in w
                for w in ca.effective_options().warnings)
 
 
 def test_diagnostics_process_default(case118, clean_env, no_defaults):
     import gpusim2grid
-    ca = _n1(case118, "own_lu")
+    ca = _n1(case118, "own_lu", batch_size=64)
     with gpusim2grid.options(diagnostics={"count_pivots": True}):
-        ca.compute(batch_size=64)
+        ca.compute()
         assert ca.timings.cudss_npivots_reads > 0
         assert ca.effective_options()["diag.count_pivots"].origin == "process_default"
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca.timings.cudss_npivots_reads == 0
 
 
@@ -507,9 +508,9 @@ def test_outer_profile_as_data(clean_env, backend):
     grid = _ieee118_outer(False)
     sn = grid.get_sn_mva()
     ca = ContingencyAnalysisGPU(grid, precision=PREC, outer_loops=True, nb_iter=30, tol=1e-6 / sn,
-                                outer_loops_backend=backend, diagnostics={"profile": True})
+                                outer_loops_backend=backend, diagnostics={"profile": True}, batch_size=3)
     ca.add_contingencies_by_branch_id([[0], [1], [2]])
-    ca.compute(batch_size=3)
+    ca.compute()
     d = ca.diagnostic_data()
     host = d.select("outer/host")
     timed = [e for e in host if e["unit"] == "ms"]
@@ -517,5 +518,5 @@ def test_outer_profile_as_data(clean_env, backend):
     if backend == "device":
         assert d.get("outer/device", "rows loaded through the host model") is not None
     ca.diagnostics.profile = False
-    ca.compute(batch_size=3)
+    ca.compute()
     assert len(ca.diagnostic_data().select("outer/host")) == 0
