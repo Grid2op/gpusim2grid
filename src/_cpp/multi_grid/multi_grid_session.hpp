@@ -98,6 +98,16 @@ public:
     void set_rows(const std::vector<SnapshotRowLists>& rows);
     const std::vector<std::string>& row_reasons() const { return row_reason_; }
 
+    // Streamed strategies (as ContingencyAnalysisSession::set_streaming): per row, the row of its
+    // contingency (-1: a contingency row; the same grid's); the contingency rows run first and each
+    // releases its strategies when it finishes, if `condition` holds (0 TRUE, 1 ANY_VIOLATION: the
+    // limit checks on), each strategy then starting from its contingency's converged voltages when
+    // `warm` (else from its grid's N state). set_rows() clears it; clear_streaming() too.
+    void set_streaming(const std::vector<int>& parent_of_row, int condition, bool warm);
+    void clear_streaming();
+    // last streamed run: per row, whether it was released (a contingency row: always)
+    const std::vector<char>& streamed_rows() const { return stream_released_; }
+
     BatchTimings run();
 
     // The options a run reads (see MultiGridOptions): mutable between runs, the next run() takes them.
@@ -181,6 +191,15 @@ private:
     std::vector<std::vector<int>>                row_vc_tripped_;        // per row, own ledger controllers
     std::vector<std::vector<std::pair<int, std::complex<double>>>> row_sbus_;   // per row, union buses
     std::vector<std::string>                     row_reason_;
+    // set_streaming: per row its contingency's row (empty: no streaming), the condition, the warm
+    // start, per contingency row its strategies' V group (after the P N states); the last run's
+    // released rows
+    std::vector<int>                             stream_parent_;
+    int                                          stream_condition_ = 0;
+    bool                                         stream_warm_ = false;
+    std::vector<int>                             stream_group_of_ctg_;
+    int                                          n_stream_groups_ = 0;
+    std::vector<char>                            stream_released_;
     std::shared_ptr<MultiGridOuterHook>          outer_;
     std::unique_ptr<MultiGridDeviceData>         dev_;
     std::unique_ptr<BatchPfDriver<ContingencyBatch>> solver_;

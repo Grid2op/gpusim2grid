@@ -21,6 +21,7 @@ from ..contingency_analysis._scheduling import (
     SchedulingEngineMixin,
     resolve_scheduling,
 )
+from ..contingency_analysis._strategies import StrategyCondition
 from ._rows import element_rows
 from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 
@@ -32,7 +33,13 @@ if TYPE_CHECKING:
     from .._typing import ComplexArray, FloatArray, IntArray, IntLike, LSGrid, NDArray
     from ..actions import Action
     from ..contingency_analysis._scheduling import LinearSolverArg, SchedulingArg
-    from ..contingency_analysis._strategies import BranchY, CompiledAction, CtgElements, Strategy
+    from ..contingency_analysis._strategies import (
+        BranchY,
+        CompiledAction,
+        CtgElements,
+        Strategy,
+        StrategyConditionLike,
+    )
     from ..contingency_analysis.gpu_facade import ContingencyIds
     from ..enums import OuterLoopsBackendLike, SchedulingName
 
@@ -63,10 +70,9 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     service).
 
     Remedial actions: :meth:`set_actions` and :meth:`add_strategies`, one list per grid; grid
-    ``p``'s rows are its contingencies, then its strategies, each strategy solved from its grid's N
-    state (``ContingencyAnalysisGPU(strategy_warm_start=False)``). Not yet: bus moves (a NOT_SIMULATED
-    row, :meth:`get_batch_unsupported_reasons`), the warm start from the contingency and
-    ``strategy_condition``.
+    ``p``'s rows are its contingencies, then its strategies (``strategy_condition``,
+    ``strategy_warm_start``). Not yet: bus moves (a NOT_SIMULATED row,
+    :meth:`get_batch_unsupported_reasons`), the warm start with the outer loops.
 
     The schedule is the continuous one, with ``handle_disconnected_grid`` (an island is masked,
     its V NaN): what the batch is tested with. Known limitations: § 4 of
@@ -99,6 +105,13 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     :param max_iter_base, tol_base: the grids' N-state solve / check.
     :param outer_loops: run every grid's outer loops on its rows (lightsim2grid's ``NROuter_*``
         loops), ``outer_loops_backend='device'`` only.
+    :param strategy_condition, strategy_warm_start: as :class:`~gpusim2grid.ContingencyAnalysisGPU`'s:
+        a contingency's strategies run when the condition holds as it finishes (``ANY_VIOLATION``
+        needs ``compute_limit_violations``), each from the contingency's converged voltages
+        (``strategy_warm_start``, default; the buses the contingency masked, and a contingency
+        that did not converge: its grid's N state) or from its grid's N state (False). With
+        ``outer_loops``, the warm start is not supported yet: pass ``strategy_warm_start=False``.
+        Construction time.
     :param device: the CUDA device (-1: the current one).
     """
 
@@ -113,10 +126,15 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                  max_iter_base: IntLike = 30, tol_base: float = 1e-8,
                  outer_loops: bool = False,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.DEVICE,
+                 strategy_condition: StrategyConditionLike = StrategyCondition.TRUE,
+                 strategy_warm_start: bool = True,
                  device: IntLike = -1) -> None:
         if len(grids) == 0:
             raise ValueError("MultiGridContingencyAnalysisGPU: no grid")
         backend = OuterLoopsBackend(outer_loops_backend)
+        self._strategy_condition = StrategyCondition(strategy_condition)   # ValueError if not one
+        self._strategy_warm_start = bool(strategy_warm_start)
+        self._outer_loops = bool(outer_loops)
         if outer_loops and backend is not OuterLoopsBackend.DEVICE:
             raise ValueError("a multi-grid batch runs the outer loops on the device only "
                              f"(outer_loops_backend='device'), not {backend.value!r}")
@@ -350,6 +368,17 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         return [tuple(list(x) for x in c) for c in self._ctg[p]]
 
     @property
+    def strategy_condition(self) -> StrategyCondition:
+        """When a contingency's strategies run (construction's ``strategy_condition``)."""
+        return self._strategy_condition
+
+    @property
+    def strategy_warm_start(self) -> bool:
+        """Whether a strategy starts from its contingency's state (construction's
+        ``strategy_warm_start``)."""
+        return self._strategy_warm_start
+
+    @property
     def n_contingencies(self) -> int:
         """With :meth:`add_contingencies_by_name`: the contingencies every grid has."""
         return len(self._aligned())
@@ -397,6 +426,10 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         simulated, its reason in :meth:`get_batch_unsupported_reasons`."""
         if len(strategies) != self.n_grids:
             raise ValueError(f"one strategy list per grid: {self.n_grids} grids, {len(strategies)} lists")
+        if self._outer_loops and self._strategy_warm_start and any(strategies):
+            raise NotImplementedError("a strategy warm-started from its contingency with the outer loops "
+                                      "(its contingency's loops resumed) is not supported in a multi-grid "
+                                      "batch yet: pass strategy_warm_start=False")
         if self._ctg is None:
             raise RuntimeError("add the contingencies before the strategies")
         new: list[list[Strategy]] = []
@@ -674,6 +707,15 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                          for c, b in zip(rows, blocks, strict=True)])
         self._s.set_rows(lists)
         self._record_rows(info)
+        if any(self._strategies) and (self._strategy_warm_start
+                                      or self._strategy_condition is not StrategyCondition.TRUE):
+            # each strategy released by its contingency as it finishes (the same grid's row)
+            assert self._row0 is not None
+            parent: list[int] = []
+            for p, ctg in enumerate(self._ctg):
+                r0 = int(self._row0[p])
+                parent += [-1] * len(ctg) + [r0 + ci for ci, _ in self._strategies[p]]
+            self._s.set_streaming(parent, self._strategy_condition.code, self._strategy_warm_start)
         self._pushed = True
 
     def _branch_key(self, b: BranchName) -> BranchKey:
