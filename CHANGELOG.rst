@@ -3,8 +3,6 @@ Change Log
 
 [0.4.1] (unreleased)
 --------------------
-- [FIXED] ``lightsim2grid<1.4``: 1.4.0 removed the slack API and the outer-loop resume point the bridge compiles
-  against; the build failed. Support for 1.4 comes with its own port.
 - [FIXED] ``Action.apply_to`` opens one end of a branch alone again: lightsim2grid 1.3.2's ``deactivate_*_side*``
   opens both while the grid synchronises the ends (its default), so half-open branches came out disconnected.
 - [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
