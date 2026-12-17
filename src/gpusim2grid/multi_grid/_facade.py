@@ -19,7 +19,9 @@ from ..contingency_analysis._limit_violations import LimitViolation, LimitViolat
 from ..contingency_analysis._scheduling import (
     OUTER_FAILURE_STATUSES,
     SchedulingEngineMixin,
+    outer_failure_violations,
     resolve_scheduling,
+    unrealistic_voltages_by_row,
 )
 from ..contingency_analysis._strategies import ResultRows, StrategyCondition
 from ..contingency_analysis._violation_threshold import check_threshold
@@ -604,6 +606,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         counts = arr["count"]
         stride = len(arr["element_type"]) // max(len(counts), 1)
         status = self.get_row_status()
+        unreal = unrealistic_voltages_by_row(self._s, status)
         bus_own = np.full(self._union.n_bus, -1, dtype=np.int64)
         bus_own[self._union.solver_to_union[p]] = np.arange(self._union.solver_to_union[p].shape[0])
         branch_own = self._own_branch_of_union()[p]
@@ -611,8 +614,8 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         out: list[list[LimitViolation]] = []
         for r in sel.tolist():
             if int(status[r]) in OUTER_FAILURE_STATUSES:
-                out.append([LimitViolation(ViolationElementType.GRID, -1, 0, LimitViolationType.DIVERGENCE,
-                                           float("nan"), float("nan"))])
+                out.append(outer_failure_violations(int(status[r]), unreal.get(r, ()),
+                                                    lambda b: int(bus_own[b])))
                 continue
             cnt = int(counts[r])
             if cnt < 0:

@@ -177,7 +177,8 @@ def outer_failure_violations(
 
 
 def unrealistic_voltages_by_row(
-    session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession,
+    session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession
+    | _MultiGridContingencySession,
     status: Sequence[int] | IntArray,
 ) -> dict[int, list[UnrealisticVoltage]]:
     """Per row rejected as unrealistic (``status``), the buses it was rejected on:
