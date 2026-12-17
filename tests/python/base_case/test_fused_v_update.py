@@ -58,9 +58,9 @@ def test_one_pass_update_gives_the_two_pass_iterates(solved, angle_spread, n_ite
         single = AcPfGPU(grid, precision="fp64", max_iter=k, tol=1e-30, init_from_n_powerflow=False)
         two_pass = np.asarray(single.session.get_v())
         sweep = InjectionSweepGPU(grid, precision="fp64", nb_iter=k, max_iter_base=0,
-                                  init_from_n_powerflow=False)
+                                  init_from_n_powerflow=False, batch_size=3)
         sweep.set_injections(np.tile(Sbus.real, (3, 1)), np.tile(Sbus.imag, (3, 1)), sn_mva=1.)
-        sweep.compute(batch_size=3)
+        sweep.compute()
         one_pass = sweep.V_results.to_numpy().reshape(3, -1)
         for row in one_pass:
             np.testing.assert_allclose(row, two_pass, rtol=0, atol=tol * max(1., np.abs(two_pass).max()))

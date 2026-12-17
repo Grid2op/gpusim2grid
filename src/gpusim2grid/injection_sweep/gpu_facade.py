@@ -26,7 +26,7 @@ from .._ls2g_utils import (
     grid_from_pandapower,
 )
 from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
-from ..contingency_analysis._scheduling import check_linear_solver_args
+from ..contingency_analysis._scheduling import check_linear_solver_args, positive_int
 from . import (
     PhysicalChecksFacadeMixin,
     SchedulingFacadeMixin,
@@ -100,8 +100,11 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
         skipping the GPU base-case NR loop (see :class:`ContingencyAnalysisGPU`).
     precision : {"fp64", "fp32", None}, default "fp64"
         Validated against the compiled extension.
+    batch_size : int, default 512
+        Rows solved together on the GPU: the chunk size (chunked scheduling) or the number of
+        slots (continuous). Mutable (``obj.batch_size = n``, next :meth:`compute`).
     nb_iter : int, default 4
-        Newton-Raphson iterations per scenario in the batch phase.
+        Newton-Raphson iterations per scenario in the batch phase. Mutable.
     max_iter_base, tol_base : int, float
         Base-case CPU solve / GPU fallback settings.
     device : None | int | "cuda" | "cuda:N"
@@ -266,7 +269,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
     >>> sweep = InjectionSweepGPU(grid, nb_iter=4)
     >>> sweep.set_injections_from_elements(load_p, load_q, gen_p)
     ...                                 # (n_scen, n_load) / (n_scen, n_gen)
-    >>> V_batch = sweep.compute(batch_size=512)      # DLPack (n_scen, n_bus)
+    >>> V_batch = sweep.compute()      # DLPack (n_scen, n_bus)
     >>> residuals = sweep.last_residuals()
 
     The per-bus form is still available for callers that already assembled
@@ -279,7 +282,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
     >>> sweep = InjectionSweepGPU(
     ...     (Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq), nb_iter=4)
     >>> sweep.set_injections(p_mw, q_mvar, sn_mva)
-    >>> V_batch = sweep.compute(batch_size=512)
+    >>> V_batch = sweep.compute()
     """
 
     _inner: _InjectionSweepSolver
@@ -294,6 +297,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
 
     def __init__(self, grid: GridInput, *, init_from_n_powerflow: bool = True,
                  precision: PrecisionLike | None = "fp64",
+                 batch_size: IntLike = 512,
                  nb_iter: int = 4, max_iter_base: int = 10, tol_base: float = 1e-8,
                  device: int | str | None = None,
                  auto_branch_data: bool = True, use_bridge: bool | None = None,
@@ -316,6 +320,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST,
                  ) -> None:
         _validate_precision(precision)
+        batch_size = positive_int("batch_size", batch_size)
         check_linear_solver_args(linear_solver, reordering_alg, matching_alg)
         self._outer_loops = bool(outer_loops)
         if scheduling is None:
@@ -343,7 +348,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
             Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq = grid
             self._inner = _InjectionSweepSolver(
                 Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq,
-                batch_size=100, nb_iter=nb_iter,
+                batch_size=batch_size, nb_iter=nb_iter,
                 max_iter_base=max_iter_base, tol_base=tol_base, device=device,
                 presolved_v=bool(init_from_n_powerflow),
                 reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -363,7 +368,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
             if self._outer_loops:
                 # the grid's own outer loops (see ScenarioSweepGPU's outer_loops)
                 session = _cpp._make_is_outer_session_from_lsgrid(
-                    grid, 100, int(nb_iter), _normalize_device(device), bool(auto_branch_data),
+                    grid, batch_size, int(nb_iter), _normalize_device(device), bool(auto_branch_data),
                     reordering_alg=_resolve_reordering_alg(_reordering_alg),
                     matching_alg=_resolve_matching_alg(_matching_alg),
                     pivot_epsilon_alg=_resolve_pivot_epsilon_alg(_pivot_epsilon_alg),
@@ -383,7 +388,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
                     pivot_epsilon_alg=_pivot_epsilon_alg)
             elif use_bridge:
                 session = _cpp._make_is_session_from_lsgrid(
-                    grid, bool(init_from_n_powerflow), 100, int(nb_iter),
+                    grid, bool(init_from_n_powerflow), batch_size, int(nb_iter),
                     int(max_iter_base), float(tol_base), _normalize_device(device),
                     bool(auto_branch_data),
                     reordering_alg=_resolve_reordering_alg(_reordering_alg),
@@ -408,7 +413,7 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
                 self._inner = _InjectionSweepSolver(
                     d["Ybus"], vinit, d["Sbus"],
                     d["slack"], d["slack_weights"], d["pv"], d["pq"],
-                    batch_size=100, nb_iter=nb_iter,
+                    batch_size=batch_size, nb_iter=nb_iter,
                     max_iter_base=max_iter_base, tol_base=tol_base, device=device,
                     presolved_v=init_from_n_powerflow,
                     reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -617,13 +622,12 @@ class InjectionSweepGPU(PhysicalChecksFacadeMixin[_InjectionSweepSolver],
         self._gen_v = gen_v_arr
         self._push_gen_pv_release_targets()
 
-    def compute(self, batch_size: int = 512) -> CapsuleType:
+    def compute(self) -> CapsuleType:
         """Solve every scenario; return DLPack (n_scenarios, n_bus) complex.
 
         The capsule aliases live GPU memory; clone before the next ``compute()``
         for a snapshot.  Residuals are cached for :meth:`last_residuals`.
         """
-        self._inner.batch_size = int(batch_size)
         self._inner.run()
         self._last_residuals = self._inner.residuals
         return self._inner.v_results_dlpack()

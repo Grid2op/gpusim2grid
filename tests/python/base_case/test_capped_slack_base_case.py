@@ -80,10 +80,10 @@ def _ls_ca(grid: LSGrid, v0: NDArray[np.complex128], ctgs: list[list[int]]) -> t
 def _gpu_ca(grid: LSGrid, ctgs: list[list[int]]) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, tol_base=1e-10, compute_physical_violations=True,
-                                redistribute_slack=True)
+                                redistribute_slack=True, batch_size=8)
     ca.physical_violation_tol_mva = 0.
     ca.add_contingencies_by_branch_id(ctgs)
-    ca.compute(batch_size=8)
+    ca.compute()
     return ca
 
 

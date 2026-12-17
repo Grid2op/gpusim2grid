@@ -89,14 +89,14 @@ class TestContingencyAnalysisGpuReorderingAlg:
         branch_data, n_lines, _ = branch_data_arrays(ieee14_grid)
 
         ca = ContingencyAnalysisGPU(grid_tuple, init_from_n_powerflow=False,
-                                    nb_iter=10)
+                                    nb_iter=10, batch_size=5)
         assert ca.reordering_alg == 'default'
         ca.reordering_alg = alg
         assert ca.reordering_alg == alg
 
         ca.set_branch_data(*branch_data)
         ca.add_contingencies_by_branch_id([[i] for i in range(min(5, n_lines))])
-        ca.compute(batch_size=5)
+        ca.compute()
         assert np.all(ca.last_residuals() < 100 * residual_atol)
 
     @pytest.mark.parametrize("alg", _BATCH_UNSUPPORTED_ALGS)
@@ -114,12 +114,12 @@ class TestContingencyAnalysisGpuReorderingAlg:
         branch_data, n_lines, _ = branch_data_arrays(ieee14_grid)
 
         ca = ContingencyAnalysisGPU(grid_tuple, init_from_n_powerflow=False,
-                                    nb_iter=10)
+                                    nb_iter=10, batch_size=5)
         ca.reordering_alg = alg
         ca.set_branch_data(*branch_data)
         ca.add_contingencies_by_branch_id([[i] for i in range(min(5, n_lines))])
         with pytest.raises(RuntimeError, match="CudssContext::analyze"):
-            ca.compute(batch_size=5)
+            ca.compute()
 
     def test_invalid_string_raises(self, ieee14_base_case):
         from gpusim2grid import ContingencyAnalysisGPU
@@ -141,7 +141,7 @@ class TestInjectionSweepGpuReorderingAlg:
         grid_tuple = (d["Ybus"], d["v_init"].copy(), d["Sbus"],
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         sweep = InjectionSweepGPU(grid_tuple, init_from_n_powerflow=False,
-                                  nb_iter=10)
+                                  nb_iter=10, batch_size=2)
         assert sweep.reordering_alg == 'default'
         sweep.reordering_alg = alg
         assert sweep.reordering_alg == alg
@@ -149,7 +149,7 @@ class TestInjectionSweepGpuReorderingAlg:
         p_mw = np.tile(d["Sbus"].real * 100.0, (2, 1))
         q_mvar = np.tile(d["Sbus"].imag * 100.0, (2, 1))
         sweep.set_injections(p_mw, q_mvar, sn_mva=100.0)
-        sweep.compute(batch_size=2)
+        sweep.compute()
         residuals = sweep.last_residuals()
         assert np.all(residuals < 1e-4)
 
@@ -163,13 +163,13 @@ class TestInjectionSweepGpuReorderingAlg:
         grid_tuple = (d["Ybus"], d["v_init"].copy(), d["Sbus"],
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         sweep = InjectionSweepGPU(grid_tuple, init_from_n_powerflow=False,
-                                  nb_iter=10)
+                                  nb_iter=10, batch_size=2)
         sweep.reordering_alg = alg
         p_mw = np.tile(d["Sbus"].real * 100.0, (2, 1))
         q_mvar = np.tile(d["Sbus"].imag * 100.0, (2, 1))
         sweep.set_injections(p_mw, q_mvar, sn_mva=100.0)
         with pytest.raises(RuntimeError, match="CudssContext::analyze"):
-            sweep.compute(batch_size=2)
+            sweep.compute()
 
     def test_invalid_string_raises(self, ieee14_base_case):
         from gpusim2grid import InjectionSweepGPU

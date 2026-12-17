@@ -88,10 +88,10 @@ def _gpu(grid: LSGrid, rows: _Rows, batch_size: int, tol_mva: float = TOL_MVA,
          **kwargs: Any) -> ScenarioSweepGPU:
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n_powerflow,
-                          tol=tol_mva / grid.get_sn_mva(), **kwargs)
+                          tol=tol_mva / grid.get_sn_mva(), **kwargs, batch_size=batch_size)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_topology(rows["lines"])
-    sw.compute(batch_size=batch_size)
+    sw.compute()
     return sw
 
 
@@ -173,13 +173,15 @@ def test_refusals(case14):
         sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
         setattr(sw, name, value)
         with pytest.raises(ValueError, match=match):
-            sw.compute(batch_size=2)
+            sw.batch_size = 2
+            sw.compute()
     sw = ScenarioSweepGPU(case14, outer_loops=True, init_from_n_powerflow=False)
     rows = _rows(case14, n_rows=2)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.strategy = "direct_base_case_factors"
     with pytest.raises(RuntimeError, match="direct_refactor_every"):
-        sw.compute(batch_size=2)
+        sw.batch_size = 2
+        sw.compute()
     with pytest.raises(RuntimeError, match="outer_loops"):
         ScenarioSweepGPU(case14, init_from_n_powerflow=False).get_outer_results()
 
@@ -224,7 +226,8 @@ def test_step_scaling_arguments_change_the_outer_newton(case14):
         ca = cast("ContingencyAnalysisGPU",
                   _outer_facade("ca", case14, tol=TOL_MVA / case14.get_sn_mva(), ir_n_steps=1, **kwargs))
         ca.add_contingencies_by_branch_id([[1], [2], [3]])
-        ca.compute(batch_size=3)
+        ca.batch_size = 3
+        ca.compute()
         return sum(r.nb_nr_iterations for r in _outer_results(ca))
     assert newton(scaling_max_voltage_change=True, max_dVa=0.01,
                   max_dVm=0.002) > newton(scaling_max_voltage_change=False)
@@ -362,9 +365,10 @@ def test_contingency_analysis_matches_lightsim2grid(init_from_n):
         batch.add_n1(line_id)
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
-                                init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva())
+                                init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva(),
+                                batch_size=3)
     ca.add_contingencies_by_branch_id([[i] for i in range(N_ROWS)])
-    ca.compute(batch_size=3)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     _compare_with_batch(ca.V_results.to_numpy().reshape(N_ROWS, n_bus), np.asarray(ca.get_row_status()),
                         _outer_results(ca), batch, grid, N_ROWS)
@@ -387,9 +391,9 @@ def test_injection_sweep_matches_lightsim2grid(init_from_n):
     batch.modify_load_q(rows["load_q"])
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     sw = InjectionSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
-                           init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva())
+                           init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva(), batch_size=3)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
-    sw.compute(batch_size=3)
+    sw.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     _compare_with_batch(sw.V_results.to_numpy().reshape(N_ROWS, n_bus), np.asarray(sw.get_row_status()),
                         sw.get_outer_results(), batch, grid, N_ROWS)
@@ -440,9 +444,9 @@ def test_contingency_analysis_islanding_rows(init_from_n):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
                                 handle_disconnected_grid=True, init_from_n_powerflow=init_from_n,
-                                tol=TOL_MVA / grid.get_sn_mva())
+                                tol=TOL_MVA / grid.get_sn_mva(), batch_size=4)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=4)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     V = ca.V_results.to_numpy().reshape(n_br, n_bus)
     assert np.isnan(V).any()          # some row masked buses
@@ -510,9 +514,9 @@ def test_contingency_analysis_robust_mode_releases_remote_controller(init_from_n
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
                                 handle_disconnected_grid=True, init_from_n_powerflow=init_from_n,
-                                tol=TOL_MVA / grid.get_sn_mva())
+                                tol=TOL_MVA / grid.get_sn_mva(), batch_size=4)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=4)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     V = ca.V_results.to_numpy().reshape(n_br, n_bus)
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -563,7 +567,7 @@ def test_contingency_analysis_outer_failure_is_divergence():
     # both sides start from the grid's targets (lightsim2grid's default init_from_n_powerflow)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, handle_disconnected_grid=True,
                                 compute_limit_violations=True, init_from_n_powerflow=False,
-                                tol=TOL_MVA / grid.get_sn_mva())
+                                tol=TOL_MVA / grid.get_sn_mva(), batch_size=4)
     # every bus above its limit: the last state of a rejected row would report them all
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     vn = np.asarray(grid.get_bus_vn_kv(), dtype=float)[buses]
@@ -571,7 +575,7 @@ def test_contingency_analysis_outer_failure_is_divergence():
     nan_br = np.full(n_br, np.nan)
     ca.set_limits(0.1 * vn, 0.5 * vn, nan_br, nan_br, n_lines)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=4)
+    ca.compute()
     status = np.asarray(ca.get_row_status())
     conv = np.asarray(batch.converged_mask(), dtype=bool)
     assert (status == UNREALISTIC).any()
@@ -621,10 +625,10 @@ def test_scenario_sweep_generator_contingencies(init_from_n):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
-                          init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva())
+                          init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva(), batch_size=2)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=2)
+    sw.compute()
     _compare_with_batch(_V(sw, grid, n_rows), np.asarray(sw.get_row_status()),
                         sw.get_outer_results(), batch, grid, n_rows)
 
@@ -657,10 +661,10 @@ def test_scenario_sweep_gen_v(init_from_n):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
-                          init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva())
+                          init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva(), batch_size=2)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_gen_v(gen_v)
-    sw.compute(batch_size=2)
+    sw.compute()
     _compare_with_batch(_V(sw, grid, 5), np.asarray(sw.get_row_status()), sw.get_outer_results(), batch, grid,
                         5)
 
@@ -693,10 +697,10 @@ def test_scenario_sweep_gen_v_on_a_remote_group():
     batch.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     from gpusim2grid import ScenarioSweepGPU
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
-                          init_from_n_powerflow=False, tol=1e-10 / grid.get_sn_mva())
+                          init_from_n_powerflow=False, tol=1e-10 / grid.get_sn_mva(), batch_size=2)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     sw.set_gen_v(gen_v)
-    sw.compute(batch_size=2)
+    sw.compute()
     _compare_with_batch(_V(sw, grid, n_rows), np.asarray(sw.get_row_status()), sw.get_outer_results(),
                         batch, grid, n_rows)
 
@@ -716,10 +720,10 @@ def test_injection_sweep_gen_v():
     batch.modify_gen_v(np.where(np.isnan(gen_v), [[g.target_vm_pu for g in grid.get_generators()]], gen_v))
     batch.compute(_v_batch(grid, False), MAX_IT, TOL_MVA)
     sw = InjectionSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
-                           init_from_n_powerflow=False, tol=TOL_MVA / grid.get_sn_mva())
+                           init_from_n_powerflow=False, tol=TOL_MVA / grid.get_sn_mva(), batch_size=2)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_gen_v(gen_v)
-    sw.compute(batch_size=2)
+    sw.compute()
     _compare_with_batch(sw.V_results.to_numpy().reshape(5, -1), np.asarray(sw.get_row_status()),
                         sw.get_outer_results(), batch, grid, 5)
 
@@ -808,11 +812,11 @@ def test_phase_control_scenario_sweep(mode, init_from_n):
     ls.set_contingency_trafos(trafos)
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(scale, load_p), np.outer(np.ones(n_rows), load_q),
                                     np.outer(np.ones(n_rows), gen_p))
     sw.set_topology(rows)
-    sw.compute(batch_size=2)
+    sw.compute()
     res = _check_rows(sw, ls, grid, n_rows)
     assert any(r.phase_tap for r in res)
     assert not [t for t, _ in res[3].phase_tap if t == pst]
@@ -836,9 +840,9 @@ def test_phase_control_contingency_analysis(mode, init_from_n):
     ls.init_from_n_powerflow = init_from_n
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     ca.add_contingencies_by_branch_id([[b] for b in branches])
-    ca.compute(batch_size=2)
+    ca.compute()
     _check_rows(ca, ls, grid, len(branches))
 
 
@@ -860,12 +864,12 @@ def test_phase_control_injection_sweep(mode):
     ls.modify_load_q(np.outer(np.ones(n_rows), load_q))
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = InjectionSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                           tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                           tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(scale, load_p), np.outer(np.ones(n_rows), load_q),
                                     np.outer(np.ones(n_rows), gen_p))
     # fewer slots than rows: a slot's Ybus (an injection sweep never reloads it) carries the
     # next row only once the previous one's taps were undone
-    sw.compute(batch_size=2)
+    sw.compute()
     _check_rows(sw, ls, grid, n_rows)
 
 
@@ -892,10 +896,10 @@ def test_phase_control_current_violations_at_the_moved_tap():
     ls.modify_load_q(np.outer(np.ones(n_rows), load_q))
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                          tol=1e-10 / grid.get_sn_mva(), compute_limit_violations=True)
+                          tol=1e-10 / grid.get_sn_mva(), compute_limit_violations=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(scale, load_p), np.outer(np.ones(n_rows), load_q),
                                     np.outer(np.ones(n_rows), gen_p))
-    sw.compute(batch_size=2)
+    sw.compute()
     res = sw.get_outer_results()
     assert all(r.phase_tap for r in res)      # every row moved it
     for i, (v, v_ls) in enumerate(zip(sw.get_violations(), ls.get_violations(), strict=False)):
@@ -925,9 +929,9 @@ def test_transformer_voltage_control_contingency_analysis(init_from_n):
     ls.init_from_n_powerflow = init_from_n
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     ca.add_contingencies_by_branch_id([[b] for b in branches])
-    ca.compute(batch_size=2)
+    ca.compute()
     res = _check_rows(ca, ls, grid, len(branches))
     assert any(r.ratio_tap for r in res)
     assert not [t for t, _ in res[-1].ratio_tap if t == trafo]
@@ -959,11 +963,11 @@ def test_transformer_voltage_control_scenario_sweep(init_from_n):
     ls.set_contingency_lines(lines)
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(scale, load_p), np.outer(np.ones(n_rows), load_q),
                                     np.outer(np.ones(n_rows), gen_p))
     sw.set_topology(rows)
-    sw.compute(batch_size=2)
+    sw.compute()
     _check_rows(sw, ls, grid, n_rows)
 
 
@@ -989,10 +993,10 @@ def test_transformer_voltage_control_scenario_sweep_row_load_q():
     ls.modify_load_q(rows_q)
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(np.ones(n_rows), load_p), rows_q,
                                     np.outer(np.ones(n_rows), gen_p))
-    sw.compute(batch_size=2)
+    sw.compute()
     _check_rows(sw, ls, grid, n_rows)
     V = _V(sw, grid, n_rows)
     assert np.abs(V[-1] - V[0]).max() > 1e-4   # the rows' load Q does move the state
@@ -1031,9 +1035,9 @@ def test_transformer_voltage_control_releases_a_group_past_a_masked_bus(solver_a
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, ir_n_steps=1,
                                 handle_disconnected_grid=True, keep_outer_trace=True,
                                 init_from_n_powerflow=False,
-                                tol=1e-10 / grid.get_sn_mva())
+                                tol=1e-10 / grid.get_sn_mva(), batch_size=1)
     ca.add_contingencies_by_branch_id([[len(grid.get_lines()) + TRAFO_5_6, *LINES_OF_5]])
-    ca.compute(batch_size=1)
+    ca.compute()
     msg = "\n".join(_outer_results(ca)[0].decisions) + "\n---- lightsim2grid\n" + "\n".join(ref_trace)
     assert ca.get_row_status()[0] == CONVERGED, msg
     buses = list(np.asarray(grid.id_ac_solver_to_me(), dtype=int))
@@ -1062,10 +1066,10 @@ def test_transformer_voltage_control_injection_sweep():
     ls.modify_load_q(np.outer(np.ones(n_rows), load_q))
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = InjectionSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                           tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                           tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(scale, load_p), np.outer(np.ones(n_rows), load_q),
                                     np.outer(np.ones(n_rows), gen_p))
-    sw.compute(batch_size=2)
+    sw.compute()
     res = _check_rows(sw, ls, grid, n_rows)
     assert any(r.ratio_tap for r in res)
 
@@ -1097,9 +1101,9 @@ def test_shunt_voltage_control_contingency_analysis(init_from_n):
     ls.init_from_n_powerflow = init_from_n
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     ca.add_contingencies_by_branch_id([[b] for b in branches])
-    ca.compute(batch_size=2)
+    ca.compute()
     res = _check_rows(ca, ls, grid, len(branches), flows=False)
     if not init_from_n:
         assert any(r.shunt_sections for r in res)
@@ -1131,11 +1135,11 @@ def test_shunt_voltage_control_scenario_sweep(init_from_n):
     ls.set_contingency_lines(lines)
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
-                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                          tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(scale, load_p), np.outer(np.ones(n_rows), load_q),
                                     np.outer(np.ones(n_rows), gen_p))
     sw.set_topology(rows)
-    sw.compute(batch_size=2)
+    sw.compute()
     _check_rows(sw, ls, grid, n_rows, flows=False)
 
 
@@ -1156,11 +1160,11 @@ def test_shunt_voltage_control_injection_sweep():
     ls.modify_load_q(np.outer(np.ones(n_rows), load_q))
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     sw = InjectionSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                           tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                           tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     sw.set_injections_from_elements(np.outer(scale, load_p), np.outer(np.ones(n_rows), load_q),
                                     np.outer(np.ones(n_rows), gen_p))
     # fewer slots than rows: a slot's Ybus diagonal back to the grid's between two rows
-    sw.compute(batch_size=2)
+    sw.compute()
     res = _check_rows(sw, ls, grid, n_rows, flows=False)
     assert any(r.shunt_sections for r in res)
 
@@ -1214,9 +1218,9 @@ def test_all_seven_loops_together():
     ls.change_algorithm(OUTER)
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     ca.add_contingencies_by_branch_id([[b] for b in branches])
-    ca.compute(batch_size=2)
+    ca.compute()
     res = _check_rows(ca, ls, grid, len(branches))
     loops_acting = {d.split(" #")[0] for r in res for d in r.decisions if "not taken" not in d}
     assert {"PhaseControl", "TransformerVoltageControl", "ShuntVoltageControl"} <= loops_acting, loops_acting
@@ -1274,9 +1278,9 @@ def test_transformer_voltage_control_parallel_group(target_kv, side2_tap):
     ls.change_algorithm(OUTER)
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, 1e-10)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True)
+                                tol=1e-10 / grid.get_sn_mva(), keep_outer_trace=True, batch_size=2)
     ca.add_contingencies_by_branch_id([[b] for b in branches])
-    ca.compute(batch_size=2)
+    ca.compute()
     res = _check_rows(ca, ls, grid, len(branches))
     assert any(len(r.ratio_tap) == 2 for r in res)
 
@@ -1315,9 +1319,9 @@ def test_contingency_analysis_redistribute_slack(init_from_n):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
                                 handle_disconnected_grid=True, init_from_n_powerflow=init_from_n,
-                                redistribute_slack=True, tol=TOL_MVA / grid.get_sn_mva())
+                                redistribute_slack=True, tol=TOL_MVA / grid.get_sn_mva(), batch_size=2)
     ca.add_contingencies(ctgs)
-    ca.compute(batch_size=2)
+    ca.compute()
     n_ctg, n_bus = len(ctgs), grid.get_Ybus_solver().shape[0]
     V = ca.V_results.to_numpy().reshape(n_ctg, n_bus)
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -1388,11 +1392,11 @@ def test_scenario_sweep_redistribute_slack(init_from_n):
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
                           keep_outer_trace=True, handle_disconnected_grid=True, redistribute_slack=True,
-                          tol=TOL_MVA / grid.get_sn_mva())
+                          tol=TOL_MVA / grid.get_sn_mva(), batch_size=2)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_topology(rows["lines"])
     sw.set_contingency_gens(gen_off)
-    sw.compute(batch_size=2)
+    sw.compute()
     V = _V(sw, grid, n_rows)
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V_ls = np.asarray(batch.get_voltages())[:, buses]
@@ -1484,9 +1488,9 @@ def test_dist_contingency_analysis_matches_lightsim2grid(init_from_n, solver_ato
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
                                 handle_disconnected_grid=True, init_from_n_powerflow=init_from_n,
-                                tol=TOL_MVA / grid.get_sn_mva())
+                                tol=TOL_MVA / grid.get_sn_mva(), batch_size=4)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=4)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     V = ca.V_results.to_numpy().reshape(n_br, n_bus)
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -1551,9 +1555,10 @@ def test_dist_resolve_may_converge_without_a_step(init_from_n, solver_atol):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, tol_mva)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
                                 handle_disconnected_grid=True, init_from_n_powerflow=init_from_n,
-                                tol=tol_mva / grid.get_sn_mva(), tol_base=tol_mva / grid.get_sn_mva())
+                                tol=tol_mva / grid.get_sn_mva(), tol_base=tol_mva / grid.get_sn_mva(),
+                                batch_size=4)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=4)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     V = ca.V_results.to_numpy().reshape(n_br, n_bus)
     V_ls = np.asarray(batch.get_voltages())[:, np.asarray(grid.id_ac_solver_to_me(), dtype=int)]
@@ -1589,9 +1594,9 @@ def test_dist_injection_sweep_matches_lightsim2grid(init_from_n, solver_atol):
     batch.modify_load_q(rows["load_q"])
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     sw = InjectionSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
-                           init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva())
+                           init_from_n_powerflow=init_from_n, tol=TOL_MVA / grid.get_sn_mva(), batch_size=3)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
-    sw.compute(batch_size=3)
+    sw.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     res, res_ls = sw.get_outer_results(), batch.get_outer_results()
     _compare_with_batch(sw.V_results.to_numpy().reshape(N_ROWS, n_bus), np.asarray(sw.get_row_status()),
@@ -1660,12 +1665,12 @@ def test_dist_lost_power_parks_the_units_it_saturates(solver_atol):
     load_q = np.array([ld.target_q_mvar for ld in grid.get_loads()], dtype=float)
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=True,
                           redistribute_slack=True, handle_disconnected_grid=True, keep_outer_trace=True,
-                          tol=TOL_MVA / grid.get_sn_mva())
+                          tol=TOL_MVA / grid.get_sn_mva(), batch_size=1)
     sw.set_injections_from_elements(load_p[None, :], load_q[None, :], gen_p[None, :])
     mask = np.zeros((1, len(gen_p)), dtype=bool)
     mask[0, UNIT_B] = True
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=1)
+    sw.compute()
     res = sw.get_outer_results()[0]
     msg = "\n".join(res.decisions)
     assert sw.get_row_status()[0] == CONVERGED, msg
@@ -1717,9 +1722,9 @@ def test_islanded_group_controller_others_held_frees_the_bus(solver_atol):
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, ir_n_steps=1,
                                 handle_disconnected_grid=True, keep_outer_trace=True,
                                 init_from_n_powerflow=False,
-                                tol=TOL_MVA / grid.get_sn_mva())
+                                tol=TOL_MVA / grid.get_sn_mva(), batch_size=1)
     ca.add_contingencies_by_branch_id([[n_line + trafo]])
-    ca.compute(batch_size=1)
+    ca.compute()
     msg = "\n".join(_outer_results(ca)[0].decisions)
     assert ca.get_row_status()[0] == CONVERGED, msg
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -1781,9 +1786,9 @@ def test_redistribute_slack_a_unit_at_its_bound_stays_there():
 
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, scheduling="continuous", nb_iter=MAX_IT, ir_n_steps=1,
                                 init_from_n_powerflow=True, redistribute_slack=True, keep_outer_trace=True,
-                                tol=TOL_MVA / grid.get_sn_mva())
+                                tol=TOL_MVA / grid.get_sn_mva(), batch_size=1)
     ca.add_contingency_gen(TRIPPED)
-    ca.compute(batch_size=1)
+    ca.compute()
     res = _outer_results(ca)[0]
     msg = "\n".join(res.decisions)
     assert ca.get_row_status()[0] == CONVERGED, msg

@@ -152,10 +152,10 @@ def test_remote_setpoint_matches_one_off_solves(solver_atol):
     q = np.tile(S.imag * sn, (n, 1))
     n_bus = S.shape[0]
     for cls in (ScenarioSweepGPU, InjectionSweepGPU):
-        sw = cls(model, nb_iter=NB_ITER, tol_base=TOL)
+        sw = cls(model, nb_iter=NB_ITER, tol_base=TOL, batch_size=4)
         sw.set_injections(p, q, sn)
         sw.set_gen_v(gen_v)
-        sw.compute(batch_size=4)
+        sw.compute()
         V = sw.solver.V_results.to_numpy().reshape(n, n_bus)
         np.testing.assert_allclose(V, ref, atol=10 * solver_atol, err_msg=cls.__name__)
 

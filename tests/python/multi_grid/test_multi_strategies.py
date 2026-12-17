@@ -112,13 +112,13 @@ def _own(grid: LSGrid, ctgs: list[Ctg], actions: list[Action], strategies: list[
         kw |= {"nb_iter": NB_ITER, "tol": TOL}
     capacity = kw.pop("violation_capacity", None)   # an attribute there, not an argument
     ca = ContingencyAnalysisGPU(grid, scheduling="continuous", handle_disconnected_grid=True,
-                                reference_slack="grid", **kw)
+                                reference_slack="grid", **kw, batch_size=BATCH)
     if capacity is not None:
         ca.violation_capacity = capacity
     ca.add_contingencies(ctgs)
     ca.set_actions(actions)
     ca.add_strategies(strategies)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     return ca
 
 

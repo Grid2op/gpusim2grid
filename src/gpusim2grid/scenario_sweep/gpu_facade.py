@@ -43,7 +43,7 @@ from .._ls2g_utils import (
     grid_from_pandapower,
 )
 from .._outer_loops import OuterLoopsBackend, _check_outer_loops_args, _resolve_outer_loops_backend
-from ..contingency_analysis._scheduling import check_linear_solver_args
+from ..contingency_analysis._scheduling import check_linear_solver_args, positive_int
 from ..contingency_analysis._violation_threshold import ViolationThresholdFacadeMixin
 from . import (
     LimitViolationsFacadeMixin,
@@ -150,8 +150,11 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
         skipping the GPU base-case NR loop (see :class:`ContingencyAnalysisGPU`).
     precision : {"fp64", "fp32", None}, default "fp64"
         Validated against the compiled extension.
+    batch_size : int, default 512
+        Rows solved together on the GPU: the chunk size (chunked scheduling) or the number of
+        slots (continuous). Mutable (``obj.batch_size = n``, next :meth:`compute`).
     nb_iter : int, default 4
-        Newton-Raphson iterations per scenario in the batch phase.
+        Newton-Raphson iterations per scenario in the batch phase. Mutable.
     max_iter_base, tol_base : int, float
         Base-case CPU solve / GPU fallback settings.
     device : None | int | "cuda" | "cuda:N"
@@ -276,6 +279,10 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
         lightsim2grid's knob of the same name and semantics: every checked limit moves towards a
         healthy anchor, ``t * limit + (1 - t) * anchor`` (0 for currents, the bus nominal voltage
         clamped into ``[vmin, vmax]`` for voltages); records keep the configured limit.
+    violation_tol, violation_rel_tol, violation_capacity : float, float, int
+        The DIVERGENCE residual (default 1e-6), the relative margin past a limit (1e-9) and the
+        records kept per row and type (16), as the attributes of the same names. Mutable, as
+        ``violation_threshold``.
 
     Examples
     --------
@@ -287,7 +294,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
     >>> sweep.set_topology([[3], [], [3, 40]])  # one branch-id list per row
     >>> sweep.set_gen_v(gen_v)                  # optional: (n_scen, n_gen) vm_pu
     >>> sweep.set_contingency_gens(gen_off)     # optional: (n_scen, n_gen) bool
-    >>> V_batch = sweep.compute(batch_size=512)      # DLPack (n_scen, n_bus)
+    >>> V_batch = sweep.compute()      # DLPack (n_scen, n_bus)
     >>> residuals = sweep.last_residuals()
     >>> disconnected = sweep.get_disconnected()      # which rows were skipped
 
@@ -306,7 +313,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
     >>> sweep.set_branch_data(branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
     >>> sweep.set_injections(p_mw, q_mvar, sn_mva)
     >>> sweep.set_topology([[3], [], [3, 40]])
-    >>> V_batch = sweep.compute(batch_size=512)
+    >>> V_batch = sweep.compute()
     """
 
     _inner: _ScenarioSweepSolver
@@ -332,6 +339,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
 
     def __init__(self, grid: GridInput, *, init_from_n_powerflow: bool = True,
                  precision: PrecisionLike | None = "fp64",
+                 batch_size: IntLike = 512,
                  nb_iter: int = 4, max_iter_base: int = 10, tol_base: float = 1e-8,
                  device: int | str | None = None,
                  use_bridge: bool | None = None, handle_disconnected_grid: bool = False,
@@ -354,9 +362,12 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                  scheduling: SchedulingArg | None = None, nb_iter_per_round: int = 1,
                  tol: float | None = None, outer_loops: bool = False,
                  keep_outer_trace: bool = False, violation_threshold: float = 1.0,
+                 violation_tol: float = 1e-6, violation_rel_tol: float = 1e-9,
+                 violation_capacity: IntLike = 16,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST,
                  ) -> None:
         _validate_precision(precision)
+        batch_size = positive_int("batch_size", batch_size)
         self._init_violation_threshold(violation_threshold)
         check_linear_solver_args(linear_solver, reordering_alg, matching_alg)
         self._outer_loops = bool(outer_loops)
@@ -382,7 +393,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
             Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq = grid
             self._inner = _ScenarioSweepSolver(
                 Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq,
-                batch_size=100, nb_iter=nb_iter,
+                batch_size=batch_size, nb_iter=nb_iter,
                 max_iter_base=max_iter_base, tol_base=tol_base, device=device,
                 presolved_v=bool(init_from_n_powerflow),
                 reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -412,7 +423,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                 # poses its inner Newton's system, the model decides on every row --
                 # see ls2g_bridge.cpp:make_ss_outer_session_from_lsgrid.
                 session = _cpp._make_ss_outer_session_from_lsgrid(
-                    grid, 100, int(nb_iter), _normalize_device(device),
+                    grid, batch_size, int(nb_iter), _normalize_device(device),
                     bool(compute_limit_violations),
                     reordering_alg=_resolve_reordering_alg(_reordering_alg),
                     matching_alg=_resolve_matching_alg(_matching_alg),
@@ -438,7 +449,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                 # When compute_limit_violations is True, the bridge also pulls
                 # bus/branch limits off the grid and enables the fused check.
                 session = _cpp._make_ss_session_from_lsgrid(
-                    grid, bool(init_from_n_powerflow), 100, int(nb_iter),
+                    grid, bool(init_from_n_powerflow), batch_size, int(nb_iter),
                     int(max_iter_base), float(tol_base), _normalize_device(device),
                     bool(compute_limit_violations),
                     reordering_alg=_resolve_reordering_alg(_reordering_alg),
@@ -464,7 +475,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                 self._inner = _ScenarioSweepSolver(
                     d["Ybus"], vinit, d["Sbus"],
                     d["slack"], d["slack_weights"], d["pv"], d["pq"],
-                    batch_size=100, nb_iter=nb_iter,
+                    batch_size=batch_size, nb_iter=nb_iter,
                     max_iter_base=max_iter_base, tol_base=tol_base, device=device,
                     presolved_v=init_from_n_powerflow,
                     reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -516,6 +527,9 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
         self._inner.cudss_tail = cudss_tail
         self._inner.own_lu_tail = own_lu_tail
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
+        self.violation_tol = violation_tol
+        self.violation_rel_tol = violation_rel_tol
+        self.violation_capacity = int(violation_capacity)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)
 
@@ -1283,7 +1297,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
         :meth:`compute`. Such a row has NaN voltages and a ``BATCH_UNSUPPORTED`` violation."""
         return self._inner.get_batch_unsupported_reasons()
 
-    def compute(self, batch_size: int = 512) -> CapsuleType:
+    def compute(self) -> CapsuleType:
         """Solve every scenario; return DLPack (n_scenarios, n_bus) complex.
 
         The capsule aliases live GPU memory; clone before the next ``compute()``
@@ -1300,7 +1314,6 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
                 "given by set_injections_from_elements(); with per-bus set_injections(), take them out of "
                 "the arrays yourself (and do not call them).")
         self._push_effective_limits()
-        self._inner.batch_size = int(batch_size)
         if self._skip_rows_stale:
             self._update_skipped_rows()
         self._inner.run()
@@ -1482,16 +1495,6 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
     @strategy.setter
     def strategy(self, value: StrategyLike | ContingencySolverType) -> None:
         self._inner.strategy = value
-
-    @property
-    def nb_iter(self) -> int:
-        """int: fixed NR iterations per scenario. Takes effect on the next
-        compute() without rebuilding the batch driver."""
-        return self._inner.nb_iter
-
-    @nb_iter.setter
-    def nb_iter(self, value: int) -> None:
-        self._inner.nb_iter = int(value)
 
     @property
     def run_counter(self) -> int:

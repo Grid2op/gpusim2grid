@@ -143,17 +143,17 @@ def test_same_solution_with_held_controllers(solver_atol):
     res = {}
     for name, grid in (("off", g_off), ("on", g_on)):
         ca = ContingencyAnalysisGPU(grid, nb_iter=10, handle_disconnected_grid=True,
-                                    compute_physical_violations=True)
+                                    compute_physical_violations=True, batch_size=16)
         ca.physical_violation_tol_mva, ca.physical_violation_tol_vm_pu = TOL_MVA, TOL_VM
         ca.add_contingencies_by_branch_id([[i] for i in range(n)])
-        ca.compute(batch_size=16)
-        ss = ScenarioSweepGPU(grid, nb_iter=10, handle_disconnected_grid=True)
+        ca.compute()
+        ss = ScenarioSweepGPU(grid, nb_iter=10, handle_disconnected_grid=True, batch_size=16)
         ss.set_topology([[i] for i in range(n)])
         el = [np.tile([float(x.target_p_mw) for x in grid.get_loads()], (n, 1)),
               np.tile([float(x.target_q_mvar) for x in grid.get_loads()], (n, 1)),
               np.tile([float(x.target_p_mw) for x in grid.get_generators()], (n, 1))]
         ss.set_injections_from_elements(*el)
-        ss.compute(batch_size=16)
+        ss.compute()
         res[name] = (ca.V_results.to_numpy().reshape(n, -1),
                      [_records(r) for r in ca.get_physical_violations()],
                      ss.V_results.to_numpy().reshape(n, -1))
@@ -175,7 +175,7 @@ def test_release_is_lightsim2grids_regulator(branch, released, solver_atol):
     where those generators regulate."""
     from gpusim2grid import ScenarioSweepGPU
     grid, _ = _grid(hold=True)
-    ss = ScenarioSweepGPU(grid, nb_iter=10, handle_disconnected_grid=True)
+    ss = ScenarioSweepGPU(grid, nb_iter=10, handle_disconnected_grid=True, batch_size=2)
     sess = ss.solver._s
     ctrl = _ctrl_of_gen(sess)
     rows = [[], [] if branch is None else [branch]]
@@ -186,7 +186,7 @@ def test_release_is_lightsim2grids_regulator(branch, released, solver_atol):
     ss.set_injections_from_elements(*el)
     # row 0: nothing released, the base case; row 1: the release
     sess.set_vc_controller_releases([[], sorted(ctrl[g] for g in released)])
-    ss.compute(batch_size=2)
+    ss.compute()
     V = ss.V_results.to_numpy().reshape(2, -1)
     _, V0 = _grid()
     np.testing.assert_allclose(V[0], V0, atol=solver_atol, rtol=0)
@@ -235,7 +235,8 @@ def test_tripped_first_controller_next_to_a_held_one(kind, solver_atol):
     ctrl = _ctrl_of_gen(cast("ScenarioSweepSession", batch.solver._s)) if kind == "ss" else None
     if ctrl is not None:
         assert ctrl[TRIPPED] < min(ctrl[HELD], ctrl[FREE])       # the case at hand: the first one
-    batch.compute(batch_size=1)
+    batch.batch_size = 1
+    batch.compute()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = batch.V_results.to_numpy().reshape(1, -1)[0]
     np.testing.assert_allclose(V, V_ls[buses], atol=solver_atol, rtol=0)
@@ -246,7 +247,7 @@ def test_release_leaving_the_first_held_is_refused():
     its second one alone would leave the first pinning the voltage row."""
     from gpusim2grid import ScenarioSweepGPU
     grid, _ = _grid(hold=True, extra_gens=[(4, 5., 1.02, 3., False, -5., 3., 1)])
-    ss = ScenarioSweepGPU(grid, nb_iter=10)
+    ss = ScenarioSweepGPU(grid, nb_iter=10, batch_size=1)
     sess = ss.solver._s
     ctrl = _ctrl_of_gen(sess)
     first, second = sorted((ctrl[1], ctrl[5]))
@@ -256,7 +257,7 @@ def test_release_leaving_the_first_held_is_refused():
         np.array([[float(x.target_p_mw) for x in grid.get_generators()]]))
     sess.set_vc_controller_releases([[second]])
     with pytest.raises(RuntimeError, match="either all of them are held"):
-        ss.compute(batch_size=1)
+        ss.compute()
     with pytest.raises(RuntimeError, match="not a held controller"):
         sess.set_vc_controller_releases([[0]])
 
@@ -270,10 +271,11 @@ def test_outer_loop_releases_remote_regulators(solver_atol):
     grid, _ = _grid()
     n = len(LINES)
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, handle_disconnected_grid=True,
-                                compute_physical_violations=True, reactive_limits_outer_loop=True)
+                                compute_physical_violations=True, reactive_limits_outer_loop=True,
+                                batch_size=16)
     ca.physical_violation_tol_mva, ca.physical_violation_tol_vm_pu = TOL_MVA, TOL_VM
     ca.add_contingencies_by_branch_id([[i] for i in range(n)])
-    ca.compute(batch_size=16)
+    ca.compute()
     st, sw = ca.get_outer_loop_status(), ca.get_outer_loop_switches()
     V = ca.V_results.to_numpy().reshape(n, -1)
     phys = ca.get_physical_violations()

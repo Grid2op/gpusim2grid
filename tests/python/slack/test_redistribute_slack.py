@@ -137,9 +137,9 @@ def _gpu_ca(case: Case14, branches: Sequence[int], redistribute: bool = True,
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(case.grid, nb_iter=10, tol_base=1e-10,
                                 handle_disconnected_grid=True,
-                                redistribute_slack=redistribute, **kw)
+                                redistribute_slack=redistribute, **kw, batch_size=8)
     ca.add_contingencies_by_branch_id([[int(b)] for b in branches])
-    ca.compute(batch_size=8)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(len(branches), case.n_bus)
     return ca, V
 
@@ -287,7 +287,8 @@ def test_ca_saturated_units_are_not_reported(solver_atol):
     branches = [case.leaf_branch, 0]
     ca, _ = _gpu_ca(case, branches, compute_physical_violations=True)
     ca.physical_violation_tol_mva = 0.
-    ca.compute(batch_size=8)
+    ca.batch_size = 8
+    ca.compute()
     ls, _, rows = _ls_ca(case, branches, physical=True)
     got = ca.get_physical_violations()
     ref = ls.get_physical_violations()
@@ -351,11 +352,11 @@ def test_refusals():
     with pytest.raises(RuntimeError, match="distributed slack"):
         _gpu_ca(case, [case.leaf_branch], use_distributed_slack=False)
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(case.grid, nb_iter=10, redistribute_slack=True)
+    ca = ContingencyAnalysisGPU(case.grid, nb_iter=10, redistribute_slack=True, batch_size=8)
     ca.strategy = "direct_base_case_factors"
     ca.add_contingencies_by_branch_id([[0]])
     with pytest.raises(RuntimeError, match="direct_base_case_factors"):
-        ca.compute(batch_size=8)
+        ca.compute()
 
 
 def test_ca_toggling_on_a_live_object_matches_a_fresh_one(solver_atol):
@@ -369,11 +370,12 @@ def test_ca_toggling_on_a_live_object_matches_a_fresh_one(solver_atol):
     ca, V_off = _gpu_ca(case, branches, redistribute=False)
     assert not np.allclose(V_on[0], V_off[0], equal_nan=True)
     ca.redistribute_slack = True
-    ca.compute(batch_size=8)
+    ca.batch_size = 8
+    ca.compute()
     np.testing.assert_allclose(ca.V_results.to_numpy().reshape(len(branches), case.n_bus),
                                V_on, rtol=0., atol=solver_atol)
     ca.redistribute_slack = False
-    ca.compute(batch_size=8)
+    ca.compute()
     np.testing.assert_allclose(ca.V_results.to_numpy().reshape(len(branches), case.n_bus),
                                V_off, rtol=0., atol=solver_atol)
 
@@ -387,7 +389,7 @@ def test_ca_refuses_participants_on_another_sn_mva():
     from gpusim2grid import _gpusim2grid as _cpp
     case = Case14(lambda c: c.two_clamped())
     ca = ContingencyAnalysisGPU(case.grid, nb_iter=10, handle_disconnected_grid=True,
-                                redistribute_slack=True)
+                                redistribute_slack=True, batch_size=8)
     ca.add_contingencies_by_branch_id([[case.leaf_branch]])
     data = _cpp._extract_slack_redistribution_data_from_lsgrid(case.grid, ca._inner._s.n_bus)
     ca.set_slack_redistribution_data((
@@ -395,9 +397,9 @@ def test_ca_refuses_participants_on_another_sn_mva():
         data.target_p_mw, data.gen_bus_solver, data.gens_target_p_mw, data.n_sto,
         data.shunt_p_mw, 1.0, data.in_slack))
     with pytest.raises(RuntimeError, match="another sn_mva"):
-        ca.compute(batch_size=8)
+        ca.compute()
     ca.set_slack_redistribution_data(data)   # the grid's own base: accepted
-    ca.compute(batch_size=8)
+    ca.compute()
 
 
 # ---------------------------------------------------------------- scenario sweep
@@ -445,12 +447,12 @@ def _gpu_ss(case: SweepCase, gen_mask: BoolArray, gen_p_rows: F64 | None = None,
     if load_p_rows is not None:
         load_p = load_p_rows
     sw = ScenarioSweepGPU(case.grid, nb_iter=10, tol_base=1e-10,
-                          redistribute_slack=redistribute, **kw)
+                          redistribute_slack=redistribute, **kw, batch_size=n)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     sw.set_contingency_gens(gen_mask)
     if topology is not None:
         sw.set_topology(topology)
-    sw.compute(batch_size=n)
+    sw.compute()
     return sw, sw.solver.V_results.to_numpy().reshape(n, case.n_bus)
 
 
@@ -614,10 +616,10 @@ def test_ss_injection_change_per_bus_injections(solver_atol):
     el = extract_injection_elements(case.grid, case.n_bus)
     load_q = case.elements(3)[1]
     p_mw, q_mvar = build_bus_injections(el, load_p, load_q, gen_p, gen_off=mask)
-    sw = ScenarioSweepGPU(case.grid, nb_iter=10, tol_base=1e-10, redistribute_slack=True)
+    sw = ScenarioSweepGPU(case.grid, nb_iter=10, tol_base=1e-10, redistribute_slack=True, batch_size=3)
     sw.set_injections(p_mw, q_mvar, el.sn_mva)
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=3)
+    sw.compute()
     np.testing.assert_allclose(sw.solver.V_results.to_numpy().reshape(3, case.n_bus), V_ref,
                                rtol=0., atol=10 * solver_atol)
     np.testing.assert_allclose(sw.get_slack_redistribution_report()["mismatch_mw"],
@@ -636,20 +638,20 @@ def test_ss_injection_change_needs_base_p_mw():
     data = _cpp._extract_slack_redistribution_data_from_lsgrid(case.grid, case.n_bus)
     assert data.base_p_mw == pytest.approx(
         float(np.sum(np.asarray(case.grid.get_Sbus_solver()).real)) * data.sn_mva, abs=1e-9)
-    sw = ScenarioSweepGPU(case.grid, nb_iter=10, tol_base=1e-10, redistribute_slack=True)
+    sw = ScenarioSweepGPU(case.grid, nb_iter=10, tol_base=1e-10, redistribute_slack=True, batch_size=2)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     sw.set_slack_redistribution_data((
         data.kind, data.el_id, data.bus_solver, data.weight, data.min_p_mw, data.max_p_mw,
         data.target_p_mw, data.gen_bus_solver, data.gens_target_p_mw, data.n_sto,
         data.shunt_p_mw, data.sn_mva, data.in_slack))
-    sw.compute(batch_size=2)
+    sw.compute()
     assert list(sw.get_slack_redistribution_report()["nb_rounds"]) == [0, 0]
     assert list(sw.get_slack_redistribution_report()["mismatch_mw"]) == [0., 0.]
     sw.set_slack_redistribution_data((
         data.kind, data.el_id, data.bus_solver, data.weight, data.min_p_mw, data.max_p_mw,
         data.target_p_mw, data.gen_bus_solver, data.gens_target_p_mw, data.n_sto,
         data.shunt_p_mw, data.sn_mva, data.in_slack, data.base_p_mw))
-    sw.compute(batch_size=2)
+    sw.compute()
     assert sw.get_slack_redistribution_report()["mismatch_mw"][0] == pytest.approx(0., abs=1e-8)
     assert sw.get_slack_redistribution_report()["mismatch_mw"][1] == pytest.approx(15., abs=1e-8)
 
@@ -705,7 +707,8 @@ def test_ss_hot_runs_and_flag_toggle(solver_atol):
     load_p, load_q, gen_p = case.elements(2)
     gen_p2 = np.vstack((case.targets, 1.1 * case.targets))
     sw.set_injections_from_elements(load_p, load_q, gen_p2)
-    sw.compute(batch_size=2)
+    sw.batch_size = 2
+    sw.compute()
     V_b = sw.solver.V_results.to_numpy().reshape(2, case.n_bus)
     assert (sw.source_build_counter, sw.driver_build_counter) == (n_src, n_drv)
     V_ls = _ls_ss(case, mask, gen_p_rows=gen_p2)
@@ -714,14 +717,14 @@ def test_ss_hot_runs_and_flag_toggle(solver_atol):
         _assert_same_state(V_b[r], _in_solver(V_ls[r], case.s2me), every, 10 * solver_atol)
 
     sw.redistribute_slack = False
-    sw.compute(batch_size=2)
+    sw.compute()
     V_off = sw.solver.V_results.to_numpy().reshape(2, case.n_bus).copy()
     assert (sw.source_build_counter, sw.driver_build_counter) == (n_src, n_drv)
     _, V_plain = _gpu_ss(case, mask, gen_p_rows=gen_p2, redistribute=False)
     np.testing.assert_allclose(V_off, V_plain, rtol=0., atol=10 * solver_atol)
     assert np.max(np.abs(V_off - V_b)) > 1e-6
     sw.redistribute_slack = True
-    sw.compute(batch_size=2)
+    sw.compute()
     np.testing.assert_allclose(sw.solver.V_results.to_numpy().reshape(2, case.n_bus), V_b,
                                rtol=0., atol=10 * solver_atol)
 
@@ -747,10 +750,10 @@ def test_ss_per_bus_injections_fall_back_to_grid_targets(solver_atol):
     el = extract_injection_elements(case.grid, case.n_bus)
     load_p, load_q, gen_p = case.elements(1)
     p_mw, q_mvar = build_bus_injections(el, load_p, load_q, gen_p, gen_off=mask)
-    sw = ScenarioSweepGPU(case.grid, nb_iter=10, tol_base=1e-10, redistribute_slack=True)
+    sw = ScenarioSweepGPU(case.grid, nb_iter=10, tol_base=1e-10, redistribute_slack=True, batch_size=1)
     sw.set_injections(p_mw, q_mvar, el.sn_mva)
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=1)
+    sw.compute()
     np.testing.assert_allclose(sw.solver.V_results.to_numpy().reshape(1, case.n_bus), V_ref,
                                rtol=0., atol=10 * solver_atol)
 
@@ -805,7 +808,7 @@ def test_ss_refuses_device_injections():
     torch = pytest.importorskip("torch")
     from gpusim2grid import ScenarioSweepGPU
     case = SweepCase()
-    sw = ScenarioSweepGPU(case.grid, nb_iter=10, redistribute_slack=True)
+    sw = ScenarioSweepGPU(case.grid, nb_iter=10, redistribute_slack=True, batch_size=1)
     load_p, load_q, gen_p = case.elements(1)
     from gpusim2grid._ls2g_utils import build_bus_injections, extract_injection_elements
     el = extract_injection_elements(case.grid, case.n_bus)
@@ -813,7 +816,7 @@ def test_ss_refuses_device_injections():
     S = torch.tensor((p_mw + 1j * q_mvar) / el.sn_mva, dtype=torch.complex128, device="cuda")
     sw._inner._s.set_injections_dlpack(S.__dlpack__(), torch.cuda.current_stream().cuda_stream)
     with pytest.raises(RuntimeError, match="host"):
-        sw.compute(batch_size=1)
+        sw.compute()
 
 
 # ---------------------------------------------------------------- BatchPowerFlow

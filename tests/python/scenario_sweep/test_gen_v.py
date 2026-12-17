@@ -96,7 +96,7 @@ class TestScenarioSweepGenV:
         new_vm = old_vm + 0.03
         v_cpu = _cpu_reference_v(d, new_vm)
 
-        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10)
+        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10, batch_size=4)
         load_p, load_q, gen_p = _base_case_injections(d["grid"])
         sweep.set_injections_from_elements(load_p, load_q, gen_p)
         sweep.set_topology([[]])
@@ -104,7 +104,7 @@ class TestScenarioSweepGenV:
         gen_v = np.full((1, d["elements"].n_gen), np.nan)
         gen_v[0, d["gen_id"]] = new_vm
         sweep.set_gen_v(gen_v)
-        sweep.compute(batch_size=4)
+        sweep.compute()
 
         residuals = sweep.last_residuals()
         assert np.all(residuals < 1e-6), residuals
@@ -117,11 +117,11 @@ class TestScenarioSweepGenV:
         from gpusim2grid import ScenarioSweepGPU
 
         d = gen_v_grid
-        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10)
+        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10, batch_size=4)
         load_p, load_q, gen_p = _base_case_injections(d["grid"])
         sweep.set_injections_from_elements(load_p, load_q, gen_p)
         sweep.set_topology([[]])
-        sweep.compute(batch_size=4)
+        sweep.compute()
 
         V = sweep.solver.V_results.to_numpy().reshape(1, d["n_bus"])[0]
         np.testing.assert_allclose(V, d["v_ref"], atol=max(solver_atol, 1e-6))
@@ -130,12 +130,12 @@ class TestScenarioSweepGenV:
         from gpusim2grid import ScenarioSweepGPU
 
         d = gen_v_grid
-        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10)
+        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10, batch_size=4)
         load_p, load_q, gen_p = _base_case_injections(d["grid"])
         sweep.set_injections_from_elements(load_p, load_q, gen_p)
         sweep.set_topology([[]])
         sweep.set_gen_v(np.full((1, d["elements"].n_gen), np.nan))
-        sweep.compute(batch_size=4)
+        sweep.compute()
 
         V = sweep.solver.V_results.to_numpy().reshape(1, d["n_bus"])[0]
         np.testing.assert_allclose(V, d["v_ref"], atol=max(solver_atol, 1e-6))
@@ -152,7 +152,7 @@ class TestScenarioSweepGenV:
         v_a = _cpu_reference_v(d, vm_a)
         v_b = _cpu_reference_v(d, vm_b)
 
-        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10)
+        sweep = ScenarioSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10, batch_size=4)
         load_p1, load_q1, gen_p1 = _base_case_injections(d["grid"])
         load_p = np.repeat(load_p1, 2, axis=0)
         load_q = np.repeat(load_q1, 2, axis=0)
@@ -164,7 +164,7 @@ class TestScenarioSweepGenV:
         gen_v[0, d["gen_id"]] = vm_a
         gen_v[1, d["gen_id"]] = vm_b
         sweep.set_gen_v(gen_v)
-        sweep.compute(batch_size=4)
+        sweep.compute()
 
         assert np.all(sweep.last_residuals() < 1e-6)
         V = sweep.solver.V_results.to_numpy().reshape(2, d["n_bus"])
@@ -193,14 +193,14 @@ class TestInjectionSweepGenV:
         new_vm = old_vm - 0.025
         v_cpu = _cpu_reference_v(d, new_vm)
 
-        isw = InjectionSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10)
+        isw = InjectionSweepGPU(d["grid"], nb_iter=8, tol_base=1e-10, batch_size=4)
         load_p, load_q, gen_p = _base_case_injections(d["grid"])
         isw.set_injections_from_elements(load_p, load_q, gen_p)
 
         gen_v = np.full((1, d["elements"].n_gen), np.nan)
         gen_v[0, d["gen_id"]] = new_vm
         isw.set_gen_v(gen_v)
-        isw.compute(batch_size=4)
+        isw.compute()
 
         assert np.all(isw.last_residuals() < 1e-6)
         V_gpu = isw.solver.V_results.to_numpy().reshape(1, d["n_bus"])[0]
@@ -267,10 +267,10 @@ class TestNonRegulatingColocatedGenerator:
         gen_v[2] = [g.target_vm_pu for g in gens]
         assert gen_v[2, g_pq] == 0.0
 
-        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10)
+        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10, batch_size=n)
         sw.set_injections_from_elements(*self._inputs(grid, n))
         sw.set_gen_v(gen_v)
-        sw.compute(batch_size=n)
+        sw.compute()
         V = sw.solver.V_results.to_numpy().reshape(n, n_bus)
         assert sw.get_disconnected().tolist() == [0, 0, 0]
         bus = int(nn(sw._elements).gen_bus[g_reg])
@@ -363,12 +363,12 @@ class TestConflictingSetpoints:
         gen_v[:, [g_a, g_b]] = 1.02
         gen_v[1, g_b] = 1.03                  # row 1: infeasible
 
-        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10)
+        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10, batch_size=n)
         sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
         sw.set_gen_v(gen_v)
         sw.set_limits_from_grid()          # case14 has no limits: all NaN
         sw.compute_limit_violations = True
-        sw.compute(batch_size=n)
+        sw.compute()
         V = sw.solver.V_results.to_numpy().reshape(n, n_bus)
         assert sw.get_disconnected().tolist() == [0, 1, 0]
         viol = sw.get_violations()
@@ -382,7 +382,7 @@ class TestConflictingSetpoints:
         # same set-points again -> the row is back (warm reset of the skip)
         gen_v[1, g_b] = 1.02
         sw.set_gen_v(gen_v)
-        sw.compute(batch_size=n)
+        sw.compute()
         assert sw.get_disconnected().tolist() == [0, 0, 0]
         V2 = sw.solver.V_results.to_numpy().reshape(n, n_bus)
         np.testing.assert_allclose(V2[1], V[0], atol=solver_atol)
@@ -393,7 +393,7 @@ class TestConflictingSetpoints:
         mask[1, g_b] = True
         sw.set_gen_v(gen_v)
         sw.set_contingency_gens(mask)
-        sw.compute(batch_size=n)
+        sw.compute()
         assert sw.get_disconnected().tolist() == [0, 0, 0]
         V3 = sw.solver.V_results.to_numpy().reshape(n, n_bus)
         np.testing.assert_allclose(np.abs(V3[1, b5]), 1.02, atol=solver_atol)
@@ -408,16 +408,16 @@ class TestConflictingSetpoints:
         n_gen = len(grid.get_generators())
         rep = lambda a, n: np.repeat(np.asarray(a)[None, :], n, axis=0)   # noqa: E731
 
-        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10)
+        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10, batch_size=4)
         sw.set_injections_from_elements(rep(load_p, 2), rep(load_q, 2), rep(gen_p, 2))
-        sw.compute(batch_size=4)
+        sw.compute()
 
         gen_v = np.full((4, n_gen), np.nan)
         gen_v[:, [g_a, g_b]] = 1.02
         gen_v[2, g_b] = 1.03                  # row 2: infeasible
         sw.set_gen_v(gen_v)                   # 4 rows while the session holds 2
         sw.set_injections_from_elements(rep(load_p, 4), rep(load_q, 4), rep(gen_p, 4))
-        sw.compute(batch_size=4)
+        sw.compute()
         assert sw.get_disconnected().tolist() == [0, 0, 1, 0]
 
         # and back to fewer rows, the conflict moving with them
@@ -426,7 +426,7 @@ class TestConflictingSetpoints:
         gen_v[0, g_b] = 1.03
         sw.set_gen_v(gen_v)
         sw.set_injections_from_elements(rep(load_p, 3), rep(load_q, 3), rep(gen_p, 3))
-        sw.compute(batch_size=4)
+        sw.compute()
         assert sw.get_disconnected().tolist() == [1, 0, 0]
 
     @pytest.mark.parametrize("mask_first", [False, True])
@@ -452,7 +452,7 @@ class TestConflictingSetpoints:
         mask[1, g_a] = True
         mask[2, g_b] = True
 
-        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10)
+        sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=1e-10, batch_size=n)
         sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
         if mask_first:
             sw.set_contingency_gens(mask)
@@ -460,14 +460,14 @@ class TestConflictingSetpoints:
         else:
             sw.set_gen_v(gen_v)
             sw.set_contingency_gens(mask)
-        sw.compute(batch_size=n)
+        sw.compute()
         assert sw.get_disconnected().tolist() == [0, 0, 0]
         V = sw.solver.V_results.to_numpy().reshape(n, n_bus)
         np.testing.assert_allclose(np.abs(V[:, b5]), [1.02] * n, atol=solver_atol)
 
         # the mask lifted: both generators are connected again and disagree
         sw.set_contingency_gens(np.zeros((n, n_gen), dtype=bool))
-        sw.compute(batch_size=n)
+        sw.compute()
         assert sw.get_disconnected().tolist() == [0, 1, 1]
 
     def test_injection_sweep_raises(self):

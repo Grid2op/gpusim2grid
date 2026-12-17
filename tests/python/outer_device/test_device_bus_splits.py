@@ -80,12 +80,12 @@ def _same_strategies(
             outer_loops_backend=backend,
             keep_outer_trace=trace,
             handle_disconnected_grid=handle_disconnected_grid,
-        )
+         batch_size=4)
         ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id(contingencies)
         ca.set_actions(actions)
         ca.add_strategies(strategies)
-        ca.compute(batch_size=4)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")

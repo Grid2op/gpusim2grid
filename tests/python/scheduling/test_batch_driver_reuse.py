@@ -106,18 +106,20 @@ def _ca_V(grid: LSGrid, branches: Iterable[int], **kw: Any) -> ComplexArray:
 def test_ca_rebuilds_when_shape_changes(ieee14_base_case, solver_atol):
     grid = ieee14_base_case["grid"]
     ca = _ca(grid, range(10))
-    ca.compute(batch_size=512)
-    ca.compute(batch_size=4)                            # new chunking
+    ca.batch_size = 512
+    ca.compute()
+    ca.batch_size = 4
+    ca.compute()                            # new chunking
     assert _session(ca).driver_build_counter == 2
     ca.add_contingencies_by_branch_id([[b] for b in range(3, 15)])   # new list
-    ca.compute(batch_size=4)
+    ca.compute()
     assert _session(ca).driver_build_counter == 3
     assert ca.timings.t_analysis_ms > 0
     _assert_same(ca.V_results.to_numpy(), _ca_V(grid, range(3, 15)), 1e-3 * solver_atol)
 
     # same-size list, other branches: still a new source, so a new driver
     ca.add_contingencies_by_branch_id([[b] for b in range(4, 16)])
-    ca.compute(batch_size=4)
+    ca.compute()
     assert _session(ca).driver_build_counter == 4
     _assert_same(ca.V_results.to_numpy(), _ca_V(grid, range(4, 16)), 1e-3 * solver_atol)
 
@@ -147,11 +149,13 @@ def test_ca_continuous_reuses_the_driver(ieee14_base_case, solver_atol, linear_s
         return ca
 
     ref = make()
-    ref.compute(batch_size=3)
+    ref.batch_size = 3
+    ref.compute()
     V_ref, it_ref = ref.V_results.to_numpy(), np.asarray(ref.get_row_iterations())
     ca = make()
     for _ in range(3):
-        ca.compute(batch_size=3)
+        ca.batch_size = 3
+        ca.compute()
         _assert_same(ca.V_results.to_numpy(), V_ref, 1e-3 * solver_atol)
         np.testing.assert_array_equal(np.asarray(ca.get_row_iterations()), it_ref)
     assert _session(ca).driver_build_counter == 1
@@ -271,7 +275,8 @@ def test_is_continuous_reuses_the_driver(ieee14_base_case, solver_atol, linear_s
         sw = make(factors)
         if gv is not None:
             sw.set_gen_v(gv)
-        sw.compute(batch_size=3)
+        sw.batch_size = 3
+        sw.compute()
         return sw.V_results.to_numpy(), np.asarray(_session(sw).get_row_iterations())
 
     sw = make(F1)
@@ -279,7 +284,8 @@ def test_is_continuous_reuses_the_driver(ieee14_base_case, solver_atol, linear_s
         sw.set_injections_from_elements(*_injections(grid, factors))
         if gv is not None:
             sw.set_gen_v(gv)
-        sw.compute(batch_size=3)
+        sw.batch_size = 3
+        sw.compute()
         V_ref, it_ref = fresh(factors, gv)
         _assert_same(sw.V_results.to_numpy(), V_ref, 1e-3 * solver_atol)
         np.testing.assert_array_equal(np.asarray(_session(sw).get_row_iterations()), it_ref)
@@ -346,11 +352,11 @@ def test_is_hot_gen_v_drives_remote_regulators(solver_atol):
         return g
 
     def build(gen_v: FloatArray | None = None) -> InjectionSweepGPU:
-        sw = InjectionSweepGPU(model, nb_iter=NB_ITER, tol_base=TOL)
+        sw = InjectionSweepGPU(model, nb_iter=NB_ITER, tol_base=TOL, batch_size=4)
         sw.set_injections(p, q, sn)
         if gen_v is not None:
             sw.set_gen_v(gen_v)
-        sw.compute(batch_size=4)
+        sw.compute()
         return sw
 
     def V(sw: InjectionSweepGPU) -> ComplexArray:
@@ -358,7 +364,8 @@ def test_is_hot_gen_v_drives_remote_regulators(solver_atol):
 
     def hot(sw: InjectionSweepGPU, gen_v: FloatArray) -> ComplexArray:
         sw.set_gen_v(gen_v)
-        sw.compute(batch_size=4)
+        sw.batch_size = 4
+        sw.compute()
         assert _session(sw).driver_build_counter == 1   # the reused driver is what is tested
         _assert_same(V(sw), V(build(gen_v)), solver_atol)
         return V(sw)

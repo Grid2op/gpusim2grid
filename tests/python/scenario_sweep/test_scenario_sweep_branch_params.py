@@ -167,7 +167,8 @@ def _sweep(grid: LSGrid, n_rows: int = N_ROWS, params: _Params | None = None,
 
 def _results(sw: ScenarioSweepGPU, grid: LSGrid,
              n_rows: int = N_ROWS) -> tuple[ComplexArray, NDArray[np.float64], NDArray[np.float64]]:
-    sw.compute(batch_size=n_rows)
+    sw.batch_size = n_rows
+    sw.compute()
     n_bus = sw.n_bus
     V = sw.solver.V_results.to_numpy().reshape(n_rows, n_bus)
     sw.compute_flows()
@@ -287,13 +288,13 @@ def test_current_violations_read_the_rows_block():
     line = int(p.line_ids[0])
     # a limit just below the smallest current the line carries in rows 0..5 (both sides)
     i_min = min(np.min(a_or[:, line]), np.min(a_ex[:, line]))
-    sw2 = _sweep(grid, params=p, compute_limit_violations=True)
+    sw2 = _sweep(grid, params=p, compute_limit_violations=True, batch_size=N_ROWS)
     vmin, vmax, _, _, n_lines = sw2._extract_limits_arrays()
     n_br = sw2.n_branches
     lim1, lim2 = np.full(n_br, np.nan), np.full(n_br, np.nan)
     lim1[line] = lim2[line] = 0.9 * i_min * 1e-3
     sw2._inner.set_limits(vmin, vmax, lim1, lim2, n_lines)
-    sw2.compute(batch_size=N_ROWS)
+    sw2.compute()
     viols = sw2.get_violations()
     for row in range(N_ROWS):
         cur = [v for v in viols[row]
@@ -306,7 +307,7 @@ def test_current_violations_read_the_rows_block():
 
 def test_setters_refuse(solver_atol):
     grid = _case14()
-    sw = _sweep(grid)
+    sw = _sweep(grid, batch_size=N_ROWS)
     n_line = len(grid.get_lines())
     x = np.ones((N_ROWS, 1))
     with pytest.raises(ValueError, match="out of range"):
@@ -330,7 +331,7 @@ def test_setters_refuse(solver_atol):
     # names work, and the call that failed left nothing behind
     name = grid.get_lines()[1].name
     sw.set_line_parameters([name], x=2. * np.full((N_ROWS, 1), grid.get_lines()[1].x_pu))
-    sw.compute(batch_size=N_ROWS)
+    sw.compute()
     assert np.all(sw.last_residuals() < solver_atol)
 
 
@@ -440,7 +441,8 @@ def test_outer_loops_regulated_transformer_is_left_out(solver_atol):
     lx = _nan((n_rows, 1))
     lx[2, 0] = 1.2 * grid.get_lines()[0].x_pu
     sw.set_line_parameters([0], x=lx)
-    sw.compute(batch_size=n_rows)
+    sw.batch_size = n_rows
+    sw.compute()
     reasons = sw.get_batch_unsupported_reasons()
     assert reasons[0] == "" and reasons[2] == ""
     assert "TransformerVoltageControl" in reasons[1]

@@ -45,11 +45,11 @@ def main(case: str = "case6515rte", batch_size: int = 256, handle_disconnected_g
         max_iter_base=10,
         tol_base=1e-6,
         handle_disconnected_grid=handle_disconnected_grid,
-    )
+     batch_size=batch_size)
     ca.add_contingencies_by_branch_id(contingencies)
 
     print(f"Screening {n_ctg} contingencies on the GPU (batch_size={batch_size}) ...")
-    ca.compute(batch_size=batch_size)
+    ca.compute()
     ca.compute_flows()
 
     residuals = ca.last_residuals()

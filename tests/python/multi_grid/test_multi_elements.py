@@ -68,7 +68,8 @@ def _own(grid: LSGrid, rows: list[CtgElements], outer: bool) -> Any:
         ca = ContingencyAnalysisGPU(grid, nb_iter=NB_ITER, tol=TOL, scheduling="continuous",
                                     handle_disconnected_grid=True, reference_slack="grid")
     ca.add_contingencies(rows)
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     return ca
 
 

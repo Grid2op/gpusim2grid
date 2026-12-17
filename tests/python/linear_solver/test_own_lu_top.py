@@ -30,7 +30,7 @@ def own_lu_top(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GPUSIM2GRID_OWN_LU_TOP", "1")
 
 
-def _n1(case: str) -> ContingencyAnalysisGPU:
+def _n1(case: str, batch_size: int) -> ContingencyAnalysisGPU:
     """An N-1 analysis of a pandapower case on own_lu, not run yet."""
     import pandapower.networks as pn
     from lightsim2grid.network import init_from_pandapower
@@ -42,7 +42,7 @@ def _n1(case: str) -> ContingencyAnalysisGPU:
     n = grid.get_bus_vn_kv().shape[0]
     assert grid.ac_pf(np.ones(n, dtype=complex), 30, 1e-10).shape[0] > 0
     ca = ContingencyAnalysisGPU(grid, precision="fp64", nb_iter=10, scheduling="chunked",
-                                handle_disconnected_grid=True, linear_solver="own_lu")
+                                handle_disconnected_grid=True, linear_solver="own_lu", batch_size=batch_size)
     ca.add_contingencies_by_branch_id([[i] for i in range(len(grid.get_lines()))])
     return ca
 
@@ -51,12 +51,12 @@ def test_a_smaller_solver_does_not_lower_the_shared_memory_limit():
     """The kernels' dynamic shared memory limit is the process', not the solver's: a solver of a smaller
     grid, built while a larger one is alive, must not lower it under what the larger one launches with
     (its next run failed with "invalid argument")."""
-    large = _n1("case118")
-    large.compute(batch_size=64)
+    large = _n1("case118", batch_size=64)
+    large.compute()
     V = large.V_results.to_numpy().copy()
-    small = _n1("case14")
-    small.compute(batch_size=8)
-    large.compute(batch_size=64)
+    small = _n1("case14", batch_size=8)
+    small.compute()
+    large.compute()
     again = large.V_results.to_numpy()
     assert np.isfinite(V).any()
     np.testing.assert_array_equal(np.isfinite(again), np.isfinite(V))
@@ -108,11 +108,11 @@ def test_clear_solver_cache_gives_the_device_memory_back():
 def test_clear_solver_cache_leaves_a_live_session_alone():
     """A session alive when the cache is cleared keeps the arrays it shared with it."""
     import gpusim2grid
-    ca = _n1("case118")
-    ca.compute(batch_size=64)
+    ca = _n1("case118", batch_size=64)
+    ca.compute()
     V = ca.V_results.to_numpy().copy()
     gpusim2grid.clear_solver_cache()
-    ca.compute(batch_size=64)
+    ca.compute()
     ok = np.isfinite(V)
     assert ok.any()
     np.testing.assert_allclose(ca.V_results.to_numpy()[ok], V[ok], rtol=0, atol=parity_tol("state"))

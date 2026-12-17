@@ -127,11 +127,11 @@ def _gpu_ca(grid: LSGrid, branches: Iterable[int], handle_disconnected_grid: boo
             tol_vm_pu: float = 0.) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
-                                handle_disconnected_grid=handle_disconnected_grid)
+                                handle_disconnected_grid=handle_disconnected_grid, batch_size=8)
     ca.physical_violation_tol_mva = 0.
     ca.physical_violation_tol_vm_pu = tol_vm_pu
     ca.add_contingencies_by_branch_id([[int(b)] for b in branches])
-    ca.compute(batch_size=8)
+    ca.compute()
     return ca
 
 
@@ -197,14 +197,14 @@ def test_array_mode_plan_equals_grid_plan(solver_atol):
     n_bus = grid.get_Ybus_solver().shape[0]
     plan = _cpp._extract_gen_pv_release_plan_from_lsgrid(grid, n_bus, 1e-4)
     ref = _release(_gpu_ca(grid, [2]).get_physical_violations_n())
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, batch_size=8)
     ca.set_gen_pv_release_capability((plan.gen_id, plan.reg_bus_solver, plan.gen_bus_solver,
                                       plan.at_min, plan.target_vm_pu, plan.vn_kv))
     ca.compute_physical_violations = True
     ca.physical_violation_tol_mva = 0.
     ca.physical_violation_tol_vm_pu = 0.
     ca.add_contingencies_by_branch_id([[2]])
-    ca.compute(batch_size=8)
+    ca.compute()
     _assert_same(ref, _release(ca.get_physical_violations_n()), _kv_atol(solver_atol))
 
 
@@ -266,13 +266,13 @@ def test_scenario_sweep_row_targets_match_lightsim2grid(solver_atol):
         assert all(ls.converged_mask())
         return [_release(r) for r in ls.get_physical_violations()]
 
-    sw = ScenarioSweepGPU(grid, nb_iter=10, compute_physical_violations=True)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, compute_physical_violations=True, batch_size=4)
     sw.physical_violation_tol_mva = 0.
     sw.physical_violation_tol_vm_pu = 0.
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     sw.set_gen_v(gen_v)
     sw.set_contingency_gens(gens_off)
-    sw.compute(batch_size=4)
+    sw.compute()
     expected = ref(gen_v)
     got = [_release(r) for r in sw.get_physical_violations()]
     assert [len(r) for r in expected] == [1, 0, 1, 0]
@@ -283,7 +283,7 @@ def test_scenario_sweep_row_targets_match_lightsim2grid(solver_atol):
     gen_v2 = gen_v.copy()
     gen_v2[:, PINNED] = [0.85, 1.10, 1.10, 1.15]
     sw.set_gen_v(gen_v2)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.source_build_counter == n_built                    # hot
     expected = ref(gen_v2)
     assert [len(r) for r in expected] == [0, 1, 1, 0]
@@ -297,12 +297,12 @@ def test_injection_sweep_row_targets(solver_atol):
     load_p, load_q, gen_p = _rows(grid, 2)
     gen_v = np.tile([1.02, 0.], (2, 1))
     gen_v[:, PINNED] = [1.10, 0.85]
-    sw = InjectionSweepGPU(grid, nb_iter=10, compute_physical_violations=True)
+    sw = InjectionSweepGPU(grid, nb_iter=10, compute_physical_violations=True, batch_size=2)
     sw.physical_violation_tol_mva = 0.
     sw.physical_violation_tol_vm_pu = 0.
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     sw.set_gen_v(gen_v)
-    sw.compute(batch_size=2)
+    sw.compute()
     got = [_release(r) for r in sw.get_physical_violations()]
     ref = _release(grid.get_physical_violations(True, 0., 0.))
     _assert_same(ref, got[0], _kv_atol(solver_atol))
@@ -409,11 +409,11 @@ def test_frozen_vsc_station_release_matches_single_solve(solver_atol):
     ref = rel(grid.get_physical_violations(True, 0., 0.))
     assert [x[:3] for x in ref] == [(0, 2, HIGH_VM)]
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, batch_size=8)
     ca.physical_violation_tol_mva = 0.
     ca.physical_violation_tol_vm_pu = 0.
     ca.add_contingencies_by_branch_id([[0]])
-    ca.compute(batch_size=8)
+    ca.compute()
     got = rel(ca.get_physical_violations_n())
     assert [x[:3] for x in got] == [x[:3] for x in ref]
     np.testing.assert_allclose(got[0][3], ref[0][3], atol=10. * 400. * solver_atol)

@@ -66,11 +66,11 @@ def _ca(grid: LSGrid, outer_loop: bool, batch_size: int = 16,
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
                                 reactive_limits_outer_loop=outer_loop,
-                                outer_loop_min_last_chunk=min_last_chunk)
+                                outer_loop_min_last_chunk=min_last_chunk, batch_size=batch_size)
     ca.physical_violation_tol_mva = TOL_MVA
     ca.physical_violation_tol_vm_pu = TOL_VM
     ca.add_contingencies_by_branch_id([[i] for i in range(len(LINES))])
-    ca.compute(batch_size=batch_size)
+    ca.compute()
     return ca
 
 
@@ -265,7 +265,8 @@ def test_remote_release(solver_atol):
         ca.physical_violation_tol_mva = TOL_MVA
         ca.physical_violation_tol_vm_pu = TOL_VM
         ca.add_contingencies_by_branch_id([[0], [4]])
-        ca.compute(batch_size=4)
+        ca.batch_size = 4
+        ca.compute()
     st, sw = ca_on.get_outer_loop_status(), ca_on.get_outer_loop_switches()
     phys = ca_off.get_physical_violations()
     released = [i for i, p in enumerate(phys) if any(int(v.violation_type) in (REL_LOW, REL_HIGH) for v in p)]
@@ -301,11 +302,11 @@ def test_warm_start(runs, solver_atol):
     for warm, nb in ((False, 10), (True, 2), (False, 2)):
         ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
                                     reactive_limits_outer_loop=True, outer_loop_warm_start=warm,
-                                    outer_loop_nb_iter=nb)
+                                    outer_loop_nb_iter=nb, batch_size=16)
         ca.physical_violation_tol_mva = TOL_MVA
         ca.physical_violation_tol_vm_pu = TOL_VM
         ca.add_contingencies_by_branch_id([[i] for i in range(n)])
-        ca.compute(batch_size=16)
+        ca.compute()
         out[(warm, nb)] = (ca.get_outer_loop_status(), ca.V_results.to_numpy().reshape(n, -1),
                            ca.get_physical_violations())
     rows = sorted(SWITCHED)
@@ -345,7 +346,8 @@ def test_session_v_init_rows(solver_atol):
     # row 2 islands bus 6 (every line touching it)
     topo = [[1], [3], [7, 8, 10], [5], [11]]
     a = sweep(topo, 10)
-    a.compute(batch_size=8)
+    a.batch_size = 8
+    a.compute()
     V_a = a.V_results.to_numpy().reshape(len(topo), -1)
     assert np.isnan(V_a[2, 6]) and np.isfinite(np.delete(V_a[2], 6)).all()
 
@@ -354,7 +356,8 @@ def test_session_v_init_rows(solver_atol):
     b.solver._s.set_skipped_rows(np.array([False, False, False, True, False]))
     b.solver._s.set_v_init_from(a.solver._s, perm)
     assert b.solver._s.has_v_init
-    b.compute(batch_size=8)
+    b.batch_size = 8
+    b.compute()
     V_b = b.V_results.to_numpy().reshape(len(topo), -1)
     for i, src in enumerate(perm):
         if i == 3:
@@ -363,7 +366,7 @@ def test_session_v_init_rows(solver_atol):
         np.testing.assert_allclose(V_b[i], V_a[src], atol=solver_atol, rtol=0, equal_nan=True)
     # ... which a single iteration from the base case does not reach
     b.solver._s.clear_v_init()
-    b.compute(batch_size=8)
+    b.compute()
     V_c = b.V_results.to_numpy().reshape(len(topo), -1)
     assert np.nanmax(np.abs(V_c[0] - V_a[3])) > 100 * solver_atol
 
@@ -380,7 +383,8 @@ def test_second_pass_uses_the_analysis_limits():
     lim = np.full(len(LINES), np.nan)
     ca.set_limits(np.full(n_bus, np.nan), vmax, lim, lim, len(LINES))
     ca.compute_limit_violations = True
-    ca.compute(batch_size=16)
+    ca.batch_size = 16
+    ca.compute()
     from gpusim2grid.contingency_analysis._reactive_limits import ReactiveLimitsStatus as S
     assert set(np.flatnonzero(ca.get_outer_loop_status() == S.RECOMPUTED)) == SWITCHED
     viols = ca.get_violations()
@@ -399,12 +403,12 @@ def test_overwrite_rows_checks_the_source_rows():
     from gpusim2grid import ScenarioSweepGPU
     grid, _ = _build()
     ca = _ca(grid, False)
-    ss = ScenarioSweepGPU(grid, nb_iter=10)
+    ss = ScenarioSweepGPU(grid, nb_iter=10, batch_size=4)
     loads, gens = grid.get_loads(), grid.get_generators()
     ss.set_injections_from_elements(np.tile([ld.target_p_mw for ld in loads], (2, 1)),
                                     np.tile([ld.target_q_mvar for ld in loads], (2, 1)),
                                     np.tile([g.target_p_mw for g in gens], (2, 1)))
-    ss.compute(batch_size=4)
+    ss.compute()
     with pytest.raises((RuntimeError, ValueError), match="source row"):
         ca._inner._s.overwrite_rows([0], [2], ss.solver._s)
 
@@ -423,10 +427,10 @@ def test_v_init_checks_the_source_rows():
 def test_needs_the_physical_checks():
     from gpusim2grid import ContingencyAnalysisGPU
     grid, _ = _build()
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, reactive_limits_outer_loop=True)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, reactive_limits_outer_loop=True, batch_size=4)
     ca.add_contingencies_by_branch_id([[0]])
     with pytest.raises(RuntimeError, match="compute_physical_violations"):
-        ca.compute(batch_size=4)
+        ca.compute()
 
 
 def test_deprecated():
@@ -450,9 +454,9 @@ def test_deprecated():
 def test_off_by_default():
     from gpusim2grid import ContingencyAnalysisGPU
     grid, _ = _build()
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, batch_size=4)
     assert ca.reactive_limits_outer_loop is False
     ca.add_contingencies_by_branch_id([[0]])
-    ca.compute(batch_size=4)
+    ca.compute()
     with pytest.raises(RuntimeError, match="reactive_limits_outer_loop"):
         ca.get_outer_loop_status()

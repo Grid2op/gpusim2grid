@@ -135,7 +135,8 @@ def test_violation_settings_set_on_the_facade_take_effect(case, kind):
         sw._inner.set_limits(0.1 * vn, 0.5 * vn, np.full(n_br, np.nan), np.full(n_br, np.nan), n_lines)
     obj.violation_capacity = 1
     assert obj._inner.violation_capacity == 1
-    obj.compute(batch_size=4)
+    obj.batch_size = 4
+    obj.compute()
     viol = obj.get_violations()
     assert [len(v) for v in viol] == [1] * n_rows
     assert all(v[0].violation_type == LimitViolationType.HIGH_VOLTAGE for v in viol)
@@ -144,7 +145,7 @@ def test_violation_settings_set_on_the_facade_take_effect(case, kind):
 
     obj.violation_tol = 1e-30           # below rounding: nothing can converge to it
     assert obj._inner.violation_tol == pytest.approx(1e-30)
-    obj.compute(batch_size=4)
+    obj.compute()
     viol = obj.get_violations()
     assert all(len(v) == 1 and v[0].violation_type == LimitViolationType.DIVERGENCE for v in viol)
     with pytest.raises(ValueError, match="violation_capacity"):
@@ -187,15 +188,15 @@ def test_branch_named_twice_is_tripped_once(case, solver_atol):
     (whose contingency is a set) has it."""
     from gpusim2grid import ContingencyAnalysisGPU
     grid = case["grid"]
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     ca.add_contingencies_by_branch_id([[3], [3, 3], [5, 3, 5]])
-    ca.compute(batch_size=4)
+    ca.compute()
     V = _V(ca, 3, case["n_bus"])
     assert np.all(ca.last_residuals() < solver_atol)
     np.testing.assert_allclose(V[1], V[0], rtol=0., atol=solver_atol)
-    ref = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    ref = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=1)
     ref.add_contingencies_by_branch_id([[3, 5]])
-    ref.compute(batch_size=1)
+    ref.compute()
     np.testing.assert_allclose(V[2], _V(ref, 1, case["n_bus"])[0], rtol=0., atol=solver_atol)
 
 
@@ -208,7 +209,7 @@ def test_engine_normalises_overlapping_lists(case, solver_atol):
     from gpusim2grid import ContingencyAnalysisGPU
     grid = case["grid"]
     n_bus = case["n_bus"]
-    raw = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    raw = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=8)
     #       branches    shunts  loads   gens    side1   side2
     rows = [([3],       [],     [],     [],     [3],    []),
             ([],        [],     [],     [],     [4],    [4]),
@@ -216,11 +217,11 @@ def test_engine_normalises_overlapping_lists(case, solver_atol):
             ([],        [],     [2, 2], [],     [],     []),
             ([],        [],     [],     [1, 1], [],     [])]
     raw._inner.build_contingencies_full(*[[list(r[k]) for r in rows] for k in range(6)])
-    raw.compute(batch_size=8)
-    clean = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    raw.compute()
+    clean = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=8)
     clean.add_contingencies([((3,), (), (), ()), ((4,), (), (), ()), ((), (0,), (), ()),
                              ((), (), (2,), ()), ((), (), (), (1,))])
-    clean.compute(batch_size=8)
+    clean.compute()
     assert np.all(clean.last_residuals() < solver_atol)
     np.testing.assert_allclose(_V(raw, 5, n_bus), _V(clean, 5, n_bus), rtol=0., atol=solver_atol)
     # and the branch opened at both ends is reported tripped once (no flow, counted once)
@@ -241,7 +242,7 @@ def test_sweep_shunt_mask_follows_a_new_row_count(case, solver_atol):
     implicit "none", resized with the rows (the user never called set_topology)."""
     from gpusim2grid import ScenarioSweepGPU
     grid = case["grid"]
-    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     shunt_off_ref = grid.copy()
     shunt_off_ref.deactivate_shunt(0)
     shunt_off_ref.tell_solver_need_reset()
@@ -250,7 +251,7 @@ def test_sweep_shunt_mask_follows_a_new_row_count(case, solver_atol):
     for n in (2, 4):
         sw.set_injections_from_elements(*_elements(grid, n))
         sw.set_contingency_shunts(_shunt_mask(grid, n))
-        sw.compute(batch_size=4)
+        sw.compute()
         V = _V(sw.solver, n, case["n_bus"])
         np.testing.assert_allclose(V[0], V_shunt[case["buses"]], rtol=0., atol=10 * solver_atol)
         np.testing.assert_allclose(V[1:], np.repeat(case["v_ref"][case["buses"]][None, :], n - 1, axis=0),
@@ -263,13 +264,13 @@ def test_sweep_shunt_mask_keeps_refusing_a_stale_explicit_topology(case):
     rows become 4: the shunt mask (or the run) asks for set_topology again."""
     from gpusim2grid import ScenarioSweepGPU
     grid = case["grid"]
-    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     sw.set_injections_from_elements(*_elements(grid, 2))
     sw.set_topology([[3], []])
     sw.set_injections_from_elements(*_elements(grid, 4))
     with pytest.raises(RuntimeError, match="set_topology"):
         sw.set_contingency_shunts(_shunt_mask(grid, 4))
-        sw.compute(batch_size=4)
+        sw.compute()
 
 
 @needs_bridge
@@ -305,13 +306,13 @@ def test_stale_load_mask_is_refused_not_dropped(case):
     set_contingency_gens) instead of solving with every load connected."""
     from gpusim2grid import ScenarioSweepGPU
     grid = case["grid"]
-    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     mask = np.zeros((2, len(grid.get_loads())), dtype=bool)
     mask[0, 3] = True
     sw.set_contingency_loads(mask)
     sw.set_injections_from_elements(*_elements(grid, 4))
     with pytest.raises(RuntimeError, match="set_contingency_loads"):
-        sw.compute(batch_size=4)
+        sw.compute()
 
 
 @needs_bridge
@@ -322,7 +323,7 @@ def test_load_mask_disconnecting_nothing_clears_it(case, solver_atol):
     from gpusim2grid import ScenarioSweepGPU
     from gpusim2grid._ls2g_utils import build_bus_injections
     grid = case["grid"]
-    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     mask = np.zeros((2, len(grid.get_loads())), dtype=bool)
     mask[0, 3] = True
     sw.set_contingency_loads(mask)
@@ -330,9 +331,9 @@ def test_load_mask_disconnecting_nothing_clears_it(case, solver_atol):
     p_mw, q_mvar = build_bus_injections(sw._elements, *_elements(grid, 2))
     sw.set_injections(p_mw, q_mvar, sw._elements.sn_mva)
     with pytest.raises(RuntimeError, match="set_contingency_loads"):
-        sw.compute(batch_size=4)
+        sw.compute()
     sw.set_contingency_loads(np.zeros_like(mask))
-    sw.compute(batch_size=4)
+    sw.compute()
     np.testing.assert_allclose(_V(sw.solver, 2, case["n_bus"]),
                                np.repeat(case["v_ref"][case["buses"]][None, :], 2, axis=0),
                                rtol=0., atol=10 * solver_atol)
@@ -349,7 +350,7 @@ def test_refused_contingency_is_not_kept(case, bad, solver_atol):
     from gpusim2grid import ContingencyAnalysisGPU
     grid = case["grid"]
     n_bus = case["n_bus"]
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     ca.add_contingencies_by_branch_id([[3]])
     ca.add_contingency_load([2])
     before = ca.get_contingencies()
@@ -359,16 +360,16 @@ def test_refused_contingency_is_not_kept(case, bad, solver_atol):
         else:
             ca.add_contingency(branch_ids=[10 ** 6])
     assert ca.get_contingencies() == before
-    ca.compute(batch_size=4)   # the session still holds the two contingencies
-    ref = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    ca.compute()   # the session still holds the two contingencies
+    ref = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     ref.add_contingencies_by_branch_id([[3]])
     ref.add_contingency_load([2])
     ref.add_contingency_shunt([0])
-    ref.compute(batch_size=4)
+    ref.compute()
     V_ref = _V(ref, 3, n_bus)
     assert np.all(ref.last_residuals() < solver_atol)
     np.testing.assert_allclose(_V(ca, 2, n_bus), V_ref[:2], rtol=0., atol=solver_atol)
     ca.add_contingency_shunt([0])   # not refused because of the one that was
     assert ca.get_contingencies() == ref.get_contingencies()
-    ca.compute(batch_size=4)
+    ca.compute()
     np.testing.assert_allclose(_V(ca, 3, n_bus), V_ref, rtol=0., atol=solver_atol)

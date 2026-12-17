@@ -64,9 +64,9 @@ def test_contingency_analysis(grid: Any, init_from_n: bool):
             init_from_n_powerflow=init_from_n,
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=3)
         ca.add_contingencies_by_branch_id([[i] for i in range(N_ROWS)])
-        ca.compute(batch_size=3)
+        ca.compute()
         return ca
 
     _same_rows(run("host"), run("device"), N_ROWS)
@@ -113,9 +113,9 @@ def test_contingency_analysis_redistribute_slack(
             redistribute_slack=redistribute_slack,
             keep_outer_trace=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         ca.add_contingencies(rows)
-        ca.compute(batch_size=4)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -149,9 +149,9 @@ def test_contingency_analysis_redistribute_slack_generator_trips(grid: Any):
             handle_disconnected_grid=True,
             redistribute_slack=True,
             outer_loops_backend=backend,
-        )
+         batch_size=3)
         ca.add_contingencies([([], [], [], [g]) for g in range(n_gen)])
-        ca.compute(batch_size=3)
+        ca.compute()
         return ca
 
     _same_rows(run("host"), run("device"), n_gen)
@@ -168,12 +168,12 @@ def test_scenario_sweep_topologies(grid: Any):
             tol=TOL_MVA / grid.get_sn_mva(),
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         sn = grid.get_sn_mva()
         sbus = np.asarray(grid.get_Sbus_solver()) * sn
         ss.set_injections(np.tile(sbus.real, (N_ROWS, 1)), np.tile(sbus.imag, (N_ROWS, 1)), sn)
         ss.set_topology([[i] for i in range(N_ROWS)])
-        ss.compute(batch_size=4)
+        ss.compute()
         return ss
 
     _same_rows(run("host"), run("device"), N_ROWS)
@@ -194,7 +194,7 @@ def test_scenario_sweep_generator_contingencies(grid: Any):
             tol=TOL_MVA / grid.get_sn_mva(),
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         sn = grid.get_sn_mva()
         sbus = np.asarray(grid.get_Sbus_solver()) * sn
         ss.set_injections(np.tile(sbus.real, (N_ROWS, 1)), np.tile(sbus.imag, (N_ROWS, 1)), sn)
@@ -202,7 +202,7 @@ def test_scenario_sweep_generator_contingencies(grid: Any):
         for r in range(N_ROWS):
             mask[r, r % n_gen] = True
         ss.set_contingency_gens(mask)
-        ss.compute(batch_size=4)
+        ss.compute()
         return ss
 
     _same_rows(run("host"), run("device"), N_ROWS)
@@ -224,10 +224,10 @@ def test_contingency_analysis_with_the_tail(grid: Any):
             handle_disconnected_grid=True,
             linear_solver="own_lu",
             outer_loops_backend=backend,
-        )
+         batch_size=8)
         ca.own_lu_tail = {"decrease_step_size": 2}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=8)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -249,9 +249,9 @@ def test_rows_never_simulated(grid: Any):
             nb_iter=MAX_IT,
             tol=TOL_MVA / grid.get_sn_mva(),
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=4)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -284,9 +284,9 @@ def test_template_load_equals_the_host_load(grid: Any, init_from_n: bool, monkey
             init_from_n_powerflow=init_from_n,
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=4)
+        ca.compute()
         return ca
 
     _same_rows(run("host"), run("device"), n_br)
@@ -330,10 +330,10 @@ def test_rows_opening_branches_on_a_transformer_voltage_control_grid(
             tol=TOL_MVA / grid.get_sn_mva(),
             handle_disconnected_grid=handle_disconnected_grid,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         # an empty contingency first: the plain row the template is captured from
         ca.add_contingencies_by_branch_id([[]] + [[i] for i in range(n_br)])
-        ca.compute(batch_size=4)
+        ca.compute()
         return ca
 
     _same_rows(run("host"), run("device"), n_br + 1)
@@ -410,9 +410,9 @@ def test_masks_leaving_reactive_limits_without_a_bus(monkeypatch: pytest.MonkeyP
             tol=TOL_MVA / grid.get_sn_mva(),
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=4)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -452,10 +452,10 @@ def test_generator_contingencies_on_a_voltage_control_group(qmax: tuple[float, .
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
             ir_n_steps=1,
-        )
+         batch_size=3)
         for g in range(n_gen):
             ca.add_contingency(gen_ids=[g])
-        ca.compute(batch_size=3)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -495,7 +495,7 @@ def test_scenario_sweep_rows_with_their_own_targets(grid: Any, with_gen_v: bool)
             tol=TOL_MVA / grid.get_sn_mva(),
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         ss.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
         if with_gen_v:
             gen_v = np.full((N_ROWS, n_gen), np.nan)
@@ -503,7 +503,7 @@ def test_scenario_sweep_rows_with_their_own_targets(grid: Any, with_gen_v: bool)
                 gen_v[r, (r + 1) % n_gen] = 1.03 + 0.005 * r
             ss.set_gen_v(gen_v)
         ss.set_topology([[i] for i in range(N_ROWS)])
-        ss.compute(batch_size=4)
+        ss.compute()
         return ss
 
     _same_rows(run("host"), run("device"), N_ROWS)
@@ -522,9 +522,9 @@ def test_injection_sweep_rows_with_their_own_targets(grid: Any):
             tol=TOL_MVA / grid.get_sn_mva(),
             scheduling="continuous",
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
-        sw.compute(batch_size=4)
+        sw.compute()
         return sw
 
     _same_rows(run("host"), run("device"), N_ROWS)
@@ -553,10 +553,10 @@ def test_contingency_analysis_dist_newton(init_from_n: bool):
             handle_disconnected_grid=True,
             keep_outer_trace=True,
             outer_loops_backend=backend,
-        )
+         batch_size=6)
         ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=6)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -589,10 +589,10 @@ def test_decision_trace(grid: Any, dist: bool):
             handle_disconnected_grid=True,
             keep_outer_trace=True,
             outer_loops_backend=backend,
-        )
+         batch_size=6)
         ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=6)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -624,10 +624,10 @@ def test_shunt_voltage_control(init_from_n: bool):
             init_from_n_powerflow=init_from_n,
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=6)
         ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=6)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -660,10 +660,10 @@ def test_phase_control(mode: str, init_from_n: bool):
             init_from_n_powerflow=init_from_n,
             handle_disconnected_grid=True,
             outer_loops_backend=backend,
-        )
+         batch_size=6)
         ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=6)
+        ca.compute()
         ca.compute_flows()
         return ca
 
@@ -711,10 +711,10 @@ def test_transformer_voltage_control(grid_kw: dict[str, Any], init_from_n: bool)
             handle_disconnected_grid=True,
             keep_outer_trace=True,
             outer_loops_backend=backend,
-        )
+         batch_size=6)
         ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=6)
+        ca.compute()
         ca.compute_flows()
         return ca
 

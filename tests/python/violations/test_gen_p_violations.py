@@ -188,10 +188,10 @@ def _ref_ca(grid: LSGrid, v0: ComplexArray, contingencies: Sequence[Sequence[int
 def _gpu_ca(grid: LSGrid, contingencies: list[list[int]], tol_mw: float = 0.,
             **kwargs: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, **kwargs)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, **kwargs, batch_size=8)
     ca.physical_violation_tol_mva = tol_mw
     ca.add_contingencies_by_branch_id(contingencies)
-    ca.compute(batch_size=8)
+    ca.compute()
     return ca
 
 
@@ -415,12 +415,12 @@ def test_scenario_sweep_with_storage_matches_lightsim2grid(solver_atol):
         assert all(ls.converged_mask())
         return _p_records(_ls_physical(ls)), _p_records([_ls_physical_n(ls)])
 
-    sw = ScenarioSweepGPU(grid, nb_iter=10, compute_physical_violations=True)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, compute_physical_violations=True, batch_size=n_rows)
     sw.physical_violation_tol_mva = 0.
     sw.set_injections_from_elements(lp, lq, gp)
     sw.set_topology([[], [0], [], []])
     sw.set_contingency_gens(gens_off)
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     ref_rows, ref_n = ref_run(gp, lp, lq)
     got = _p_records(sw.get_physical_violations())
     atol = _mw_atol(grid, solver_atol)
@@ -433,12 +433,12 @@ def test_scenario_sweep_with_storage_matches_lightsim2grid(solver_atol):
     # hot re-run: other set-points (the per-row targets follow), fresh report
     gp2 = gp * 1.02
     sw.set_injections_from_elements(lp, lq, gp2)
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     ref_rows, _ = ref_run(gp2, lp, lq)
     _assert_same(ref_rows, _p_records(sw.get_physical_violations()), atol)
     # warm re-run: drop the generator contingency
     sw.set_contingency_gens(np.zeros((n_rows, n_gen), dtype=bool))
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     ls = ScenarioSweepCPP(grid)
     _ls_enable(ls, 0.)
     ls.set_contingency_lines(lines_off)

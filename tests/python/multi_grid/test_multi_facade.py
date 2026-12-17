@@ -41,9 +41,9 @@ BATCH = 16
 
 def _own(grid: LSGrid, ctgs: list[list[int]], **kw: Any) -> ContingencyAnalysisGPU:
     ca = ContingencyAnalysisGPU(grid, scheduling="continuous", handle_disconnected_grid=True,
-                                reference_slack="grid", **kw)
+                                reference_slack="grid", **kw, batch_size=BATCH)
     ca.add_contingencies_by_branch_id(ctgs)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     return ca
 
 

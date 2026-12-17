@@ -245,7 +245,7 @@ def main(args: argparse.Namespace) -> None:
                                 max_iter_base=args.nb_iter,
                                 tol_base=max(args.tol_mva / grid.get_sn_mva(), 1e-8),
                                 reordering_alg=args.reordering_alg, linear_solver=args.linear_solver,
-                                outer_loops_backend=args.outer_loops_backend)
+                                outer_loops_backend=args.outer_loops_backend, batch_size=args.batch_size)
     ca.cudss_tail = {"enabled": False if args.no_tail else None, "group_size": args.cudss_tail_group_size,
                      "nb_groups": args.cudss_tail_nb_groups}
     ca.own_lu_tail = {"enabled": False if args.no_tail else None,
@@ -256,7 +256,7 @@ def main(args: argparse.Namespace) -> None:
     if args.calibrate_tail:
         print(f"tail calibration: {ca.calibrate_tail_cudss(batch_size=min(args.batch_size, len(ctgs)))}")
     t0 = time.perf_counter()
-    ca.compute(batch_size=args.batch_size)
+    ca.compute()
     t_gpu = time.perf_counter() - t0
     status = np.asarray(ca.get_row_status())
     # no strategy rows: every contingency has its outer result

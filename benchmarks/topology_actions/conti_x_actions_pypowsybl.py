@@ -307,7 +307,7 @@ def run(args: argparse.Namespace) -> pd.DataFrame:
         ir_n_steps=1,
         strategy_warm_start=not args.no_warm_start,
         **kw,
-    )
+     batch_size=args.batch)
     # perf: the own LU's continuous tail is on by default (own_lu_tail: the batch shrinks from the
     # first free slot, one slot at a time)
     ca.add_contingencies_by_branch_id([[index[c]] for c in ctg_ids])
@@ -324,7 +324,7 @@ def run(args: argparse.Namespace) -> pd.DataFrame:
 
     out: list[dict[str, Any]] = []
     t0 = time.perf_counter()
-    ca.compute(batch_size=args.batch)
+    ca.compute()
     t_compute = time.perf_counter() - t0
     res, reasons = ca.last_residuals(), ca.get_batch_unsupported_reasons()
     rho, br = ca.get_max_loading()  # per row: the contingencies, then the strategies

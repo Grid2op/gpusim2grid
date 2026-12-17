@@ -42,9 +42,9 @@ def _own_analysis(grid: LSGrid, ctgs: list[list[int]], linear_solver: LinearSolv
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, outer_loops_backend="device", nb_iter=MAX_IT,
                                 tol=TOL_MVA / grid.get_sn_mva(), init_from_n_powerflow=True,
                                 handle_disconnected_grid=True, reference_slack="grid",
-                                linear_solver=linear_solver)
+                                linear_solver=linear_solver, batch_size=BATCH)
     ca.add_contingencies_by_branch_id(ctgs)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     return ca
 
 

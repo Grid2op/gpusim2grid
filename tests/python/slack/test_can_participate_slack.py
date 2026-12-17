@@ -89,9 +89,9 @@ def _one_off(flagged: bool, leaf_gen_mw: float = 0.,
 def _gpu(grid: LSGrid) -> tuple[ContingencyAnalysisGPU, ComplexArray]:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, tol_base=1e-10, handle_disconnected_grid=True,
-                                redistribute_slack=True)
+                                redistribute_slack=True, batch_size=2)
     ca.add_contingencies_by_branch_id([[LEAF_LINE]])
-    ca.compute(batch_size=2)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     V_solver = ca.V_results.to_numpy().reshape(1, n_bus)[0]
     me2s = np.asarray(grid.id_me_to_ac_solver())

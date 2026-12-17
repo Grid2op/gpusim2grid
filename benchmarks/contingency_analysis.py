@@ -142,7 +142,7 @@ def main(args: argparse.Namespace) -> None:
           f"nb_iter={nb_iter}, n cont = {n_conts_simul}) ...")
     ca = ContingencyAnalysisGPU(
         grid, nb_iter=nb_iter, max_iter_base=10, tol_base=1e-6,
-        scheduling=args.scheduling, nb_iter_per_round=args.nb_iter_per_round)
+        scheduling=args.scheduling, nb_iter_per_round=args.nb_iter_per_round, batch_size=batch_size)
     # branch data (needed for compute_flows) is extracted automatically from
     # `grid` -- call ca.set_branch_data(...) only in explicit-array mode.
 
@@ -151,7 +151,7 @@ def main(args: argparse.Namespace) -> None:
         ca.solver.refactor_period = args.refactor_period
     ca.add_contingencies_by_branch_id(n_conts_id_simul)
 
-    ca.compute(batch_size=batch_size)
+    ca.compute()
     print(f"Effective batch size used: {ca.solver.used_batch_size}")
 
     V_results = ca.V_results.to_numpy().reshape(n_conts_simul, n_sub)[:nb_max_cont_cpu, :]

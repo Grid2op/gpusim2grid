@@ -123,7 +123,8 @@ def test_outer_loops_trip_of_regulating_shunt_is_refused():
     ca.add_contingency_shunt(reg[0])
     ca.add_contingencies([((1,), (), (), ())])
     try:
-        ca.compute(batch_size=4)
+        ca.batch_size = 4
+        ca.compute()
     except RuntimeError as e:
         assert "ShuntVoltageControl" in str(e)
     else:
@@ -132,7 +133,8 @@ def test_outer_loops_trip_of_regulating_shunt_is_refused():
 
     ok = _outer_ca(grid)
     ok.add_contingencies_by_branch_id([[1]])
-    ok.compute(batch_size=4)
+    ok.batch_size = 4
+    ok.compute()
     assert np.all(np.isfinite(ok.V_results.to_numpy()))
 
 
@@ -229,12 +231,12 @@ def test_sweep_load_shunt_trips_on_islanding_rows_match_lightsim2grid(solver_ato
     load_p, load_q = grid.get_loads_res_full()[:2]
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=np.float64)
     rep = lambda a: np.repeat(np.asarray(a, dtype=np.float64)[None, :], n_rows, axis=0)   # noqa: E731
-    sw = ScenarioSweepGPU(grid, nb_iter=10, handle_disconnected_grid=True, **GPU_TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, handle_disconnected_grid=True, **GPU_TOL, batch_size=4)
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
     sw.set_topology(topology)
     sw.set_contingency_shunts(shunt_off)
     sw.set_contingency_loads(load_off)
-    sw.compute(batch_size=4)
+    sw.compute()
     V = sw.solver.V_results.to_numpy().reshape(n_rows, n_bus)
     assert np.all(np.isfinite(sw.solver.residuals.to_numpy()))
 
@@ -294,9 +296,9 @@ def test_ca_one_side_opening_islanding_a_bus_matches_lightsim2grid(solver_atol):
     assert all(ls.converged_mask())
     V_ls = _ls_rows(ls, ISLAND_ONE_SIDE)[:, buses]
 
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, handle_disconnected_grid=True, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, handle_disconnected_grid=True, **GPU_TOL, batch_size=4)
     ca.add_contingencies(ISLAND_ONE_SIDE)
-    ca.compute(batch_size=4)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(len(ISLAND_ONE_SIDE), -1)
     assert np.all(np.isfinite(ca.last_residuals()))
     for r, bus in enumerate(ISLAND_ONE_SIDE_BUS):
@@ -331,11 +333,11 @@ def test_ca_current_limits_skip_branch_opened_at_one_end():
              ((), (), (), (), (15,), ()), ((7,), (), (), (), (), ())]
     out_of_service = [3, 5, 15, 7]
 
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_limit_violations=True, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_limit_violations=True, **GPU_TOL, batch_size=4)
     ca._inner.violation_capacity = 2 * (N_LINE + n_trafo)   # not a facade property
     ca.set_limits_from_grid()
     ca.add_contingencies(trips)
-    ca.compute(batch_size=4)
+    ca.compute()
     assert not np.any(ca.get_violations_truncated())
 
     def key(etype: int, eid: int) -> int:
@@ -393,12 +395,12 @@ def test_ca_mixed_repeated_trip_kinds_match_lightsim2grid(solver_atol):
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     trips = MIXED + MIXED_APPENDED
 
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, **GPU_TOL, batch_size=4)
     ca.add_contingencies(MIXED)
     ca.add_contingencies(MIXED_APPENDED)
     # (the four element kinds this batch trips none of come back empty)
     assert ca.get_contingencies() == [tuple(sorted(set(el)) for el in t) + ([],) * 4 for t in trips]
-    ca.compute(batch_size=4)
+    ca.compute()
     assert np.all(ca.last_residuals() < 100 * solver_atol)
     V = ca.V_results.to_numpy().reshape(len(trips), -1)
 

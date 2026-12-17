@@ -177,7 +177,8 @@ if __name__ == "__main__":
                 device=device)
             warmup_sweep.set_injections_from_elements(load_p, load_q, gen_p)
             try:
-                warmup_sweep.compute(batch_size=batch_size)
+                warmup_sweep.batch_size = batch_size
+                warmup_sweep.compute()
             except Exception:
                 OOM = True
         beg_pre_proc = time.perf_counter()
@@ -193,7 +194,8 @@ if __name__ == "__main__":
         
         beg_sweep = time.perf_counter()
         try:
-            sweep.compute(batch_size=batch_size)
+            sweep.batch_size = batch_size
+            sweep.compute()
         except Exception:
             OOM = True
         end_sweep = time.perf_counter()

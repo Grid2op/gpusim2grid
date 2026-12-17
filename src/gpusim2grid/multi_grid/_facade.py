@@ -101,6 +101,8 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     :param batch_size: slots of the batch, shared by every grid's rows. Mutable.
     :param nb_iter: Newton budget of a row. Mutable.
     :param tol: a row's convergence (pu, ``||F||inf``; None: 1e-8). Mutable.
+    :param nb_iter_per_round: Newton iterations between two convergence checks (1 with
+        ``outer_loops``). Mutable.
     :param linear_solver: ``'cudss'`` / ``'own_lu'`` (None: the process default). Mutable.
     :param ir_n_steps: iterative refinement after every solve (pass 1 with ``outer_loops``).
         Mutable (the N states keep the construction value).
@@ -132,6 +134,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     def __init__(self, grids: Sequence[LSGrid], *, keys: Callable[[LSGrid], GridKeys] = grid_keys,
                  init_from_n_powerflow: bool = True,
                  batch_size: IntLike = 2048, nb_iter: IntLike = 30, tol: float | None = None,
+                 nb_iter_per_round: IntLike = 1,
                  linear_solver: LinearSolverArg = None, ir_n_steps: IntLike = 0,
                  linear_solver_options: OwnLuOptionsArg = None, diagnostics: DiagnosticsArg = None,
                  cudss_tail: CudssTailArg = None, own_lu_tail: OwnLuTailArg = None,
@@ -169,6 +172,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self.batch_size = batch_size
         self.nb_iter = nb_iter
         self.tol = tol
+        self.nb_iter_per_round = int(nb_iter_per_round)
         self.ir_n_steps = ir_n_steps
         self.linear_solver = linear_solver
         self.linear_solver_options = linear_solver_options

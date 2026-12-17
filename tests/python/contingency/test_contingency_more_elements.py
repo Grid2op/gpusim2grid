@@ -189,9 +189,9 @@ def _analysis(grid: LSGrid, trips: Trips, kind: str,
     from gpusim2grid import ContingencyAnalysisGPU
     kwargs.setdefault("nb_iter", 15)
     kwargs.setdefault("tol_base", TOL)
-    ca = ContingencyAnalysisGPU(grid, **kwargs)
+    ca = ContingencyAnalysisGPU(grid, **kwargs, batch_size=4)
     ca.add_contingencies([_ctg(kind, ids, branches) for ids, branches in trips])
-    ca.compute(batch_size=4)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     return ca, ca.V_results.to_numpy().reshape(len(trips), n_bus)
 
@@ -211,7 +211,8 @@ def _sweep(grid: LSGrid, trips: Trips, kind: str, **kwargs: Any) -> tuple[Scenar
         mask[r, list(ids)] = True
     getattr(sw, f"set_contingency_{kind}s")(mask)
     sw.set_topology([list(branches) for _, branches in trips])
-    sw.compute(batch_size=4)
+    sw.batch_size = 4
+    sw.compute()
     return sw, sw.solver.V_results.to_numpy().reshape(n, grid.get_Ybus_solver().shape[0])
 
 
@@ -256,10 +257,10 @@ def test_controllers_of_a_bus_generator_and_stations(solver_atol, gens_off, hvdc
     from gpusim2grid import ContingencyAnalysisGPU
     grid, gen_id, bus, vm = _grid_two_stations_on_a_gen_bus()
     gens = [gen_id] if gens_off else []
-    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL, batch_size=1)
     c = list(_ctg(HVDC, hvdcs, gens=gens))
     ca.add_contingencies([tuple(c)])
-    ca.compute(batch_size=1)
+    ca.compute()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(1, buses.shape[0])[0]
     assert (abs(abs(V[list(buses).index(bus)]) - vm) > 1e-4) == moves
@@ -408,9 +409,9 @@ def _gens_in_analysis(grid: LSGrid, trips: Sequence[Sequence[int]],
     from gpusim2grid import ContingencyAnalysisGPU
     kwargs.setdefault("nb_iter", 15)
     kwargs.setdefault("tol_base", TOL)
-    ca = ContingencyAnalysisGPU(grid, **kwargs)
+    ca = ContingencyAnalysisGPU(grid, **kwargs, batch_size=4)
     ca.add_contingencies([([], [], [], list(g)) for g in trips])
-    ca.compute(batch_size=4)
+    ca.compute()
     return ca, ca.V_results.to_numpy().reshape(len(trips), grid.get_Ybus_solver().shape[0])
 
 
@@ -420,7 +421,7 @@ def _gens_in_sweep(grid: LSGrid, trips: Sequence[Sequence[int]],
     kwargs.setdefault("nb_iter", 15)
     kwargs.setdefault("tol_base", TOL)
     n = len(trips)
-    sw = ScenarioSweepGPU(grid, **kwargs)
+    sw = ScenarioSweepGPU(grid, **kwargs, batch_size=4)
     load_p = np.asarray(grid.get_load_target_p(), dtype=float)
     load_q = np.array([el.target_q_mvar for el in grid.get_loads()], dtype=float)
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=float)
@@ -429,7 +430,7 @@ def _gens_in_sweep(grid: LSGrid, trips: Sequence[Sequence[int]],
     for r, g in enumerate(trips):
         mask[r, list(g)] = True
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)
+    sw.compute()
     return sw, sw.solver.V_results.to_numpy().reshape(n, grid.get_Ybus_solver().shape[0])
 
 
@@ -471,9 +472,9 @@ def test_a_local_generator_of_a_group(solver_atol):
 def test_a_row_that_trips_no_controller_next_to_one_that_does(solver_atol):
     grid = _grid_group()
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL, batch_size=2)
     ca.add_contingencies([([], [], [], [1]), ([5], [], [], [])])
-    ca.compute(batch_size=2)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(2, -1)
     _assert_trip(V[0], grid, gens=[1], atol=solver_atol)
     _assert_trip(V[1], grid, branches=[5], atol=solver_atol)
@@ -485,9 +486,9 @@ def test_an_islanded_controller_next_to_a_tripped_one(solver_atol):
     grid = _grid_group(group=(2, 3), reg_bus=8)
     trafo = [n_line + t.id for t in grid.get_trafos() if 7 in (t.bus1_id, t.bus2_id)][0]
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL, handle_disconnected_grid=True)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL, handle_disconnected_grid=True, batch_size=1)
     ca.add_contingencies([([trafo], [], [], [2])])
-    ca.compute(batch_size=1)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(1, -1)[0]
     assert not any(ca.get_batch_unsupported_reasons())
     ref = copy.deepcopy(grid)
@@ -584,10 +585,10 @@ def test_controllers_follow_their_row_through_the_continuous_tail(solver_atol):
     grid = _grid_group()
     conts = [([b], [], [], [1 + (b % 3)]) for b in range(7)] * 2
     ca = ContingencyAnalysisGPU(grid, scheduling="continuous", nb_iter=MAX_IT, tol=1e-9 / grid.get_sn_mva(),
-                                tol_base=TOL)
+                                tol_base=TOL, batch_size=12)
     ca.cudss_tail = {"nb_groups": 1, "group_size": 4}
     ca.add_contingencies(conts)
-    ca.compute(batch_size=12)
+    ca.compute()
     assert ca.timings.n_slot_moves > 0
     V = ca.V_results.to_numpy().reshape(len(conts), grid.get_Ybus_solver().shape[0])
     for r, c in enumerate(conts):
@@ -602,13 +603,13 @@ def test_a_sweep_can_drop_and_regain_its_controller_trips(solver_atol):
     load_p = np.asarray(grid.get_load_target_p(), dtype=float)[None, :]
     load_q = np.array([el.target_q_mvar for el in grid.get_loads()], dtype=float)[None, :]
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=float)[None, :]
-    sw = ScenarioSweepGPU(grid, nb_iter=15, tol_base=TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=15, tol_base=TOL, batch_size=1)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     mask = np.zeros_like(gen_p, dtype=bool)
     for trip in (True, False, True):
         mask[0, 1] = trip
         sw.set_contingency_gens(mask)
-        sw.compute(batch_size=1)
+        sw.compute()
         V = sw.solver.V_results.to_numpy().reshape(1, -1)[0]
         _assert_trip(V, grid, gens=[1] if trip else [], atol=solver_atol, msg=f"{trip}")
 
@@ -628,13 +629,13 @@ def test_a_controller_with_gradients_is_reported():
     gen_p = np.asarray(grid.get_gen_target_p(), dtype=float)[None, :]
     load_p = np.asarray(grid.get_load_target_p(), dtype=float)[None, :]
     load_q = np.array([el.target_q_mvar for el in grid.get_loads()], dtype=float)[None, :]
-    sw = ScenarioSweepGPU(grid, nb_iter=15, tol_base=TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=15, tol_base=TOL, batch_size=1)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     mask = np.zeros_like(gen_p, dtype=bool)
     mask[0, 1] = True
     sw.set_contingency_gens(mask)
     sw.solver.keep_final_jacobian = True
-    sw.compute(batch_size=1)
+    sw.compute()
     assert "gradient" in sw.get_batch_unsupported_reasons()[0]
 
 
@@ -692,12 +693,12 @@ def test_redistribute_slack_a_storage_unit_of_the_slack_leaves_it_on_a_sweep(sol
 def test_the_ten_tuple_and_the_shortcuts(solver_atol):
     from gpusim2grid import ContingencyAnalysisGPU
     grid = _grid_sgen()
-    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=15, tol_base=TOL, batch_size=2)
     ca.add_contingency_sgen(1)
     ca.add_contingency(branch_ids=[5], sgen_ids=[0, 1])
     assert ca.get_contingencies() == [([], [], [], [], [], [], [1], [], [], []),
                                       ([5], [], [], [], [], [], [0, 1], [], [], [])]
-    ca.compute(batch_size=2)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(2, -1)
     _assert_trip(V[0], grid, SGEN, [1], atol=solver_atol)
     _assert_trip(V[1], grid, SGEN, [0, 1], [5], atol=solver_atol)
@@ -845,10 +846,10 @@ def test_a_tripped_line_follows_its_row_through_the_continuous_tail(solver_atol)
     branches = list(range(7))
     conts = [_ctg(HVDC, [0], [b]) for b in branches] + [_ctg(HVDC, [], [b]) for b in branches]
     ca = ContingencyAnalysisGPU(grid, scheduling="continuous", nb_iter=MAX_IT, tol=1e-9 / grid.get_sn_mva(),
-                                tol_base=TOL)
+                                tol_base=TOL, batch_size=12)
     ca.cudss_tail = {"nb_groups": 1, "group_size": 4}
     ca.add_contingencies(conts)
-    ca.compute(batch_size=12)
+    ca.compute()
     assert ca.timings.n_slot_moves > 0
     V = ca.V_results.to_numpy().reshape(len(conts), grid.get_Ybus_solver().shape[0])
     for r, c in enumerate(conts):

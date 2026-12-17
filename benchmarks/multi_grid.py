@@ -73,11 +73,11 @@ def _per_grid(args: argparse.Namespace, grids: list[LSGrid], ctgs: list[list[lis
         ca = ContingencyAnalysisGPU(g, nb_iter=nb_iter, tol=tol, scheduling="continuous",
                                     handle_disconnected_grid=True, reference_slack="grid",
                                     max_iter_base=nb_iter, tol_base=tol_base, ir_n_steps=args.ir_n_steps,
-                                    linear_solver=args.linear_solver, **outer)
+                                    linear_solver=args.linear_solver, **outer, batch_size=args.batch_size)
         ca.add_contingencies_by_branch_id(c)
         t_build += time.perf_counter() - t0
         t0 = time.perf_counter()
-        ca.compute(batch_size=args.batch_size)
+        ca.compute()
         t_comp += time.perf_counter() - t0
         rounds += ca.timings.n_rounds
         tail += ca.timings.n_tail_rounds

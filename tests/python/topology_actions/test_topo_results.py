@@ -88,7 +88,8 @@ def test_max_loading_matches_the_flows(settings: dict[str, Any]):
     grid, ctgs, actions, strategies = _case()
     ca = _ca(grid, ctgs, actions, strategies, settings)
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     rho, branch = ca.get_max_loading()
     n = len(ctgs) + len(strategies)
     assert rho.shape == (n,) and branch.shape == (n,)
@@ -109,7 +110,8 @@ def test_max_loading_without_flows_on_the_host():
     grid, ctgs, actions, strategies = _case()
     ca = _ca(grid, ctgs, actions, strategies)
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     rho, _ = ca.get_max_loading()
     assert np.all(np.isfinite(rho[np.isfinite(ca.last_residuals())]))
 
@@ -124,7 +126,8 @@ def test_warm_start_same_solution_fewer_iterations(settings: dict[str, Any], sol
     iters: dict[bool, np.ndarray] = {}
     for warm in (False, True):
         ca = _ca(grid, ctgs, actions, strategies, settings, tol=1e-8, strategy_warm_start=warm)
-        ca.compute(batch_size=BATCH)
+        ca.batch_size = BATCH
+        ca.compute()
         iters[warm] = ca.get_iterations()[n_ctg:]
         assert iters[warm].shape == (len(strategies),)
         V = batch_V_global(ca, n_ctg + len(strategies), grid.total_bus())[n_ctg:]
@@ -151,7 +154,8 @@ def test_condition_recipe(settings: dict[str, Any]):
 
     every = _ca(grid, ctgs, actions, strategies, settings, strategy_warm_start=True)
     every.set_limits_from_grid()
-    every.compute(batch_size=BATCH)
+    every.batch_size = BATCH
+    every.compute()
     rho_c: np.ndarray = every.get_max_loading()[0][:n_ctg]
     V_every: np.ndarray = batch_V(every, n_ctg + len(strategies))[n_ctg:]
 
@@ -171,7 +175,8 @@ def test_condition_recipe(settings: dict[str, Any]):
         strategy_warm_start=True,
     )
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     violating: np.ndarray = _violating_contingencies(ca)
     assert 0 < violating.sum() < n_ctg
     ran: np.ndarray = ca.get_strategy_ran()
@@ -191,7 +196,8 @@ def test_max_loading_of_a_row_not_solved():
     assert lines[0].bus1_id == lines[1].bus1_id  # lines 0 and 1 are the only two at bus 0
     ca = _ca(grid, [[0]], [Action(line_bus1={1: -1}, line_bus2={1: -1})], [(0, [0])])
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     assert np.isnan(ca.last_residuals()[1])
     rho, branch = ca.get_max_loading()
     assert np.isfinite(rho[0]) and branch[0] >= 0
@@ -215,11 +221,11 @@ def test_warm_start_starts_from_its_own_contingency(warm: bool, shuffled: bool, 
     order: list[int] = [2, 0, 3, 1, 2, 0] if shuffled else [0, 0, 1, 1, 2, 3]
     ca = ContingencyAnalysisGPU(
         grid, nb_iter=MAX_IT, scheduling="continuous", tol=1e-10, strategy_warm_start=warm
-    )
+    , batch_size=BATCH)
     ca.add_contingencies_by_branch_id(ctgs)
     ca.set_actions([same])
     ca.add_strategies([(c, [0]) for c in order])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     n_ctg: int = len(ctgs)
     res: np.ndarray = ca.last_residuals()
     assert np.all(res < residual_atol)
@@ -252,7 +258,8 @@ def test_row_status_and_iterations_on_the_strategy_rows(settings: dict[str, Any]
         strategy_condition=StrategyCondition.ANY_VIOLATION,
     )
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     n_ctg: int = len(ctgs)
     picked: np.ndarray = ca.get_strategy_ran()
     np.testing.assert_array_equal(picked, _violating_contingencies(ca)[[c for c, _ in strategies]])
@@ -289,7 +296,8 @@ def test_outer_results_on_the_strategy_rows():
         strategy_warm_start=True,
     )
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     n_ctg: int = len(ctgs)
     picked: np.ndarray = ca.get_strategy_ran()
     assert 0 < picked.sum() < len(strategies)
@@ -332,12 +340,15 @@ def test_release_needs_the_continuous_schedule():
 
     ca = with_strategy()
     assert ca.strategy_warm_start and ca.scheduling == "chunked"  # nothing released yet
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     assert ca.scheduling == "continuous"
     with pytest.raises(ValueError, match="continuous"):
-        with_strategy(scheduling="chunked").compute(batch_size=BATCH)
+        with_strategy(scheduling="chunked").batch_size = BATCH
+        with_strategy(scheduling="chunked").compute()
     ca = with_strategy(scheduling="chunked", strategy_warm_start=False)
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     assert ca.get_strategy_ran().all()
 
 
@@ -366,7 +377,8 @@ def test_violations_of_strategies_not_solved_are_not_empty(warm: bool):
     ca = _ca(grid, [[0]], actions, [(0, [0]), (0, [1])], dict(scheduling="continuous"),
              compute_limit_violations=True, strategy_warm_start=warm)
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     assert ca.get_batch_unsupported_reasons()[1]
     assert np.isnan(ca.last_residuals()[1:]).all()
     viol = ca.get_violations()
@@ -386,7 +398,8 @@ def test_violations_of_strategies_not_released_are_not_simulated():
     ca = _ca(grid, ctgs, actions, strategies, dict(scheduling="continuous"),
              compute_limit_violations=True, strategy_condition=StrategyCondition.ANY_VIOLATION)
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     ran: np.ndarray = ca.get_strategy_ran()
     assert 0 < ran.sum() < len(strategies)
     viol = ca.get_violations(ResultRows.STRATEGIES)
@@ -423,7 +436,8 @@ def test_results_are_not_read_across_a_change_of_the_rows(change: str):
     ca = _ca(grid, ctgs, actions, strategies[:10], dict(scheduling="continuous"),
              compute_limit_violations=True)
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.batch_size = BATCH
+    ca.compute()
     if change == "add_strategies":
         ca.add_strategies(strategies[10:20])
     elif change == "set_actions":
@@ -434,7 +448,7 @@ def test_results_are_not_read_across_a_change_of_the_rows(change: str):
         with pytest.raises(RuntimeError, match="compute"):
             query(ca)
             pytest.fail(f"{name} read the previous run's results")
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     n: int = len(ca.get_contingencies()) + ca.n_strategies
     assert len(ca.get_violations()) == n
     assert ca.get_max_loading()[0].shape == (n,)

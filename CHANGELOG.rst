@@ -4,6 +4,12 @@ Change Log
 [0.4.1] (unreleased)
 --------------------
 - [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
+- [BREAKING] ``batch_size`` is a constructor argument and attribute of ``ContingencyAnalysisGPU``,
+  ``InjectionSweepGPU`` and ``ScenarioSweepGPU`` (default 512), no longer a ``compute()`` one: options in the
+  constructor, ``compute()`` takes none (scikit-learn's convention: parameters in ``__init__``, settable between
+  runs). To sweep batch sizes, set ``obj.batch_size`` between runs.
+- [IMPROVED] The facades take the same options in the same place: ``violation_tol`` / ``_rel_tol`` / ``_capacity``
+  in the constructors, ``violation_threshold`` and ``nb_iter`` settable, ``nb_iter_per_round`` in the multi-grid one.
 - [ADDED] ``gpusim2grid.enums``: str enums of the string options (``Strategy``, ``Scheduling``, ``LinearSolverKind``...),
   exported at top level; a member is its string, so the facades take either.
 - [ADDED] The package is typed (``py.typed``): every signature annotated, checked by pyright in CI (strict rules on
