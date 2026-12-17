@@ -3718,6 +3718,16 @@ PYBIND11_MODULE(_gpusim2grid, m)
              "rows[p]: grid p's rows (MultiGridRowLists, its own ids); rows grid by grid")
         .def_property_readonly("row_reasons", &multi_grid::MultiGridContingencySession::row_reasons,
              "Per row, why it is not simulated because the batch cannot run it yet ('' otherwise)")
+        .def("set_streaming", &multi_grid::MultiGridContingencySession::set_streaming,
+             pybind11::arg("parent_of_row"), pybind11::arg("condition"), pybind11::arg("warm"),
+             "Streamed strategies: per row, the row of its contingency (-1: a contingency row, the same "
+             "grid's); each contingency releases its strategies when it finishes, if the condition holds "
+             "(0 TRUE, 1 ANY_VIOLATION), each starting from its contingency's converged voltages when warm.")
+        .def("clear_streaming", &multi_grid::MultiGridContingencySession::clear_streaming)
+        .def_property_readonly("streamed_rows", [](const multi_grid::MultiGridContingencySession& s) {
+                 std::vector<bool> out(s.streamed_rows().begin(), s.streamed_rows().end());
+                 return out;
+             }, "Last streamed run: per row, whether it was released (a contingency row: always).")
         .def("run", &multi_grid::MultiGridContingencySession::run, pybind11::call_guard<pybind11::gil_scoped_release>())
         .def_property_readonly("n_snapshots", &multi_grid::MultiGridContingencySession::n_snapshots)
         .def_property_readonly("n_bus", &multi_grid::MultiGridContingencySession::n_bus)

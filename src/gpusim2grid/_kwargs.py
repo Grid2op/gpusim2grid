@@ -181,4 +181,6 @@ class MultiGridContingencyAnalysisKwargs(TypedDict, total=False):
     tol_base: float
     outer_loops: bool
     outer_loops_backend: OuterLoopsBackendLike
+    strategy_condition: StrategyConditionLike
+    strategy_warm_start: bool
     device: IntLike

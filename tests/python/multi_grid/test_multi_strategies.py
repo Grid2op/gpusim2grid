@@ -1,8 +1,8 @@
-"""Remedial actions in a multi-grid batch (docs/dev_notes/multi_network_plan.md, remedial step 1):
+"""Remedial actions in a multi-grid batch (docs/dev_notes/multi_network_plan.md, remedial steps 1-2):
 each grid's actions and strategies, its rows its contingencies then its strategies. Every row must
-be its own grid's ContingencyAnalysisGPU row with the same actions and strategies (each solved
-from the grid's N state: ``strategy_warm_start=False``): status, Newton iterations, voltages to
-rounding, limit violations, and the currents of a transformer whose tap a strategy changes.
+be its own grid's ContingencyAnalysisGPU row with the same actions, strategies, condition and warm
+start: status, Newton iterations, voltages to rounding, limit violations, and the currents of a
+transformer whose tap a strategy changes.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from gpusim2grid import ContingencyAnalysisGPU, MultiGridContingencyAnalysisGPU,
 from gpusim2grid._typing import LSGrid
 from gpusim2grid.actions import Action
 from gpusim2grid.contingency_analysis._limit_violations import LimitViolation
+from gpusim2grid.contingency_analysis._strategies import StrategyCondition
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
 from tests.python.helpers.topo import with_current_limits
@@ -82,7 +83,7 @@ def _own(grid: LSGrid, ctgs: list[Ctg], actions: list[Action], strategies: list[
         kw |= {"nb_iter": NB_ITER, "tol": TOL}
     capacity = kw.pop("violation_capacity", None)   # an attribute there, not an argument
     ca = ContingencyAnalysisGPU(grid, scheduling="continuous", handle_disconnected_grid=True,
-                                reference_slack="grid", strategy_warm_start=False, **kw)
+                                reference_slack="grid", **kw)
     if capacity is not None:
         ca.violation_capacity = capacity
     ca.add_contingencies(ctgs)
@@ -159,15 +160,24 @@ def _same_rows(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], inputs:
     return n_recs
 
 
-def test_strategy_rows_are_their_own_grids(ieee14_day, solver_atol):
+@pytest.mark.parametrize("warm", [False, True], ids=["from_n", "warm"])
+@pytest.mark.parametrize("condition", [StrategyCondition.TRUE, StrategyCondition.ANY_VIOLATION])
+def test_strategy_rows_are_their_own_grids(ieee14_day, solver_atol, warm, condition):
+    """Each strategy from its grid's N state or its contingency's (warm), all of them or only those
+    of a contingency violating a limit: every row is its grid's own analysis'."""
     grids = [with_current_limits(s.grid, 1.05) for s in ieee14_day]
     # every record kept (40 branch ends at most): with both sides of a branch limited at the same
     # factor of their base current, two records tie at the cut-off and rounding would pick one
-    kw = {"compute_limit_violations": True, "violation_capacity": 64}
+    kw = {"compute_limit_violations": True, "violation_capacity": 64,
+          "strategy_warm_start": warm, "strategy_condition": condition}
     mg, inputs = _multi(grids, outer=False, **kw)
     assert not any(mg.get_batch_unsupported_reasons())
     n_recs = _same_rows(mg, grids, inputs, False, solver_atol, **kw)
     assert n_recs > 0, "no violation on these grids: nothing compared"
+    if condition is StrategyCondition.ANY_VIOLATION:
+        # some contingencies violate nothing: their strategies are not run (NOT_SIMULATED)
+        status = np.concatenate([mg.get_row_status(p)[len(inputs[0][p]):] for p in range(len(grids))])
+        assert (status == 3).any() and (status == 0).any()
 
 
 def test_generator_strategy_needs_the_outer_loops(ieee14_day):
@@ -203,6 +213,16 @@ def test_strategy_rows_with_outer_loops(ieee14_outer_day, solver_atol):
     """Outer-loop grids: the same, generator trips among the actions; each strategy's loops resumed
     from its grid's N solve."""
     grids = [s.grid for s in ieee14_outer_day]
-    mg, inputs = _multi(grids, outer=True)
+    mg, inputs = _multi(grids, outer=True, strategy_warm_start=False)
     assert not any(mg.get_batch_unsupported_reasons())
-    _same_rows(mg, grids, inputs, True, solver_atol)
+    _same_rows(mg, grids, inputs, True, solver_atol, strategy_warm_start=False)
+
+
+@needs_outer_loops
+def test_warm_start_with_outer_loops_not_yet(ieee14_outer_day):
+    grids = [s.grid for s in ieee14_outer_day[:2]]
+    mg = MultiGridContingencyAnalysisGPU(grids, outer_loops=True, nb_iter=MAX_IT)
+    mg.add_contingencies_by_branch_id([[[_lines(g)[0]]] for g in grids])
+    mg.set_actions([[Action()] for _ in grids])
+    with pytest.raises(NotImplementedError, match="strategy_warm_start=False"):
+        mg.add_strategies([[(0, [0])] for _ in grids])

@@ -24,11 +24,13 @@
 #include "../acpf_nr_state.cuh"
 #include "../mask_config_builder.cuh"  // build_mask_config
 #include "multi_grid_outer_hook.hpp"
+#include "../contingency/stream_feed.cuh"   // StreamFeed, stream_groups
 
 namespace multi_grid {
 
 struct MultiGridDeviceData {
-    thrust::device_vector<cudaComplexType> d_V_groups;   // [P x n_bus] the grids' N states
+    // [(P + G) x n_bus]: the grids' N states, then the streamed strategies' groups (set_streaming)
+    thrust::device_vector<cudaComplexType> d_V_groups;
     std::vector<MaskConfig>                cfg;          // per grid, on the union system
 };
 
@@ -284,6 +286,7 @@ void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& 
         for (auto& v : b.reason) reason.push_back(std::move(v));
     }
     solver_.reset();
+    clear_streaming();
     rows_ = std::move(rows);
     snap_of_row_ = std::move(snap);
     own_branches_ = std::move(opened);
@@ -383,9 +386,16 @@ BatchTimings MultiGridContingencySession::run()
         s0.scaling, s0.max_dVa, s0.max_dVm, opt.scheduling, opt.nb_iter_per_round, opt.tol,
         opt.linear_solver, opt.own_lu, opt.diagnostics);
     solver_->tail_ = opt.tail;
-    // every row starts from its own grid's N state
-    solver_->source_.set_v_groups(thrust::raw_pointer_cast(dev_->d_V_groups.data()), static_cast<int>(P),
-                                  snap_of_row_, thrust::raw_pointer_cast(b0.d_V_base.data()),
+    // every row starts from its own grid's N state; a streamed strategy, with the warm start,
+    // from its contingency's converged state (its group, written as the contingency finishes)
+    std::vector<int> group_of_row = snap_of_row_;
+    if (stream_warm_)
+        for (std::size_t r = 0; r < rows_.size(); ++r)
+            if (stream_parent_[r] >= 0)
+                group_of_row[r] = static_cast<int>(P) + stream_group_of_ctg_[static_cast<size_t>(stream_parent_[r])];
+    solver_->source_.set_v_groups(thrust::raw_pointer_cast(dev_->d_V_groups.data()),
+                                  static_cast<int>(P) + (stream_warm_ ? n_stream_groups_ : 0),
+                                  group_of_row, thrust::raw_pointer_cast(b0.d_V_base.data()),
                                   static_cast<cudaStream_t>(b0.cs));
     if (outer_) {
         check_outer_loops_scheduling("MultiGridContingencySession", continuous, opt.nb_iter_per_round);
@@ -450,8 +460,85 @@ BatchTimings MultiGridContingencySession::_solve()
     has_violations_ = opt.compute_limit_violations;
     if (outer_) outer_->set_diagnostics(opt.diagnostics);
     solver_->outer_hook_ = outer_.get();
+    // streamed strategies: the feed the continuous schedule takes its rows from
+    std::unique_ptr<StreamFeed> feed;
+    solver_->row_feed_ = nullptr;
+    if (!stream_parent_.empty()) {
+        const size_t n_rows = rows_.size();
+        feed = std::make_unique<StreamFeed>();
+        feed->a2o = solver_->source_.active_to_orig();
+        if (feed->a2o.empty() && solver_->n_active_ == static_cast<int>(n_rows)) {
+            feed->a2o.resize(n_rows);
+            for (size_t i = 0; i < n_rows; ++i) feed->a2o[i] = static_cast<int>(i);
+        }
+        feed->parent = stream_parent_;
+        feed->group = stream_group_of_ctg_;
+        feed->condition = stream_condition_;
+        feed->warm = stream_warm_;
+        feed->n_bus = n_union_bus_;
+        if (stream_condition_ != 0) {
+            if (!opt.compute_limit_violations || solver_->d_violation_count.size() != n_rows)
+                throw std::runtime_error("MultiGridContingencySession: the ANY_VIOLATION condition needs the "
+                                         "limit checks (compute_limit_violations)");
+            feed->d_count = thrust::raw_pointer_cast(solver_->d_violation_count.data());
+        }
+        feed->status = &solver_->row_status_;
+        feed->d_V_results = thrust::raw_pointer_cast(solver_->d_V_results.data());
+        cudaComplexType* groups = thrust::raw_pointer_cast(dev_->d_V_groups.data());
+        const size_t P = graphs_.size();
+        feed->fallback.resize(n_rows);
+        for (size_t r = 0; r < n_rows; ++r)
+            feed->fallback[r] = groups + static_cast<size_t>(snap_of_row_[r]) * static_cast<size_t>(n_union_bus_);
+        feed->d_V_groups = stream_warm_ ? groups + P * static_cast<size_t>(n_union_bus_) : nullptr;
+        feed->start(n_rows, stream_released_, static_cast<cudaStream_t>(solver_->cs));
+        solver_->row_feed_ = feed.get();
+    }
     timings_ = solver_->solve();
+    solver_->row_feed_ = nullptr;
     return timings_;
+}
+
+void MultiGridContingencySession::set_streaming(const std::vector<int>& parent_of_row, int condition, bool warm)
+{
+    static const char* who = "MultiGridContingencySession::set_streaming";
+    const size_t n = rows_.size();
+    if (parent_of_row.size() != n)
+        throw std::invalid_argument(std::string(who) + ": one entry per row (" + std::to_string(n) + ")");
+    std::vector<int> group;
+    const int n_groups = stream_groups(parent_of_row, condition, group, who);
+    for (size_t r = 0; r < n; ++r) {
+        const int c = parent_of_row[r];
+        if (c >= 0 && snap_of_row_[static_cast<size_t>(c)] != snap_of_row_[r])
+            throw std::invalid_argument(std::string(who) + ": row " + std::to_string(r) + " and its contingency row "
+                                        + std::to_string(c) + " are not of the same grid");
+    }
+    if (outer_ && warm)
+        throw std::invalid_argument(std::string(who) + ": the warm start of a strategy with the outer loops "
+                                    "(its contingency's loops resumed) is not supported in a multi-grid "
+                                    "batch yet");
+    stream_parent_ = parent_of_row;
+    stream_condition_ = condition;
+    stream_warm_ = warm;
+    stream_group_of_ctg_ = std::move(group);
+    n_stream_groups_ = n_groups;
+    const size_t P = graphs_.size();
+    dev_->d_V_groups.resize((P + static_cast<size_t>(warm ? n_groups : 0)) * static_cast<size_t>(n_union_bus_));
+    solver_.reset();
+}
+
+void MultiGridContingencySession::clear_streaming()
+{
+    const bool had = !stream_parent_.empty();
+    stream_parent_.clear();
+    stream_group_of_ctg_.clear();
+    stream_released_.clear();
+    n_stream_groups_ = 0;
+    stream_warm_ = false;
+    stream_condition_ = 0;
+    if (had) {
+        dev_->d_V_groups.resize(graphs_.size() * static_cast<size_t>(n_union_bus_));
+        solver_.reset();
+    }
 }
 
 BatchDriverConfig MultiGridContingencySession::_current_config() const
