@@ -59,6 +59,13 @@ struct SnapshotGraph {
 struct SnapshotRowLists {
     std::vector<std::vector<int>> branches, side1, side2, shunts, loads, gens;
     std::vector<std::vector<std::tuple<int, int, double, double>>> triplets;
+    // the branches whose admittance the row changes (own id, y11 y12 y21 y22 in pu): their block
+    // for the current check, as ContingencyAnalysisSession::set_row_branch_blocks (same ends)
+    using Block = std::tuple<int, std::complex<double>, std::complex<double>, std::complex<double>,
+                             std::complex<double>>;
+    std::vector<std::vector<Block>> blocks;
+    // a reason per row the caller already knows it cannot run ("" when it can; empty: none)
+    std::vector<std::string> reasons;
     std::size_t size() const { return branches.size(); }
 };
 

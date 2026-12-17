@@ -1,0 +1,208 @@
+"""Remedial actions in a multi-grid batch (docs/dev_notes/multi_network_plan.md, remedial step 1):
+each grid's actions and strategies, its rows its contingencies then its strategies. Every row must
+be its own grid's ContingencyAnalysisGPU row with the same actions and strategies (each solved
+from the grid's N state: ``strategy_warm_start=False``): status, Newton iterations, voltages to
+rounding, limit violations, and the currents of a transformer whose tap a strategy changes.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose, assert_array_equal
+
+from gpusim2grid import ContingencyAnalysisGPU, MultiGridContingencyAnalysisGPU, _gpusim2grid
+from gpusim2grid._typing import LSGrid
+from gpusim2grid.actions import Action
+from gpusim2grid.contingency_analysis._limit_violations import LimitViolation
+from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
+from tests.python.helpers.topo import with_current_limits
+
+pytestmark = [
+    requires_gpu,
+    needs_fp64,
+    pytest.mark.skipif(not hasattr(_gpusim2grid, "_multi_grid_session"),
+                       reason="built without the lightsim2grid bridge"),
+]
+
+#: Newton budget of a row and its convergence (pu) without outer loops: inputs, not bounds
+NB_ITER = 20
+TOL = 1e-8
+#: a small batch: the rows of several grids share every slot, the tail runs
+BATCH = 16
+
+Ctg = tuple[list[int], list[int], list[int], list[int], list[int], list[int]]
+
+
+def _lines(grid: LSGrid) -> list[int]:
+    return [i for i, el in enumerate(grid.get_lines()) if el.connected_global]
+
+
+def _contingencies(grid: LSGrid) -> list[Ctg]:
+    """Five N-1 of lines, a transformer, a load with a line's end."""
+    lines = _lines(grid)
+    n_lines = len(grid.get_lines())
+    ctgs: list[Ctg] = [([b], [], [], [], [], []) for b in lines[:5]]
+    ctgs.append(([n_lines + 2], [], [], [], [], []))
+    ctgs.append(([], [], [0], [], [lines[6]], []))
+    return ctgs
+
+
+def _actions(grid: LSGrid, with_gen: bool) -> list[Action]:
+    """Nothing, a line opened at end 1 / end 2, a load out, a tap ratio, a phase shift, two at once;
+    a generator out (``with_gen``: the outer loops)."""
+    lines = _lines(grid)
+    t0 = grid.get_trafos()[0]
+    return [
+        Action(),
+        Action(line_bus1={lines[7]: -1}),
+        Action(line_bus2={lines[9]: -1}),
+        Action(load_bus={4: -1}),
+        Action(trafo_ratio={0: float(t0.ratio) * 1.03}),
+        Action(trafo_shift_deg={1: 4.0}),
+        Action(line_bus1={lines[7]: -1}, load_bus={4: -1}),
+    ] + ([Action(gen_bus={g: -1}) for g, el in enumerate(grid.get_generators()) if el.connected][:2]
+         if with_gen else [])
+
+
+def _strategies(n_ctg: int, n_act: int) -> list[tuple[int, list[int]]]:
+    out = [(c, [a]) for c in range(n_ctg) for a in range(n_act)]
+    return out + [(0, [1, 3]), (n_ctg - 1, [4, 5])]
+
+
+def _own(grid: LSGrid, ctgs: list[Ctg], actions: list[Action], strategies: list[tuple[int, list[int]]],
+         outer: bool, **kw: Any) -> ContingencyAnalysisGPU:
+    if outer:
+        kw |= {"outer_loops": True, "outer_loops_backend": "device", "nb_iter": MAX_IT,
+               "tol": TOL_MVA / grid.get_sn_mva(), "init_from_n_powerflow": True}
+    else:
+        kw |= {"nb_iter": NB_ITER, "tol": TOL}
+    capacity = kw.pop("violation_capacity", None)   # an attribute there, not an argument
+    ca = ContingencyAnalysisGPU(grid, scheduling="continuous", handle_disconnected_grid=True,
+                                reference_slack="grid", strategy_warm_start=False, **kw)
+    if capacity is not None:
+        ca.violation_capacity = capacity
+    ca.add_contingencies(ctgs)
+    ca.set_actions(actions)
+    ca.add_strategies(strategies)
+    ca.compute(batch_size=BATCH)
+    return ca
+
+
+def _multi(grids: list[LSGrid], outer: bool, **kw: Any) -> tuple[MultiGridContingencyAnalysisGPU, list[Any]]:
+    if outer:
+        kw |= {"outer_loops": True, "nb_iter": MAX_IT, "tol": TOL_MVA / grids[0].get_sn_mva(),
+               "max_iter_base": MAX_IT, "tol_base": max(TOL_MVA / grids[0].get_sn_mva(), 1e-8)}
+    else:
+        kw |= {"nb_iter": NB_ITER, "tol": TOL}
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, **kw)
+    ctgs = [_contingencies(g) for g in grids]
+    actions = [_actions(g, outer) for g in grids]
+    strategies = [_strategies(len(c), len(a)) for c, a in zip(ctgs, actions, strict=True)]
+    mg.add_contingencies(ctgs)
+    mg.set_actions(actions)
+    mg.add_strategies(strategies)
+    mg.compute()
+    return mg, [ctgs, actions, strategies]
+
+
+def _key(v: LimitViolation) -> tuple[int, int, int, int]:
+    return (int(v.element_type), v.element_id, v.side, int(v.violation_type))
+
+
+def _same_rows(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], inputs: list[Any], outer: bool,
+               solver_atol: float, **kw: Any) -> int:
+    """Every grid's rows are its own analysis'; the number of violation records compared."""
+    ctgs, actions, strategies = inputs
+    n_recs = 0
+    for p, grid in enumerate(grids):
+        own = _own(grid, ctgs[p], actions[p], strategies[p], outer, **kw)
+        n = len(ctgs[p]) + len(strategies[p])
+        assert mg.n_strategies(p) == len(strategies[p])
+        assert_array_equal(mg.get_row_status(p), own.get_row_status(), err_msg=f"grid {p}")
+        assert_array_equal(mg.get_row_iterations(p), own.get_row_iterations(), err_msg=f"grid {p}")
+        v_own = own.V_results.to_numpy().reshape(n, -1)
+        v = mg.get_V(p)
+        conv = np.asarray(own.get_row_status()) == 0
+        assert_array_equal(np.isnan(v[conv]), np.isnan(v_own[conv]), err_msg=f"grid {p}: masked buses")
+        assert_allclose(np.nan_to_num(v[conv]), np.nan_to_num(v_own[conv]), rtol=0,
+                        atol=parity_tol("state"), err_msg=f"grid {p}")
+        if kw.get("compute_limit_violations"):
+            for r, (a, b) in enumerate(zip(mg.get_violations(p), own.get_violations(), strict=True)):
+                ka, kb = {_key(x): x for x in a}, {_key(x): x for x in b}
+                assert ka.keys() == kb.keys(), f"grid {p} row {r}"
+                for k, x in ka.items():
+                    if np.isfinite(x.value):
+                        assert_allclose(x.value, kb[k].value, rtol=0, atol=solver_atol * 1e3)
+                n_recs += len(a)
+            assert not mg.get_violations_truncated(p).any()
+            counts, own_counts = mg.get_violation_counts(p), own.get_violation_counts()
+            for k in ("low_voltage", "high_voltage", "current"):
+                assert_array_equal(counts[k], own_counts[k], err_msg=f"grid {p} {k}")
+            # the currents, the transformers whose tap a strategy changes among them
+            own.compute_flows()
+            n_br = len(grid.get_lines()) + len(grid.get_trafos())
+            rows = np.flatnonzero(conv)
+            for side, (mine, theirs) in enumerate(zip(mg.get_flows(p, rows),
+                                                      (own.or_amps.to_numpy(), own.ex_amps.to_numpy()),
+                                                      strict=True)):
+                theirs = theirs.reshape(n, n_br)[rows]
+                ok = np.isfinite(mine)
+                # relative to the currents' scale: a branch carrying next to nothing (a line opened
+                # at one end) is rounding around 0
+                scale = float(np.max(np.abs(theirs[ok])))
+                assert_allclose(mine[ok], theirs[ok], rtol=0, atol=parity_tol("state") * scale,
+                                err_msg=f"grid {p} side {side + 1}")
+    return n_recs
+
+
+def test_strategy_rows_are_their_own_grids(ieee14_day, solver_atol):
+    grids = [with_current_limits(s.grid, 1.05) for s in ieee14_day]
+    # every record kept (40 branch ends at most): with both sides of a branch limited at the same
+    # factor of their base current, two records tie at the cut-off and rounding would pick one
+    kw = {"compute_limit_violations": True, "violation_capacity": 64}
+    mg, inputs = _multi(grids, outer=False, **kw)
+    assert not any(mg.get_batch_unsupported_reasons())
+    n_recs = _same_rows(mg, grids, inputs, False, solver_atol, **kw)
+    assert n_recs > 0, "no violation on these grids: nothing compared"
+
+
+def test_generator_strategy_needs_the_outer_loops(ieee14_day):
+    """Without the outer loops a strategy taking a generator out is not simulated yet, with its
+    reason; its contingency and the other strategies run."""
+    grids = [s.grid for s in ieee14_day[:2]]
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.add_contingencies_by_branch_id([[[_lines(g)[0]]] for g in grids])
+    mg.set_actions([[Action(gen_bus={1: -1}), Action(load_bus={4: -1})] for _ in grids])
+    mg.add_strategies([[(0, [0]), (0, [1])] for _ in grids])
+    mg.compute()
+    for p in range(len(grids)):
+        reasons = mg.get_batch_unsupported_reasons(p)
+        assert reasons[0] == "" and reasons[2] == "" and "outer loops" in reasons[1]
+        assert_array_equal(mg.get_row_status(p), [0, 3, 0])
+
+
+def test_contingencies_reset_the_strategies(ieee14_day):
+    grids = [s.grid for s in ieee14_day[:2]]
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+    mg.add_contingencies_by_branch_id([[[_lines(g)[0]]] for g in grids])
+    mg.set_actions([[Action()] for _ in grids])
+    mg.add_strategies([[(0, [0])] for _ in grids])
+    assert mg.n_rows == 4
+    mg.add_contingencies_by_branch_id([[[_lines(g)[1]], [_lines(g)[2]]] for g in grids])
+    assert mg.n_rows == 4 and mg.n_strategies(0) == 0
+    with pytest.raises(ValueError, match="action indices"):
+        mg.add_strategies([[(0, [3])], []])
+
+
+@needs_outer_loops
+def test_strategy_rows_with_outer_loops(ieee14_outer_day, solver_atol):
+    """Outer-loop grids: the same, generator trips among the actions; each strategy's loops resumed
+    from its grid's N solve."""
+    grids = [s.grid for s in ieee14_outer_day]
+    mg, inputs = _multi(grids, outer=True)
+    assert not any(mg.get_batch_unsupported_reasons())
+    _same_rows(mg, grids, inputs, True, solver_atol)
