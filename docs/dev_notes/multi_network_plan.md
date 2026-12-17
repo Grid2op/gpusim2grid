@@ -298,6 +298,18 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   `get_strategy_ran`. The rows are stored by column (`GridRows`: a day of N-1 is one branch list
   per row, not ten): building the full day's rows went 252 ms -> 3.0 s with step 1's element
   rows, 0.43 s since.
+- **Bus moves** (remedial step 5): each grid's strategies get the single-grid union plan
+  (`plan_union`: spare buses, union entries); its spare buses are keyed like its other buses
+  (`GridUnion.build(..., spares)`: a bus one snapshot splits off and another has connected is ONE
+  union bus) and appended to its own inputs before the merge (`extract_multi_grid_inputs`:
+  Ybus with explicit zeros, V at the parent's, PQ, `extend_ledger_union`; with the outer loops
+  switchable, the model's `set_spare_buses`); merged ledgers list them by id
+  (`LedgerData::spare_buses`, pinned in the base solve), a row masks those it leaves empty. A change
+  of plan rebuilds the union and the session (`_rebuild`, the options kept: `copy_options_from`).
+  Rows carry the moves (`SnapshotRowLists`: empty buses, moved injections, block ends, generator
+  moves with the outer loops). Found on the way: the outer hook kept each model's layout from
+  construction, while a model re-plans its tables when a row moves a generator -- the hook now
+  re-derives it after every `set_snapshot_overrides`.
 - **Strategy resume points** (remedial step 3): `MultiGridOuterHook::set_row_resume` splits the
   batch's points by snapshot, each model keeping and resuming its own rows (a point is a row of
   the same grid); `export_points` already passed each model its own rows. On IEEE 14 the warm
@@ -326,12 +338,11 @@ contingencies by name and the limit violations the night after; `NROuterDist_*` 
 | gradients (`keep_final_jacobian`), per-row targets | the hook | the adjoint store by snapshot |
 | physical checks, `redistribute_slack`, `direct_base_case_factors`, array (tuple) mode, `keep_outer_trace` | not exposed | on demand |
 | branch flows on the device | `get_flows(p, rows)` computes the rows asked on the host from their V (rows x union branches for every row: ~40 GB for a full day's N-1) | a device kernel over the rows asked, if the host cost shows |
-| limit violations: the operational `violation_threshold` scaling, records on BATCH_UNSUPPORTED rows | not exposed | as `ContingencyAnalysisGPU` (`ViolationThresholdFacadeMixin`) |
+| limit violations: records on BATCH_UNSUPPORTED rows | not exposed | as `ContingencyAnalysisGPU` |
 | chunked scheduling, `handle_disconnected_grid=False` | not exposed by the facade (the session takes them, untested) | a test each against `ContingencyAnalysisGPU` |
 | `calibrate_tail_cudss` | refused (`NotImplementedError`) | measure on one grid's `ContingencyAnalysisGPU` (the union system is that size) |
 | rows taking out static generators, storage units, SVCs, HVDC lines | `element_rows` (ValueError) | their `MoreTrips` per snapshot, as the loads / generators (2026-12-17: branches at one or both ends, shunts, loads, generators are rows of the session, `set_rows`) |
-| a generator trip without the outer loops | the row (NOT_SIMULATED, `row_reasons`) | the buses it releases reserved per grid on the union ledger (`add_switchable_vm_buses` on each grid's, merged) and per-row slack weights per snapshot |
-| strategies moving elements to other buses (spare buses) | the row (NOT_SIMULATED, "bus moves need the union pattern") | remedial step 5: each grid's spare buses merged into the union |
+| a generator trip or move without the outer loops | the row (NOT_SIMULATED, `row_reasons`) | the buses it releases reserved per grid on the union ledger (`add_switchable_vm_buses` on each grid's, merged) and per-row slack weights per snapshot |
 | reruns with the outer loops build a new driver (one ANALYSIS per `compute()`; without them, same settings and rows reuse it) | the session | as `ContingencyAnalysisSession`, which goes cold there too: the outer hook's repeated runs on one driver, tested |
 
 **Accepted, worth knowing**

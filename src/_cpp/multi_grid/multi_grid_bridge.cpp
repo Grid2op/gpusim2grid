@@ -31,6 +31,28 @@ CplxVect map_bus_values(const CplxVect& v, const std::vector<int>& to_union, int
     return out;
 }
 
+// A grid's Ybus with its spare buses (as ContingencyAnalysisSession::set_spare_buses): every base
+// entry, every requested entry and every spare diagonal as an explicit zero.
+YbusRm spare_ybus(const YbusRm& Y, const SpareBuses& sp, std::size_t p) {
+    const int n = static_cast<int>(Y.rows());
+    const int m = static_cast<int>(sp.parents.size());
+    const std::string who = "extract_multi_grid_inputs: grid " + std::to_string(p) + ": ";
+    for (int b : sp.parents)
+        if (b < 0 || b >= n) throw std::invalid_argument(who + "a spare bus' parent out of range");
+    std::vector<Eigen::Triplet<eigen_cplx_type>> t;
+    t.reserve(static_cast<std::size_t>(Y.nonZeros()) + sp.entries.size() + static_cast<std::size_t>(m));
+    for (int r = 0; r < Y.outerSize(); ++r)
+        for (YbusRm::InnerIterator it(Y, r); it; ++it) t.emplace_back(r, static_cast<int>(it.col()), it.value());
+    for (const auto& [i, j] : sp.entries) {
+        if (i < 0 || j < 0 || i >= n + m || j >= n + m) throw std::invalid_argument(who + "a spare entry out of range");
+        t.emplace_back(i, j, eigen_cplx_type(0., 0.));
+    }
+    for (int k = 0; k < m; ++k) t.emplace_back(n + k, n + k, eigen_cplx_type(0., 0.));
+    YbusRm out(n + m, n + m);
+    out.setFromTriplets(t.begin(), t.end());   // sums, never prunes
+    out.makeCompressed();
+    return out;
+}
 
 // One angle reference for every distributed-slack grid (the union ledger has one): grid 0's when
 // it is a participant of every grid, else the lowest union bus that is; every other grid's moves
@@ -130,15 +152,21 @@ void common_outer_reference(std::vector<LedgerData>& ledgers, const std::vector<
 MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>& grids,
                                           const std::vector<std::vector<int>>& solver_to_union,
                                           int n_union_bus, bool outer, bool resume_from_n,
-                                          bool presolved_v, double tol) {
+                                          bool presolved_v, double tol, const std::vector<SpareBuses>& spares) {
     const std::size_t P = grids.size();
     if (P == 0) throw std::invalid_argument("extract_multi_grid_inputs: no grid");
     if (solver_to_union.size() != P)
         throw std::invalid_argument("extract_multi_grid_inputs: one solver_to_union map per grid");
+    if (!spares.empty() && spares.size() != P)
+        throw std::invalid_argument("extract_multi_grid_inputs: one spare-bus set per grid, or none");
+    const auto spare_of = [&spares](std::size_t p) -> const SpareBuses* {
+        return p < spares.size() && spares[p].active() ? &spares[p] : nullptr;
+    };
     MultiGridInputs out;
     out.n_union_bus = n_union_bus;
+    out.own_ybus.resize(P);
     std::vector<LedgerData> ledgers;
-    std::vector<YbusRm> ybus;   // own numbering
+    std::vector<YbusRm> ybus, ybus_base;   // own numbering: with the spare buses, without
     std::vector<Eigen::VectorXi> pvs, pqs;
     for (std::size_t p = 0; p < P; ++p) {
         const ls2g::LSGrid& grid = *grids[p];
@@ -150,7 +178,7 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
             OuterInputs in = extract_outer_inputs(grid, resume_from_n);
             ybus.emplace_back(in.Ybus);
             V0 = in.V0; Sbus = in.Sbus; slack = in.slack; pv = in.pv; pq = in.pq;
-            out.own_ledgers.push_back(in.ledger);
+            out.own_base_ledgers.push_back(in.ledger);
             ledgers.push_back(std::move(in.ledger));
         } else {
             auto& g = const_cast<ls2g::LSGrid&>(grid);
@@ -159,8 +187,29 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
             slack = grid.get_slack_ids_solver_numpy(); pv = grid.get_pv_solver_numpy(); pq = grid.get_pq_solver_numpy();
             ledgers.push_back(extract_ledger_data(grid, presolved_v, tol));
         }
-        const int n = static_cast<int>(ybus.back().rows());
+        int n = static_cast<int>(ybus.back().rows());
         if (n == 0) throw std::invalid_argument("extract_multi_grid_inputs: grid " + std::to_string(p) + " is not solved");
+        ybus_base.push_back(ybus.back());
+        pvs.push_back(pv);
+        pqs.push_back(pq);   // lightsim2grid's (common_reference may drop the distributed slack)
+        if (const SpareBuses* sp = spare_of(p)) {
+            // its spare buses: each starts from its parent's voltage, injects nothing, is PQ
+            const int m = static_cast<int>(sp->parents.size());
+            if (outer && sp->grid_bus.size() != sp->parents.size())
+                throw std::invalid_argument("extract_multi_grid_inputs: grid " + std::to_string(p) +
+                                            ": with the outer loops, each spare bus needs its grid bus");
+            ybus.back() = spare_ybus(ybus_base.back(), *sp, p);
+            out.own_ybus[p] = ybus.back();
+            V0.conservativeResize(n + m);
+            Sbus.conservativeResize(n + m);
+            pq.conservativeResize(pq.size() + m);
+            for (int k = 0; k < m; ++k) {
+                V0(n + k) = V0(sp->parents[static_cast<std::size_t>(k)]);
+                Sbus(n + k) = eigen_cplx_type(0., 0.);
+                pq(pq.size() - m + k) = n + k;
+            }
+            n += m;
+        }
         if (static_cast<int>(to_union.size()) != n)
             throw std::invalid_argument("extract_multi_grid_inputs: grid " + std::to_string(p) + ": solver_to_union has " +
                                         std::to_string(to_union.size()) + " buses, its Ybus " + std::to_string(n));
@@ -169,17 +218,33 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
         s.slack = map_ids(slack, to_union);
         s.pv = map_ids(pv, to_union);
         s.pq = map_ids(pq, to_union);
-        pvs.push_back(pv);
-        pqs.push_back(pq);
         std::tie(s.scaling, s.max_dVa, s.max_dVm) = resolve_scaling_policy(grid, -1, -1., -1.);
         out.snaps.push_back(std::move(s));
     }
-    if (outer) common_outer_reference(ledgers, ybus, solver_to_union, n_union_bus);
+    if (outer) common_outer_reference(ledgers, ybus_base, solver_to_union, n_union_bus);
     if (!outer) {
-        common_reference(ledgers, ybus, pvs, pqs, solver_to_union, n_union_bus);
+        common_reference(ledgers, ybus_base, pvs, pqs, solver_to_union, n_union_bus);
         // as the contingency analysis' factory: a slot per lone remote regulator, so a row
         // stranding its group repurposes its voltage row by value (handle_disconnected_grid)
         for (LedgerData& L : ledgers) reserve_stranded_controller_slots(L);
+    }
+    // the spare buses and the moves' entries, appended (as ContingencyAnalysisSession's base state
+    // on its union pattern); with the outer loops every spare is switchable (PQ unless a row's moved
+    // generator holds it PV) -- the rows are checked against the grid's own such ledger
+    const auto extend = [&](LedgerData& L, std::size_t p) {
+        const SpareBuses* sp = spare_of(p);
+        if (sp == nullptr) return;
+        const int n0 = static_cast<int>(ybus_base[p].rows());
+        extend_ledger_union(L, static_cast<int>(sp->parents.size()), ybus[p], ybus_base[p]);
+        if (outer)
+            for (std::size_t k = 0; k < sp->parents.size(); ++k) L.switchable_vm_buses.push_back(n0 + static_cast<int>(k));
+    };
+    for (std::size_t p = 0; p < P; ++p) {
+        extend(ledgers[p], p);
+        if (outer) {
+            out.own_ledgers.push_back(out.own_base_ledgers[p]);
+            extend(out.own_ledgers.back(), p);
+        }
     }
     out.U = merge_ledgers(ledgers, solver_to_union, n_union_bus);
 
@@ -230,7 +295,8 @@ MultiGridInputs extract_multi_grid_inputs(const std::vector<const ls2g::LSGrid*>
 
 std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
     const std::vector<const ls2g::LSGrid*>& grids, const std::vector<std::vector<int>>& solver_to_union,
-    const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, const MultiGridOptions& options)
+    const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, const MultiGridOptions& options,
+    const std::vector<SpareBuses>& spares)
 {
     if (branch_to_union.size() != grids.size())
         throw std::invalid_argument("make_multi_grid_session: one branch map per grid");
@@ -244,7 +310,7 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
     };
     MultiGridInputs in = extract_multi_grid_inputs(grids, solver_to_union, n_union_bus, options.outer_loops,
                                                    /*resume_from_n=*/options.outer_loops && init,
-                                                   /*presolved_v=*/init, options.tol_base);
+                                                   /*presolved_v=*/init, options.tol_base, spares);
     mark("grid inputs and ledger merge");
     // the outer loops: each grid's device model, as a single-grid contingency analysis builds it
     // (init_from_n_powerflow: resumed from where its own solve left its loops)
@@ -252,8 +318,11 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
     if (options.outer_loops) {
         outer::Ls2gModelOptions opt;
         opt.resume_from_n = init;
-        for (std::size_t p = 0; p < grids.size(); ++p)
-            models.push_back(outer::make_device_outer_model(*grids[p], in.own_ledgers[p], opt));
+        for (std::size_t p = 0; p < grids.size(); ++p) {
+            models.push_back(outer::make_device_outer_model(*grids[p], in.own_base_ledgers[p], opt));
+            // its spare buses (bus moves), as a single-grid contingency analysis' set_spare_buses
+            if (p < spares.size() && spares[p].active()) models.back()->set_spare_buses(in.own_ledgers[p], spares[p].grid_bus);
+        }
         mark("outer models");
     }
     std::vector<SnapshotGraph> graphs;
@@ -261,20 +330,34 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
         const ls2g::LSGrid& grid = *grids[p];
         SnapshotGraph g;
         g.Ybus = grid.get_Ybus_solver();
-        const BranchData bd = extract_branch_data(grid, static_cast<int>(g.Ybus.rows()));
+        const int n = static_cast<int>(g.Ybus.rows());
+        const BranchData bd = extract_branch_data(grid, n);
         g.branch_from = bd.branch_from;
         g.branch_to = bd.branch_to;
         g.yff_eff = bd.yff_eff; g.yft_eff = bd.yft_eff; g.ytf_eff = bd.ytf_eff; g.ytt_eff = bd.ytt_eff;
         g.bus_vn_kv = bd.bus_vn_kv;
         g.sn_mva = bd.sn_mva;
-        const LimitData ld = extract_limits(grid, static_cast<int>(g.Ybus.rows()));
+        const LimitData ld = extract_limits(grid, n);
         g.bus_vmin_kv = ld.bus_vmin_kv; g.bus_vmax_kv = ld.bus_vmax_kv;
         g.limit_a1_ka = ld.limit_a1_ka; g.limit_a2_ka = ld.limit_a2_ka;
+        g.n_graph = n;
+        if (p < spares.size() && spares[p].active()) {
+            // its spare buses: its union pattern, each at its parent's voltage level (nominal
+            // voltage, limits)
+            g.Ybus = in.own_ybus[p];
+            g.union_pattern = true;
+            const std::vector<int>& par = spares[p].parents;
+            const int m = static_cast<int>(par.size());
+            for (RealVect* v : {&g.bus_vn_kv, &g.bus_vmin_kv, &g.bus_vmax_kv}) {
+                v->conservativeResize(n + m);
+                for (int k = 0; k < m; ++k) (*v)(n + k) = (*v)(par[static_cast<std::size_t>(k)]);
+            }
+        }
         g.solver_to_union = solver_to_union[p];
         g.branch_to_union = branch_to_union[p];
         // what a row may take out besides branches (shunts, loads, generators)
-        g.trip = extract_element_trip_data(grid, static_cast<int>(g.Ybus.rows()));
-        g.gen = extract_gen_contingency_data(grid, static_cast<int>(g.Ybus.rows()));
+        g.trip = extract_element_trip_data(grid, n);
+        g.gen = extract_gen_contingency_data(grid, n);
         graphs.push_back(std::move(g));
     }
     mark("graphs, branch data, limits");

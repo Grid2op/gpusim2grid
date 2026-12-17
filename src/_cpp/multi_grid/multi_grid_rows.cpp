@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -84,6 +85,9 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
     };
     sized(L.side1, "side1"); sized(L.side2, "side2"); sized(L.shunts, "shunts"); sized(L.loads, "loads");
     sized(L.gens, "gens"); sized(L.triplets, "triplets"); sized(L.blocks, "blocks"); sized(L.reasons, "reasons");
+    sized(L.empty_buses, "empty_buses"); sized(L.sbus, "sbus"); sized(L.pv_release, "pv_release");
+    sized(L.pv_set, "pv_set"); sized(L.gen_bus, "gen_bus");
+    const int n_graph = g.n_graph >= 0 ? g.n_graph : n_own;
     static const std::vector<int> none;
     const auto at = [&none](const std::vector<std::vector<int>>& v, size_t r) -> const std::vector<int>& {
         return v.empty() ? none : v[r];
@@ -94,6 +98,7 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
     out.rows.reserve(n);
     out.sbus.assign(n, {});
     out.pv_to_pq.assign(n, {});
+    out.gen_bus.assign(n, {});
     out.reason.assign(n, std::string());
     if (!L.reasons.empty()) out.reason = L.reasons;
     for (size_t r = 0; r < n; ++r) {
@@ -121,6 +126,18 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
         if (!at(L.loads, r).empty() || !at(L.gens, r).empty())
             out.sbus[r] = element_trips::sbus_delta(g.trip, at(L.loads, r), at(L.gens, r), g.gen.bus,
                                                     g.gen.vreg_on, g.gen.target_q_mvar);
+        // bus moves: the buses it empties, the injections it moves (a spare bus they reach is used)
+        if (!L.empty_buses.empty())
+            for (int b : L.empty_buses[r]) {
+                if (b < 0 || b >= n_graph) throw std::out_of_range("[multi_grid] rows: an empty bus outside the grid's buses");
+                c.empty_buses.push_back(b);
+            }
+        if (!L.sbus.empty())
+            for (const auto& [b, ds] : L.sbus[r]) {
+                if (b < 0 || b >= n_own) throw std::out_of_range("[multi_grid] rows: a moved injection outside the buses");
+                out.sbus[r].emplace_back(b, ds);
+                c.injection_buses.push_back(b);
+            }
         out.rows.push_back(std::move(c));
     }
 
@@ -169,9 +186,42 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
                     }
         }
     }
+    // generator moves: the PV buses they release turn PQ on the row, the buses they hold PV and the
+    // released ones must be switchable in the outer loops' ledger (every spare, every bus a machine
+    // holds), the loops then hold the moved generators where they are
+    for (size_t r = 0; r < n; ++r) {
+        const bool moves = (!L.pv_release.empty() && !L.pv_release[r].empty()) ||
+                           (!L.pv_set.empty() && !L.pv_set[r].empty()) || (!L.gen_bus.empty() && !L.gen_bus[r].empty());
+        if (!moves || !out.reason[r].empty()) continue;
+        if (outer_ledger == nullptr) {
+            out.reason[r] = "a generator move in a multi-grid batch needs the outer loops (not supported without "
+                            "them yet)";
+            continue;
+        }
+        const std::vector<int>& sw = outer_ledger->switchable_vm_buses;
+        const auto reserved = [&sw](int b) { return std::find(sw.begin(), sw.end(), b) != sw.end(); };
+        for (int b : at(L.pv_release, r))
+            if (!reserved(b)) { out.reason[r] = "releases bus " + std::to_string(b) + ", which the outer loops' ledger has not reserved"; break; }
+        if (!L.pv_set.empty())
+            for (const auto& bv : L.pv_set[r])
+                if (out.reason[r].empty() && !reserved(bv.first))
+                    out.reason[r] = "holds bus " + std::to_string(bv.first) + " PV, which the outer loops' ledger has not reserved";
+        if (!out.reason[r].empty()) continue;
+        std::vector<int>& to_pq = out.pv_to_pq[r];
+        for (int b : at(L.pv_release, r)) to_pq.push_back(b);
+        std::sort(to_pq.begin(), to_pq.end());
+        to_pq.erase(std::unique(to_pq.begin(), to_pq.end()), to_pq.end());
+        if (!L.gen_bus.empty()) {
+            for (const auto& [gid, b] : L.gen_bus[r])
+                if (gid < 0 || gid >= g.gen.n_gen || b < 0 || b >= n_own)
+                    throw std::out_of_range("[multi_grid] rows: a moved generator or its bus out of range");
+            out.gen_bus[r] = L.gen_bus[r];
+        }
+    }
     for (size_t r = 0; r < n; ++r)
         if (!out.reason[r].empty()) {
             out.rows[r].skip = true;   // not simulated (compute_component_masks / check_connectivity)
+            out.gen_bus[r].clear();
             out.rows[r].vc_tripped.clear();
             out.sbus[r].clear();
         }
@@ -179,10 +229,10 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
     // the check reads the patches' positions in the grid's own Ybus
     resolve_indices(out.rows, g.Ybus.outerIndexPtr(), g.Ybus.innerIndexPtr());
     if (mask_mode)
-        compute_component_masks(out.rows, g.Ybus, own_mask_config(union_cfg, g.solver_to_union), n_own,
-                                /*union_pattern=*/false);
+        compute_component_masks(out.rows, g.Ybus, own_mask_config(union_cfg, g.solver_to_union), n_graph,
+                                g.union_pattern);
     else
-        check_connectivity(out.rows, g.Ybus, n_own, /*union_pattern=*/false);
+        check_connectivity(out.rows, g.Ybus, n_graph, g.union_pattern);
 
     for (size_t r = 0; r < n; ++r) {
         Contingency& c = out.rows[r];
@@ -198,14 +248,27 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
                 throw std::out_of_range("[multi_grid] tripped branch out of range");
             br = g.branch_to_union[static_cast<size_t>(br)];
         }
-        if (!c.empty_effective.empty())
-            throw std::logic_error("[multi_grid] a row has no empty buses here");
+        // its empty buses (bus moves: the ones it empties, the spare ones it does not use) are masked
+        // whatever handle_disconnected_grid, with its islands (as ContingencyBatch)
+        if (!c.disconnected && !c.empty_effective.empty()) {
+            std::vector<int> merged;
+            std::sort(c.masked_buses.begin(), c.masked_buses.end());
+            std::set_union(c.masked_buses.begin(), c.masked_buses.end(), c.empty_effective.begin(),
+                           c.empty_effective.end(), std::back_inserter(merged));
+            c.masked_buses.swap(merged);
+        }
+        c.empty_effective.clear();
+        c.empty_buses.clear();
+        c.injection_buses.clear();
         // its own blocks: union branch and ends, the current bases of the two sides (the nominal
         // voltage of its bus, the other end's when it is Kron-reduced), as the single-grid facade
         if (!L.blocks.empty() && c.own_branches.empty() && !c.skip) {
-            for (const auto& [b, y11, y12, y21, y22] : L.blocks[r]) {
+            for (const auto& [b, y11, y12, y21, y22, f2, t2] : L.blocks[r]) {
                 if (b < 0 || b >= n_bra) throw std::out_of_range("[multi_grid] rows: a block's branch out of range");
-                const int f = g.branch_from(b), t = g.branch_to(b);
+                // its ends: the grid's, or where the row's moves put them
+                const int f = f2 == -2 ? g.branch_from(b) : f2, t = t2 == -2 ? g.branch_to(b) : t2;
+                if (f >= n_own || t >= n_own || f < -1 || t < -1)
+                    throw std::out_of_range("[multi_grid] rows: a block's end out of range");
                 RowBranchBlock ob;
                 ob.branch = g.branch_to_union[static_cast<size_t>(b)];
                 ob.from = f >= 0 ? to_union(g.solver_to_union, f, "block") : -1;

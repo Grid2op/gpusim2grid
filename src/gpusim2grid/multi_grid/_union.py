@@ -81,7 +81,9 @@ class GridUnion:
 
     ``bus_keys`` are the union buses: every key some grid has a solver bus on, grid 0's solver
     buses first and in order (P = 1 is the identity), then each later grid's new ones.
-    ``solver_to_union[p][s]`` is grid p's solver bus ``s`` in the union; ``branch_to_union[p][c]``
+    ``solver_to_union[p][s]`` is grid p's solver bus ``s`` in the union, its spare buses (its
+    strategies' bus moves) after its solver buses, keyed like the others: a bus one snapshot
+    splits off and another already has connected is one union bus; ``branch_to_union[p][c]``
     grid p's branch ``c`` (lines then trafos) -- a branch out of service keeps its union branch.
     """
 
@@ -109,10 +111,15 @@ class GridUnion:
         return out
 
     @classmethod
-    def build(cls, grids: Sequence[LSGrid], keys: Callable[[LSGrid], GridKeys] = grid_keys) -> GridUnion:
-        """Match ``grids`` (solved or not: only their buses' connection matters) by ``keys``."""
+    def build(cls, grids: Sequence[LSGrid], keys: Callable[[LSGrid], GridKeys] = grid_keys,
+              spares: Sequence[Sequence[int]] | None = None) -> GridUnion:
+        """Match ``grids`` (solved or not: only their buses' connection matters) by ``keys``;
+        ``spares[p]``: grid p's spare buses (grid bus ids no solver bus of it is), appended after
+        its solver buses in that order."""
         if not grids:
             raise ValueError("no grid")
+        if spares is not None and len(spares) != len(grids):
+            raise ValueError(f"one spare-bus list per grid: {len(grids)} grids, {len(spares)} lists")
         solver_keys: list[list[BusKey]] = []
         branch_keys: list[list[BranchKey]] = []
         for p, grid in enumerate(grids):
@@ -124,6 +131,10 @@ class GridUnion:
             ordered: list[BusKey] = [k.buses[0]] * connected.shape[0]
             for grid_bus in connected:
                 ordered[int(to_solver[grid_bus])] = k.buses[int(grid_bus)]
+            for g in spares[p] if spares is not None else ():
+                if not 0 <= int(g) < len(k.buses) or to_solver[int(g)] >= 0:
+                    raise ValueError(f"grid {p}: spare bus {g} is not a disconnected bus of the grid")
+                ordered.append(k.buses[int(g)])
             solver_keys.append(ordered)
             line_keys: list[BranchKey] = [("line", n) for n in k.lines]
             trafo_keys: list[BranchKey] = [("trafo", n) for n in k.trafos]

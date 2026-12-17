@@ -23,7 +23,7 @@ from ..contingency_analysis._scheduling import (
 )
 from ..contingency_analysis._strategies import ResultRows, StrategyCondition
 from ..contingency_analysis._violation_threshold import check_threshold
-from ._rows import GridRows, element_rows
+from ._rows import GRID_ENDS, GridRows, RowMoves, element_rows
 from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 
 if TYPE_CHECKING:
@@ -35,13 +35,18 @@ if TYPE_CHECKING:
     from ..actions import Action
     from ..contingency_analysis._scheduling import LinearSolverArg, SchedulingArg
     from ..contingency_analysis._strategies import (
-        BranchY,
         CompiledAction,
         CtgElements,
         ResultRowsLike,
         Strategy,
         StrategyConditionLike,
+        TopologyContext,
+        UnionPlan,
     )
+    from ._rows import RowBlock
+
+    #: a grid's spare buses as the session takes them: (parents, union entries, grid bus ids)
+    SpareArg: TypeAlias = tuple[list[int], list[tuple[int, int]], list[int]]
 
     #: the rows a per-grid query covers: :class:`ResultRows`, indices in the grid's list, None (all)
     RowsArg: TypeAlias = ResultRowsLike | Sequence[IntLike] | IntArray | None
@@ -149,16 +154,18 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             raise ValueError("a multi-grid batch runs the outer loops on the device only "
                              f"(outer_loops_backend='device'), not {backend.value!r}")
         self._grids: tuple[LSGrid, ...] = tuple(grids)
+        self._keys = keys
+        # what a session is built with (again when the strategies' bus moves change, _rebuild)
+        self._session_args: tuple[bool, int, float, int, bool, str] = (
+            bool(init_from_n_powerflow), int(max_iter_base), float(tol_base), int(device), bool(outer_loops),
+            backend.value)
         t0 = time.perf_counter()
         self._union = GridUnion.build(self._grids, keys)
         self._branch_key_set: frozenset[BranchKey] = frozenset(self._union.branch_keys)
         t_union = 1e3 * (time.perf_counter() - t0)
-        self._s = _cpp._multi_grid_session(  # pyright: ignore[reportPrivateUsage]  # this facade's binding
-            list(self._grids), [m.tolist() for m in self._union.solver_to_union],
-            [m.tolist() for m in self._union.branch_to_union], self._union.n_bus,
-            init_from_n_powerflow=bool(init_from_n_powerflow),
-            max_iter_base=int(max_iter_base), tol_base=float(tol_base), device=int(device),
-            outer_loops=bool(outer_loops), outer_loops_backend=backend.value)
+        # per grid, its strategies' spare buses and union entries (bus moves; empty: none)
+        self._spares: list[SpareArg] = [([], [], []) for _ in self._grids]
+        self._s = self._new_session()
         self.batch_size = batch_size
         self.nb_iter = nb_iter
         self.tol = tol
@@ -185,10 +192,19 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         self._pushed = False                    # the session holds the rows of _ctg + _strategies
         # per grid: per row the branches it opens (no flow), by row the blocks it changes (get_flows)
         self._opened: list[list[list[int]]] = []
-        self._blocks: list[dict[int, dict[int, BranchY]]] = []
+        self._blocks: list[dict[int, dict[int, RowBlock]]] = []
         self._timings: BatchTimings | None = None
         self._build_timings: dict[str, float] = {"keys and union numbering": t_union,
                                                   **dict(self._s.build_ms)}
+
+    def _new_session(self) -> _Session:
+        init, max_iter_base, tol_base, device, outer_loops, backend = self._session_args
+        return _cpp._multi_grid_session(  # pyright: ignore[reportPrivateUsage]  # this facade's binding
+            list(self._grids), [m.tolist() for m in self._union.solver_to_union],
+            [m.tolist() for m in self._union.branch_to_union], self._union.n_bus,
+            init_from_n_powerflow=init, max_iter_base=max_iter_base, tol_base=tol_base, device=device,
+            outer_loops=outer_loops, outer_loops_backend=backend,
+            spares=self._spares if any(sp[0] or sp[1] for sp in self._spares) else [])
 
     # ---- the grids
     @property
@@ -622,26 +638,33 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         :meth:`ContingencyAnalysisGPU.compute_flows`; 0 on the branches a row trips, as there. A
         branch with a masked end (NaN V) is NaN. Only the rows asked are downloaded: a whole day's
         flows would be rows x branches."""
-        from .._ls2g_utils import extract_branch_data
         from ..acpf_nr import compute_branch_flows_cpu
 
         picked = self._picked(p, rows)
         V = self.get_V(p, picked)
-        bd = self._branch_data[p]
-        if bd is None:
-            bd = self._branch_data[p] = extract_branch_data(self._grids[p])[0]
-        f, t, yff, yft, ytf, ytt, vn, sn = bd
-        i_or, i_ex = compute_branch_flows_cpu(V, f, t, yff, yft, ytf, ytt, vn, sn)
+        f, t, yff, yft, ytf, ytt, vn, sn = self._branch_data_of(p)
+        n_solver = V.shape[1] - self.n_spare_buses(p)
+        i_or, i_ex = compute_branch_flows_cpu(V[:, :n_solver], f, t, yff, yft, ytf, ytt, vn, sn)
         opened, blocks = self._opened[p], self._blocks[p]
         f_a, t_a = np.asarray(f), np.asarray(t)
+        # a spare bus is at its parent's voltage level
+        vn_own: FloatArray = np.asarray(vn, dtype=np.float64)
+        parents: IntArray = np.asarray(self._spares[p][0], dtype=np.int64)
+        vn_all: FloatArray = np.empty(vn_own.shape[0] + parents.shape[0], dtype=np.float64)
+        vn_all[:vn_own.shape[0]] = vn_own
+        vn_all[vn_own.shape[0]:] = vn_own[parents]
         for i, r in enumerate(int(x) for x in picked):
-            # the branches whose admittance the row changes: their own block (a strategy's tap)
-            for b, y in blocks.get(r, {}).items():
-                y11, y12, y21, y22 = (np.asarray([y[k]], dtype=complex) for k in range(4))
-                o, e = compute_branch_flows_cpu(V[i], f_a[[b]], t_a[[b]], y11, y12, y21, y22, vn, sn)
-                i_or[i, b], i_ex[i, b] = float(o[0]), float(e[0])
             i_or[i, opened[r]] = 0.
             i_ex[i, opened[r]] = 0.
+            # the branches whose admittance or ends the row changes: their own block (a strategy's
+            # tap, a bus move), written after the zeroing as ContingencyAnalysisGPU's (a branch the
+            # row opens at one end keeps its other end's current)
+            for b, (y, f2, t2) in blocks.get(r, {}).items():
+                y11, y12, y21, y22 = (np.asarray([y[k]], dtype=complex) for k in range(4))
+                fb = f_a[[b]] if f2 == GRID_ENDS else np.asarray([f2])
+                tb = t_a[[b]] if t2 == GRID_ENDS else np.asarray([t2])
+                o, e = compute_branch_flows_cpu(V[i], fb, tb, y11, y12, y21, y22, vn_all, sn)
+                i_or[i, b], i_ex[i, b] = float(o[0]), float(e[0])
         return i_or, i_ex
 
     def get_violation_counts(self, p: int | None = None, *, across: bool = False) -> dict[str, IntArray]:
@@ -738,28 +761,30 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     def _push_rows(self) -> None:
         """Hand the session every grid's rows: its contingencies, then its strategies (each its
         contingency's elements and its actions', ``strategy_row`` on its own grid)."""
-        from .._ls2g_utils import extract_branch_data
         from ..contingency_analysis._strategies import strategy_row
 
         assert self._ctg is not None
+        topos = self._prepare_unions()
         lists: list[_cpp.MultiGridRowLists] = []
         opened: list[list[list[int]]] = []
-        all_blocks: list[dict[int, dict[int, BranchY]]] = []
+        all_blocks: list[dict[int, dict[int, RowBlock]]] = []
         for p, (grid, ctg) in enumerate(zip(self._grids, self._ctg, strict=True)):
             rows = ctg.copy() if self._strategies[p] else ctg
             # by row (the strategies'): Ybus value changes, why it cannot run, the blocks it changes
+            # (admittance or ends), its bus moves
             triplets: dict[int, list[tuple[int, int, float, float]]] = {}
             reasons: dict[int, str] = {}
-            blocks: dict[int, dict[int, BranchY]] = {}
+            blocks: dict[int, dict[int, RowBlock]] = {}
+            moves: dict[int, RowMoves] = {}
             if self._strategies[p]:
-                bd = self._branch_data[p]
-                if bd is None:
-                    bd = self._branch_data[p] = extract_branch_data(grid)[0]
+                bd = self._branch_data_of(p)
                 n_lines = len(grid.get_lines())
+                topo = topos[p]
                 for ci, acts in self._strategies[p]:
                     k = len(rows)
                     elements = ctg.row(ci)
-                    row = strategy_row(elements, [self._compiled[p][a] for a in acts], n_lines, bd[0], bd[1])
+                    row = strategy_row(elements, [self._compiled[p][a] for a in acts], n_lines, bd[0], bd[1],
+                                       topo)
                     why = row.reason if row.elements is None else _unsupported_kinds(row.elements)
                     if row.elements is None or why:
                         rows.append(elements)   # never run: its reason says why
@@ -768,9 +793,18 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                     rows.append(row.elements)
                     if row.triplets:
                         triplets[k] = list(row.triplets)
-                    if row.branch_y:
-                        blocks[k] = dict(row.branch_y)
-            lists.append(element_rows(rows, triplets, blocks, reasons))
+                    changed: dict[int, RowBlock] = {b: (y, GRID_ENDS, GRID_ENDS)
+                                                    for b, y in row.branch_y.items()}
+                    if row.branch_ends:
+                        assert topo is not None   # moves run on the union pattern
+                        changed.update({b: (row.branch_ends_y.get(b, topo.branch_y[b]), f2, t2)
+                                        for b, (f2, t2) in row.branch_ends.items()})
+                    if changed:
+                        blocks[k] = changed
+                    if row.empty_buses or row.sbus or row.pv_release or row.pv_set or row.gen_bus:
+                        moves[k] = RowMoves(list(row.empty_buses), list(row.sbus), list(row.pv_release),
+                                            list(row.pv_set), list(row.gen_bus))
+            lists.append(element_rows(rows, triplets, blocks, reasons, moves))
             opened.append(rows.opened())
             all_blocks.append(blocks)
         self._s.set_rows(lists)
@@ -785,6 +819,73 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                 parent += [-1] * len(ctg) + [r0 + ci for ci, _ in self._strategies[p]]
             self._s.set_streaming(parent, self._strategy_condition.code, self._strategy_warm_start)
         self._pushed = True
+
+    def _branch_data_of(self, p: int) -> BranchDataArgs:
+        from .._ls2g_utils import extract_branch_data
+
+        bd = self._branch_data[p]
+        if bd is None:
+            bd = self._branch_data[p] = extract_branch_data(self._grids[p])[0]
+        return bd
+
+    def _prepare_unions(self) -> list[TopologyContext | None]:
+        """Each grid's union pattern for its strategies' bus moves (as
+        :class:`ContingencyAnalysisGPU`'s, over every strategy registered), and the context its rows
+        are placed with (None: no move). A grid's spare buses join the union numbering, keyed like
+        its other buses: when they change, the union and the session are rebuilt (:meth:`_rebuild`)."""
+        from ..contingency_analysis._strategies import plan_union, topology_context
+
+        plans: list[UnionPlan | None] = []
+        for p, grid in enumerate(self._grids):
+            if not self._strategies[p] or not any(a.moves for a in self._compiled[p]):
+                plans.append(None)
+                continue
+            bd = self._branch_data_of(p)
+            combos = {acts for _, acts in self._strategies[p]}
+            plans.append(plan_union(grid, self._compiled[p], combos, len(grid.get_lines()), bd[0], bd[1]))
+        spares: list[SpareArg] = [
+            (list(pl.parents), list(pl.entries), list(pl.spare_global)) if pl is not None else ([], [], [])
+            for pl in plans]
+        if spares != self._spares:
+            self._rebuild(spares)
+        out: list[TopologyContext | None] = []
+        for p, (grid, pl) in enumerate(zip(self._grids, plans, strict=True)):
+            if pl is None:
+                out.append(None)
+                continue
+            bd = self._branch_data_of(p)
+            out.append(topology_context(grid, pl, len(grid.get_lines()), bd[0], bd[1]))
+        return out
+
+    def _rebuild(self, spares: list[SpareArg]) -> None:
+        """The union and the session on these spare buses (the options kept): every grid's inputs,
+        base state and analysis again -- once per change of the strategies' moves."""
+        t0 = time.perf_counter()
+        old = self._s
+        self._spares = spares
+        self._union = GridUnion.build(self._grids, self._keys, [sp[2] for sp in spares])
+        t_union = 1e3 * (time.perf_counter() - t0)
+        self._s = self._new_session()
+        self._s.copy_options_from(old)
+        self._loading = None
+        self._violations = None
+        self._timings = None
+        self._build_timings = {"keys and union numbering": t_union, **dict(self._s.build_ms)}
+
+    def n_spare_buses(self, p: int) -> int:
+        """The buses grid ``p``'s strategies' bus moves add after its solver buses (its
+        :meth:`get_V` columns past them)."""
+        return len(self._spares[p][0])
+
+    def batch_bus_ids(self, p: int) -> IntArray:
+        """Grid ``p``'s global (lightsim2grid) bus id of every :meth:`get_V` column: its solver
+        buses, then its spare buses."""
+        base: IntArray = np.asarray(self._grids[p].id_ac_solver_to_me(), dtype=np.int64)
+        spare: IntArray = np.asarray(self._spares[p][2], dtype=np.int64)
+        out: IntArray = np.empty(base.shape[0] + spare.shape[0], dtype=np.int64)
+        out[:base.shape[0]] = base
+        out[base.shape[0]:] = spare
+        return out
 
     def _branch_key(self, b: BranchName) -> BranchKey:
         if isinstance(b, tuple):

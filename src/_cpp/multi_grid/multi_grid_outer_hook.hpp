@@ -88,6 +88,7 @@ public:
     void write_controls(int n, const int* d_slots, const int* h_slots, const ControlTargets& t, void* stream) override;
 
 private:
+    void _refresh_layout();
     // a row of the batch: its snapshot and its row in that snapshot
     std::pair<int, int> local(int row) const;
     int stride_of(std::size_t p) const;

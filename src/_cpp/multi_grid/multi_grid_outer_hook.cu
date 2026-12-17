@@ -207,15 +207,34 @@ MultiGridOuterHook::MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterH
     const std::size_t P = models_.size();
     if (P == 0) refuse("no snapshot");
     if (to_union_.size() != P) refuse("one bus map per snapshot");
-    std::vector<int> watch, real;
     for (std::size_t p = 0; p < P; ++p) {
         auto* dv = dynamic_cast<outer::DeviceOuterHook*>(models_[p].get());
         if (dv == nullptr) refuse("v1 runs the loops on the device (outer_loops_backend='device')");
         dev_.push_back(dv);
+    }
+    layout_.pin_bus = std::move(pin_bus);
+    layout_.slack_bus = std::move(slack_bus);
+    if (!std::is_sorted(layout_.pin_bus.begin(), layout_.pin_bus.end())) refuse("the switchable buses are not sorted");
+    _refresh_layout();
+}
+
+// The union layout and the index maps from the models' own layouts and widths: at construction,
+// and again whenever a model's tables change (a row moving a generator re-plans its ReactiveLimits
+// loop: its watched buses, its Sbus block) -- the driver reads the layout when its run starts.
+void MultiGridOuterHook::_refresh_layout()
+{
+    const std::size_t P = models_.size();
+    n_watch_.clear(); n_ctrl_.clear(); n_grp_.clear(); n_hvdc_.clear(); n_pin_.clear(); n_slack_.clear();
+    sbus_blk_.clear(); vr_blk_.clear();
+    wmap_.clear(); pinmap_.clear(); slackmap_.clear();
+    d_->wmap_off.clear(); d_->pinmap_off.clear(); d_->bus_off.clear(); d_->slackmap_off.clear();
+    std::vector<int> watch, real;
+    for (std::size_t p = 0; p < P; ++p) {
+        outer::DeviceOuterHook* dv = dev_[p];
         const outer::Layout& L = models_[p]->layout();
         if (L.n_bc > 0 || L.n_sc > 0) refuse("snapshot " + std::to_string(p) + ": BranchControl / ShuntControl "
                                              "(PhaseControl, TransformerVoltageControl, ShuntVoltageControl) are not supported yet");
-        if (L.slack_bus.empty() != slack_bus.empty())
+        if (L.slack_bus.empty() != layout_.slack_bus.empty())
             refuse("snapshot " + std::to_string(p) + ": distributed-slack (NROuterDist_*) and single-slack "
                    "(NROuter_*) inner Newtons mixed");
         if (L.min_realistic_v != models_[0]->layout().min_realistic_v || L.max_realistic_v != models_[0]->layout().max_realistic_v)
@@ -237,9 +256,6 @@ MultiGridOuterHook::MultiGridOuterHook(std::vector<std::shared_ptr<outer::OuterH
         vr_blk_.push_back(dv->vm_reset_block());
     }
     auto sorted = [](std::vector<int> v) { std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end()); return v; };
-    layout_.pin_bus = std::move(pin_bus);
-    layout_.slack_bus = std::move(slack_bus);
-    if (!std::is_sorted(layout_.pin_bus.begin(), layout_.pin_bus.end())) refuse("the switchable buses are not sorted");
     layout_.watch_bus = sorted(watch);
     layout_.realistic_bus = sorted(real);
     layout_.min_realistic_v = models_[0]->layout().min_realistic_v;
@@ -314,6 +330,7 @@ std::pair<int, int> MultiGridOuterHook::local(int row) const
 void MultiGridOuterHook::set_snapshot_overrides(std::size_t p, outer::RowOverrides overrides)
 {
     models_.at(p)->set_row_overrides(std::move(overrides));
+    _refresh_layout();   // its tables may have changed (moved generators)
 }
 
 void MultiGridOuterHook::set_keep_adjoint(bool keep)

@@ -34,12 +34,12 @@ class Snapshot:
 
 
 def _solved(net: Network, grid_edits: list[Callable[[LSGrid], None]] | None = None,
-            algo: str | None = None) -> LSGrid:
+            algo: str | None = None, n_busbar_per_sub: int | None = None) -> LSGrid:
     from lightsim2grid.network import init_from_pypowsybl
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        grid = init_from_pypowsybl(net)
+        grid = init_from_pypowsybl(net, n_busbar_per_sub=n_busbar_per_sub)
     for edit in grid_edits or []:
         edit(grid)
     if algo is not None:
@@ -134,8 +134,9 @@ IEEE14_VC_VARIANTS: dict[str, tuple[list[Callable[[Network], None]], list[Callab
 }
 
 
-def ieee14_series(names: list[str] | None = None) -> list[Snapshot]:
-    """The IEEE 14 variants ``names`` (default: all, in ``IEEE14_VARIANTS`` order), solved."""
+def ieee14_series(names: list[str] | None = None, n_busbar_per_sub: int | None = None) -> list[Snapshot]:
+    """The IEEE 14 variants ``names`` (default: all, in ``IEEE14_VARIANTS`` order), solved;
+    ``n_busbar_per_sub``: the buses of each substation (bus moves need a second one)."""
     # its defining module: pypowsybl.network does not re-export it for type checkers
     from pypowsybl.network.impl.network_creation_util import create_ieee14
 
@@ -144,7 +145,7 @@ def ieee14_series(names: list[str] | None = None) -> list[Snapshot]:
         net = create_ieee14()
         for edit in IEEE14_VARIANTS[name]:
             edit(net)
-        out.append(Snapshot(name, _solved(net)))
+        out.append(Snapshot(name, _solved(net, n_busbar_per_sub=n_busbar_per_sub)))
     return out
 
 
@@ -166,7 +167,7 @@ IEEE14_OUTER_VARIANTS: list[str] = ["base", "loads_up", "line_out", "bus_split",
 OUTER_Q_LIMIT_MVAR: float = 15.
 
 
-def ieee14_outer_series(algo: str = "NROuter_KLU") -> list[Snapshot]:
+def ieee14_outer_series(algo: str = "NROuter_KLU", n_busbar_per_sub: int | None = None) -> list[Snapshot]:
     """``IEEE14_OUTER_VARIANTS`` with every generator within +-``OUTER_Q_LIMIT_MVAR``, solved by
     lightsim2grid's outer loops ``algo``: ReactiveLimits acts in the "n" solves and contingencies."""
     from pypowsybl.network.impl.network_creation_util import create_ieee14
@@ -176,7 +177,7 @@ def ieee14_outer_series(algo: str = "NROuter_KLU") -> list[Snapshot]:
         net = create_ieee14()
         for edit in [*IEEE14_VARIANTS[name], _tight_q(OUTER_Q_LIMIT_MVAR)]:
             edit(net)
-        out.append(Snapshot(name, _solved(net, None, algo)))
+        out.append(Snapshot(name, _solved(net, None, algo, n_busbar_per_sub)))
     return out
 
 

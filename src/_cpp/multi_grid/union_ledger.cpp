@@ -23,7 +23,6 @@ namespace {
 // What the merge does not take yet.
 void check_supported(const LedgerData& L, std::size_t p) {
     if (L.n_bc() > 0 || L.n_sc() > 0) refuse(p, "BranchControl / ShuntControl are not merged yet");
-    if (L.n_spare_buses > 0) refuse(p, "a ledger with spare buses: merge lightsim2grid's own ledgers");
     if (!L.switchable_vm_buses.empty() && !L.outer_loops)
         refuse(p, "an extended ledger (switchable buses): merge lightsim2grid's own ledgers");
 }
@@ -137,6 +136,12 @@ LedgerData translate(const LedgerData& G, const std::vector<int>& to_union, cons
     L.vc_v_rows = map_idx(G.vc_v_rows, row_of);
     for (std::size_t g = 0; g < G.vc_share_rows.size(); ++g) L.vc_share_rows[g] = map_idx(G.vc_share_rows[g], row_of);
     L.switchable_vm_buses = sorted_buses(G.switchable_vm_buses, to_union);
+    // its spare buses (bus moves, extend_ledger_union): by id on the union, pinned in its base solve
+    std::vector<int> spares = G.spare_buses;
+    if (spares.empty())
+        for (int b = G.n_bus - G.n_spare_buses; b < G.n_bus; ++b) spares.push_back(b);
+    L.spare_buses = sorted_buses(spares, to_union);
+    L.n_spare_buses = 0;
     // the ordering constraints name pivots: kept when every one of them stayed on the diagonal
     bool on_diag = true;
     for (const std::vector<int>* v : {&G.ord_follow, &G.ord_lead})

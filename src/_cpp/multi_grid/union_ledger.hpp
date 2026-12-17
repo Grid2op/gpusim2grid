@@ -39,7 +39,11 @@
 // skeleton (snapshot_ledger adds it); `ledger` is grids[0] with the union skeleton, the
 // union registration lists and every grid's ordering constraints.
 //
-// Refused (std::invalid_argument): BranchControl / ShuntControl, spare buses, a
+// A grid's spare buses (extend_ledger_union: its strategies' bus moves) are buses like
+// any other, keyed by the union bus GridUnion gave them; grids[p].spare_buses lists them
+// (pinned in its base solve, masked by the rows that leave them empty).
+//
+// Refused (std::invalid_argument): BranchControl / ShuntControl, a
 // switchable bus outside an outer-loop ledger, mixed slack formulations or outer /
 // plain ledgers, distributed-slack grids whose angle references differ (move one,
 // move_reference), and a bus whose row / column the grids register in different

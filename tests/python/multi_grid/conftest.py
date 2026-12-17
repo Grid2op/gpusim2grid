@@ -22,6 +22,20 @@ def ieee14_day() -> list[Snapshot]:
 
 
 @pytest.fixture(scope="session")
+def ieee14_day_2bb() -> list[Snapshot]:
+    """The IEEE 14 variants with two buses per substation (room for bus moves)."""
+    pytest.importorskip("pypowsybl")
+    return ieee14_series(n_busbar_per_sub=2)
+
+
+@pytest.fixture(scope="session")
+def ieee14_outer_day_2bb() -> list[Snapshot]:
+    """The outer-loop variants with two buses per substation (room for bus moves)."""
+    pytest.importorskip("pypowsybl")
+    return ieee14_outer_series(n_busbar_per_sub=2)
+
+
+@pytest.fixture(scope="session")
 def ieee14_vc_day() -> list[Snapshot]:
     """The voltage-control variants of ``IEEE14_VC_VARIANTS``, solved by lightsim2grid's default Newton."""
     pytest.importorskip("pypowsybl")
