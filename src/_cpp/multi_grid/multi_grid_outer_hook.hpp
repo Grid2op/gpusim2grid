@@ -15,8 +15,9 @@
 // its slots; the gathered rows go to each model in its own layout and the
 // controls it writes come back in the union's (index maps built here).
 //
-// v1: the device backend only, a single-slack inner Newton (NROuter_*), no
-// BranchControl / ShuntControl, no adjoint, no resumed strategy points.
+// v1: the device backend only, no BranchControl / ShuntControl, no adjoint. A
+// strategy resumes from its contingency's point (keep_row_points / set_row_resume,
+// split by snapshot: each model keeps and resumes its own rows).
 // CUDA-free header: the class is defined in the .cu.
 // =============================================================================
 #ifndef GPUSIM2GRID_MULTI_GRID_OUTER_HOOK_HPP

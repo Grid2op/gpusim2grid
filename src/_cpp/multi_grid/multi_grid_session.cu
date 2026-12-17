@@ -402,6 +402,10 @@ BatchTimings MultiGridContingencySession::run()
         std::vector<int> n_of(P, 0);
         for (int p : snap_of_row_) ++n_of[static_cast<size_t>(p)];
         outer_->set_rows(n_of);
+        // a warm strategy resumes its contingency's loops where they ended (kept as it finishes)
+        const bool resume = stream_warm_ && !stream_parent_.empty();
+        outer_->keep_row_points(resume);
+        outer_->set_row_resume(resume ? stream_parent_ : std::vector<int>());
         outer_->set_row_targets(static_cast<int>(rows_.size()), {}, {});
         // each grid's rows as its loops see them: the buses they mask, the branches they open (its ids)
         size_t r0 = 0;
@@ -512,10 +516,6 @@ void MultiGridContingencySession::set_streaming(const std::vector<int>& parent_o
             throw std::invalid_argument(std::string(who) + ": row " + std::to_string(r) + " and its contingency row "
                                         + std::to_string(c) + " are not of the same grid");
     }
-    if (outer_ && warm)
-        throw std::invalid_argument(std::string(who) + ": the warm start of a strategy with the outer loops "
-                                    "(its contingency's loops resumed) is not supported in a multi-grid "
-                                    "batch yet");
     stream_parent_ = parent_of_row;
     stream_condition_ = condition;
     stream_warm_ = warm;

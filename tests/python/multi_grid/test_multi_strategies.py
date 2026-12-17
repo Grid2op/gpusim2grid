@@ -19,6 +19,7 @@ from gpusim2grid.actions import Action
 from gpusim2grid.contingency_analysis._limit_violations import LimitViolation
 from gpusim2grid.contingency_analysis._strategies import StrategyCondition
 from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.multi_grid import rotated
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, needs_fp64, needs_outer_loops
 from tests.python.helpers.topo import with_current_limits
 
@@ -115,10 +116,12 @@ def _key(v: LimitViolation) -> tuple[int, int, int, int]:
 
 
 def _same_rows(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], inputs: list[Any], outer: bool,
-               solver_atol: float, **kw: Any) -> int:
-    """Every grid's rows are its own analysis'; the number of violation records compared."""
+               solver_atol: float, up_to_an_angle: bool = False, **kw: Any) -> tuple[int, int]:
+    """Every grid's rows are its own analysis'; the number of violation records compared and of
+    strategy rows the outer loops acted on. ``up_to_an_angle``: V compared up to a constant angle
+    per row (a grid moved onto the batch's angle reference)."""
     ctgs, actions, strategies = inputs
-    n_recs = 0
+    n_recs = acted = 0
     for p, grid in enumerate(grids):
         own = _own(grid, ctgs[p], actions[p], strategies[p], outer, **kw)
         n = len(ctgs[p]) + len(strategies[p])
@@ -128,9 +131,21 @@ def _same_rows(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], inputs:
         v_own = own.V_results.to_numpy().reshape(n, -1)
         v = mg.get_V(p)
         conv = np.asarray(own.get_row_status()) == 0
-        assert_array_equal(np.isnan(v[conv]), np.isnan(v_own[conv]), err_msg=f"grid {p}: masked buses")
-        assert_allclose(np.nan_to_num(v[conv]), np.nan_to_num(v_own[conv]), rtol=0,
+        v_c, v_own_c = v[conv], v_own[conv]
+        if up_to_an_angle:
+            v_c = rotated(v_c, v_own_c)
+        assert_array_equal(np.isnan(v_c), np.isnan(v_own_c), err_msg=f"grid {p}: masked buses")
+        assert_allclose(np.nan_to_num(v_c), np.nan_to_num(v_own_c), rtol=0,
                         atol=parity_tol("state"), err_msg=f"grid {p}")
+        if outer:
+            status = np.asarray(own.get_row_status())
+            for k, (r, ro) in enumerate(zip(mg.get_outer_results(p), own.get_outer_results(), strict=True)):
+                if ro is None:   # a row it never ran (statuses compared above)
+                    assert status[k] == 3, f"grid {p}, row {k}"
+                    continue
+                assert (r.status, r.nb_outer_iterations, r.nb_nr_iterations) == \
+                    (ro.status, ro.nb_outer_iterations, ro.nb_nr_iterations), f"grid {p}, row {k}"
+                acted += int(k >= len(ctgs[p]) and ro.nb_outer_iterations > 0)
         if kw.get("compute_limit_violations"):
             for r, (a, b) in enumerate(zip(mg.get_violations(p), own.get_violations(), strict=True)):
                 ka, kb = {_key(x): x for x in a}, {_key(x): x for x in b}
@@ -157,7 +172,7 @@ def _same_rows(mg: MultiGridContingencyAnalysisGPU, grids: list[LSGrid], inputs:
                 scale = float(np.max(np.abs(theirs[ok])))
                 assert_allclose(mine[ok], theirs[ok], rtol=0, atol=parity_tol("state") * scale,
                                 err_msg=f"grid {p} side {side + 1}")
-    return n_recs
+    return n_recs, acted
 
 
 @pytest.mark.parametrize("warm", [False, True], ids=["from_n", "warm"])
@@ -172,7 +187,7 @@ def test_strategy_rows_are_their_own_grids(ieee14_day, solver_atol, warm, condit
           "strategy_warm_start": warm, "strategy_condition": condition}
     mg, inputs = _multi(grids, outer=False, **kw)
     assert not any(mg.get_batch_unsupported_reasons())
-    n_recs = _same_rows(mg, grids, inputs, False, solver_atol, **kw)
+    n_recs, _ = _same_rows(mg, grids, inputs, False, solver_atol, **kw)
     assert n_recs > 0, "no violation on these grids: nothing compared"
     if condition is StrategyCondition.ANY_VIOLATION:
         # some contingencies violate nothing: their strategies are not run (NOT_SIMULATED)
@@ -209,20 +224,26 @@ def test_contingencies_reset_the_strategies(ieee14_day):
 
 
 @needs_outer_loops
-def test_strategy_rows_with_outer_loops(ieee14_outer_day, solver_atol):
+@pytest.mark.parametrize("warm", [False, True], ids=["from_n", "warm"])
+def test_strategy_rows_with_outer_loops(ieee14_outer_day, solver_atol, warm):
     """Outer-loop grids: the same, generator trips among the actions; each strategy's loops resumed
-    from its grid's N solve."""
+    from its grid's N solve, or (warm) from where its contingency's ended."""
     grids = [s.grid for s in ieee14_outer_day]
-    mg, inputs = _multi(grids, outer=True, strategy_warm_start=False)
+    mg, inputs = _multi(grids, outer=True, strategy_warm_start=warm)
     assert not any(mg.get_batch_unsupported_reasons())
-    _same_rows(mg, grids, inputs, True, solver_atol, strategy_warm_start=False)
+    _, acted = _same_rows(mg, grids, inputs, True, solver_atol, strategy_warm_start=warm)
+    assert acted > 0, "the loops never acted on a strategy: nothing compared"
 
 
+# own LU: cuDSS is not run-to-run reproducible on a multi-grid batch (test_multi_outer.py)
 @needs_outer_loops
-def test_warm_start_with_outer_loops_not_yet(ieee14_outer_day):
-    grids = [s.grid for s in ieee14_outer_day[:2]]
-    mg = MultiGridContingencyAnalysisGPU(grids, outer_loops=True, nb_iter=MAX_IT)
-    mg.add_contingencies_by_branch_id([[[_lines(g)[0]]] for g in grids])
-    mg.set_actions([[Action()] for _ in grids])
-    with pytest.raises(NotImplementedError, match="strategy_warm_start=False"):
-        mg.add_strategies([[(0, [0])] for _ in grids])
+@pytest.mark.parametrize("warm", [False, True], ids=["from_n", "warm"])
+def test_strategy_rows_with_distributed_slack_inner_newton(ieee14_dist_day, solver_atol, warm):
+    """NROuterDist_KLU grids: a warm strategy also resumes the units its contingency's
+    DistributedSlack parked; the last grid's reference moved (its rows up to a constant angle)."""
+    grids = [s.grid for s in ieee14_dist_day]
+    kw = {"strategy_warm_start": warm, "linear_solver": "own_lu"}
+    mg, inputs = _multi(grids, outer=True, **kw)
+    assert not any(mg.get_batch_unsupported_reasons())
+    _, acted = _same_rows(mg, grids, inputs, True, solver_atol, up_to_an_angle=True, **kw)
+    assert acted > 0, "the loops never acted on a strategy: nothing compared"
