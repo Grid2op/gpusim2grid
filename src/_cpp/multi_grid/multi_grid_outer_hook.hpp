@@ -84,7 +84,7 @@ public:
                        const int* h_grow, const double* d_gather, int stride) override;
     int sbus_block() const override { return sbus_block_; }
     int vm_reset_block() const override { return vm_reset_block_; }
-    void write_controls(int n, const int* d_slots, const ControlTargets& t, void* stream) override;
+    void write_controls(int n, const int* d_slots, const int* h_slots, const ControlTargets& t, void* stream) override;
 
 private:
     // a row of the batch: its snapshot and its row in that snapshot

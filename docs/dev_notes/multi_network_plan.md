@@ -285,7 +285,10 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   hours whose slack generator is another one (08:00, 09:00), 4 each: the two trips islanding that
   hour's own slack bus (not simulated by its own analysis, converged in the batch) and the two
   islanding the batch's reference (the reverse) -- the reference move below, nothing else.
-  `oc_controls` costs 485 ms there vs 48 ms per grid (to look at).
+  Its `oc_controls` (485 ms vs 48 ms per grid) was a timer artifact: the hook downloaded the
+  slot list, which waited for the round's Newton kernels (`residual` 486 ms lower by as much).
+  The driver now hands it its host list (`DeviceOuterHook::write_controls`' `h_slots`):
+  14 ms, `residual` 1.93 s, compute unchanged (13.1 s).
 - **Refused in v1**: the host backend, BranchControl / ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients,
   strategy resume points.
 - Pinned in `tests/python/multi_grid/test_multi_outer.py`: every row = its grid's own
