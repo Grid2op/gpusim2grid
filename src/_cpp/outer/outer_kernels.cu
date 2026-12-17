@@ -234,6 +234,38 @@ __global__ void oc_unrealistic_kernel(
         d_slack_absorbed != nullptr ? d_slack_absorbed[s] : cuda_real_type(0);
 }
 
+__global__ void oc_unrealistic_list_kernel(
+          int*             __restrict__ out_n,
+          int*             __restrict__ out_bus,
+          cuda_real_type*  __restrict__ out_vm,
+          cuda_real_type*  __restrict__ out_lim,
+    const cudaComplexType* __restrict__ d_V,
+    const unsigned char*   __restrict__ d_pin,
+    const int*             __restrict__ d_cand_bus,
+    const int*             __restrict__ d_cand_pin,
+    const int*             __restrict__ d_slots,
+    int n_list, int n_cand, int n_pin, int n_bus,
+    cuda_real_type vmin, cuda_real_type vmax)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_list) return;
+    const ptrdiff_t s = d_slots[i];
+    int n = 0;
+    for (int c = 0; c < n_cand; ++c) {
+        const int k = d_cand_pin[c];
+        if (k >= 0 && d_pin != nullptr && d_pin[s * n_pin + k]) continue;   // PV: not an unknown
+        const int bus = d_cand_bus[c];
+        const cuda_real_type vm = CudaFunHelper::my_cuCabs(d_V[s * n_bus + bus]);
+        if (!(vm < vmin || vm > vmax)) continue;
+        const ptrdiff_t o = static_cast<ptrdiff_t>(i) * n_cand + n;
+        out_bus[o] = bus;
+        out_vm[o]  = vm;
+        out_lim[o] = vm < vmin ? vmin : vmax;
+        ++n;
+    }
+    out_n[i] = n;
+}
+
 __global__ void oc_sbus_delta_kernel(
           cudaComplexType* __restrict__ d_Sbus,
     const int*             __restrict__ d_slot,

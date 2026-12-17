@@ -775,7 +775,7 @@ std::vector<outer::RowResult> MultiGridContingencySession::get_outer_results() c
     if (!solver_) throw std::runtime_error("MultiGridContingencySession: call run() first");
     std::vector<outer::RowResult> out;
     out.reserve(rows_.size());
-    for (int r = 0; r < static_cast<int>(rows_.size()); ++r) out.push_back(outer_->row_result(r));
+    for (int r = 0; r < static_cast<int>(rows_.size()); ++r) out.push_back(outer_->full_row_result(r));
     return out;
 }
 

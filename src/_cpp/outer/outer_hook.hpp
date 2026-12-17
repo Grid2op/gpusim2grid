@@ -51,6 +51,7 @@ struct Layout {
     // magnitude is a Newton unknown and whose nominal voltage is at least the
     // check's threshold. A switchable bus is a candidate only while PQ in its slot.
     std::vector<int> realistic_bus;
+    std::vector<double> realistic_vn_kv;   // [realistic_bus] its nominal voltage, kV
     double min_realistic_v = 0.5;
     double max_realistic_v = 2.;
     // Around a distributed-slack Newton (NROuterDist_*): the buses with an entry in the
@@ -160,9 +161,23 @@ struct RowOverrides {
 };
 
 // Mirrors lightsim2grid's OuterRowResult (BaseBatchSweep.hpp).
+// One bus the unrealistic-voltage check rejected a row on (lightsim2grid's
+// UnrealisticVoltage, OuterLoopDriver.hpp): its SOLVER bus id (gpusim2grid's BUS
+// records' numbering; lightsim2grid's is the grid's), its magnitude and the bound of
+// the realistic band it crossed, both in pu (and the bus' nominal voltage, kV).
+struct UnrealisticVoltage {
+    int    bus_id   = -1;
+    double vm_pu    = 0.;
+    double limit_pu = 0.;
+    double vn_kv    = 0.;   // its nominal voltage (kV): what the BUS violation reports in
+};
+
 struct RowResult {
     int  status = -1;            // OuterLoopStatus: 0 STABLE, 1 UNSTABLE, 2 FAILED; -1 never ran
     bool unrealistic = false;
+    // the buses that state was rejected on, in solver bus order (empty unless unrealistic):
+    // filled by the driver from the rejected slot, see OuterHook::full_row_result
+    std::vector<UnrealisticVoltage> unrealistic_voltages;
     std::string failed_loop;     // the loop's name when status == FAILED
     int  nb_outer_iterations = 0;
     int  nb_nr_iterations = 0;   // Newton steps summed over every inner solve (lightsim2grid's batch)
@@ -240,6 +255,23 @@ public:
                            const SlotData* data, int& row_status) = 0;
     virtual const RowResult& row_result(int row) const = 0;
     virtual int n_rows() const = 0;
+    // row_result plus what the driver recorded of the row (unrealistic_voltages): what
+    // get_outer_results() hands over.
+    RowResult full_row_result(int row) const {
+        RowResult r = row_result(row);
+        if (row >= 0 && static_cast<size_t>(row) < unrealistic_voltages_.size())
+            r.unrealistic_voltages = unrealistic_voltages_[static_cast<size_t>(row)];
+        return r;
+    }
+    // Written by the driver: cleared for a new run of n_rows rows, then, for each row
+    // rejected as unrealistic, the buses it was rejected on (read off its slot as it leaves).
+    void clear_unrealistic_voltages(int n_rows) {
+        unrealistic_voltages_.assign(static_cast<size_t>(n_rows > 0 ? n_rows : 0), {});
+    }
+    void set_unrealistic_voltages(int row, std::vector<UnrealisticVoltage> v) {
+        if (row >= 0 && static_cast<size_t>(row) < unrealistic_voltages_.size())
+            unrealistic_voltages_[static_cast<size_t>(row)] = std::move(v);
+    }
     // The rows' own active targets, MW, row-major (NaN or empty: the grid's): the
     // generators', and the storage units' in the load convention -- what the
     // loops start from (DistributedSlack's units, ReactiveLimits' capability
@@ -272,6 +304,9 @@ public:
     virtual void set_diagnostics(const DiagnosticsConfig& diag) { (void)diag; }
     // The run's diagnostics (counters and times since the last take, then reset).
     virtual void take_diagnostics(std::vector<DiagnosticEntry>& out) { (void)out; }
+
+private:
+    std::vector<std::vector<UnrealisticVoltage>> unrealistic_voltages_;   // [row]
 };
 
 }  // namespace outer

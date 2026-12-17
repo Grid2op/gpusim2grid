@@ -93,6 +93,22 @@ __global__ void oc_gather_kernel(
 // Newton unknown in that slot (not a pinned switchable bus) is outside
 // [vmin, vmax], written to out[i * stride + stride - 1]; the slot's
 // slack_absorbed (0 without one) to out[i * stride + stride - 2].
+// One thread per listed slot (rows the check rejected, so few): the candidate buses
+// oc_unrealistic_kernel flags, in candidate (solver bus) order -- out_bus / out_vm / out_lim
+// [i * n_cand + k], their count in out_n[i]; out_lim the bound crossed.
+__global__ void oc_unrealistic_list_kernel(
+          int*             __restrict__ out_n,
+          int*             __restrict__ out_bus,
+          cuda_real_type*  __restrict__ out_vm,
+          cuda_real_type*  __restrict__ out_lim,
+    const cudaComplexType* __restrict__ d_V,
+    const unsigned char*   __restrict__ d_pin,        // [S * n_pin] or nullptr
+    const int*             __restrict__ d_cand_bus,   // [n_cand]
+    const int*             __restrict__ d_cand_pin,   // [n_cand] its switchable index, -1 none
+    const int*             __restrict__ d_slots,
+    int n_list, int n_cand, int n_pin, int n_bus,
+    cuda_real_type vmin, cuda_real_type vmax);
+
 __global__ void oc_unrealistic_kernel(
           cuda_real_type*  __restrict__ d_out,
     const cudaComplexType* __restrict__ d_V,

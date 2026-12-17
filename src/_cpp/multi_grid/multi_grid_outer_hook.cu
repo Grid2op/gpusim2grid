@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -229,6 +230,7 @@ void MultiGridOuterHook::_refresh_layout()
     wmap_.clear(); pinmap_.clear(); slackmap_.clear();
     d_->wmap_off.clear(); d_->pinmap_off.clear(); d_->bus_off.clear(); d_->slackmap_off.clear();
     std::vector<int> watch, real;
+    std::map<int, double> real_vn;   // union bus -> nominal voltage (kV)
     for (std::size_t p = 0; p < P; ++p) {
         outer::DeviceOuterHook* dv = dev_[p];
         const outer::Layout& L = models_[p]->layout();
@@ -245,7 +247,11 @@ void MultiGridOuterHook::_refresh_layout()
             return u[static_cast<std::size_t>(b)];
         };
         for (int b : L.watch_bus) watch.push_back(map(b));
-        for (int b : L.realistic_bus) real.push_back(map(b));
+        for (std::size_t k = 0; k < L.realistic_bus.size(); ++k) {
+            const int ub = map(L.realistic_bus[k]);
+            real.push_back(ub);
+            if (k < L.realistic_vn_kv.size()) real_vn.emplace(ub, L.realistic_vn_kv[k]);   // the first grid's
+        }
         n_watch_.push_back(static_cast<int>(L.watch_bus.size()));
         n_ctrl_.push_back(L.n_ctrl);
         n_grp_.push_back(L.n_grp);
@@ -258,6 +264,11 @@ void MultiGridOuterHook::_refresh_layout()
     auto sorted = [](std::vector<int> v) { std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end()); return v; };
     layout_.watch_bus = sorted(watch);
     layout_.realistic_bus = sorted(real);
+    layout_.realistic_vn_kv.clear();
+    for (int b : layout_.realistic_bus) {
+        const auto it = real_vn.find(b);
+        layout_.realistic_vn_kv.push_back(it != real_vn.end() ? it->second : 0.);
+    }
     layout_.min_realistic_v = models_[0]->layout().min_realistic_v;
     layout_.max_realistic_v = models_[0]->layout().max_realistic_v;
     layout_.n_ctrl = *std::max_element(n_ctrl_.begin(), n_ctrl_.end());

@@ -101,7 +101,9 @@ from ..contingency_analysis._scheduling import (
     OUTER_FAILURE_STATUSES,
     SchedulingEngineMixin,
     outer_failure_rows,
+    outer_failure_violations,
     positive_int,
+    unrealistic_voltages_by_row,
 )
 from ..contingency_analysis._scheduling import SchedulingFacadeMixin as SchedulingFacadeMixin
 from ..contingency_analysis._slack_redistribution import (
@@ -551,13 +553,12 @@ class _ScenarioSweepSolver(  # pyright: ignore[reportUnusedClass]  # used by gpu
         # 3 * the violation_capacity of the run that produced the buffers
         stride = len(etype) // max(len(counts), 1)
         status = self._s.get_row_status()
+        unreal = unrealistic_voltages_by_row(self._s, status)
         unsupported = self._s.get_batch_unsupported_reasons()
         out: list[list[LimitViolation]] = []
         for c, cnt in enumerate(counts):
             if c < len(status) and int(status[c]) in OUTER_FAILURE_STATUSES:
-                out.append([LimitViolation(ViolationElementType.GRID, -1, 0,
-                                            LimitViolationType.DIVERGENCE,
-                                            float('nan'), float('nan'))])
+                out.append(outer_failure_violations(int(status[c]), unreal.get(c, ())))
                 continue
             if cnt < 0:
                 # Pre-check (graph connectivity) dropped this scenario before

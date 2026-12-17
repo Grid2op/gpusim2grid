@@ -2192,6 +2192,59 @@ void BatchPfDriver<BatchSource>::_oc_write_controls_device(outer::DeviceOuterHoo
 }
 
 template <typename BatchSource>
+void BatchPfDriver<BatchSource>::_oc_record_unrealistic(const std::vector<RowStatus>& leave_st, int S,
+                                                        const NrIterBuffers& buf)
+{
+    std::vector<int> slots, rows;
+    for (int s = 0; s < S; ++s) {
+        const int a = h_evict()[s];
+        if (a < 0 || leave_st[static_cast<size_t>(s)] != RowStatus::Unrealistic) continue;
+        slots.push_back(s);
+        rows.push_back(_orig_row(a));
+    }
+    const outer::Layout& Lo = outer_hook_->layout();
+    const int n = static_cast<int>(slots.size());
+    const int n_cand = static_cast<int>(Lo.realistic_bus.size());
+    if (n == 0 || n_cand == 0) return;
+    // rare (rejected rows only): plain buffers, one sync
+    thrust::device_vector<int> d_slots(static_cast<size_t>(n)), d_n(static_cast<size_t>(n));
+    thrust::device_vector<int> d_bus(static_cast<size_t>(n) * n_cand);
+    thrust::device_vector<cuda_real_type> d_vm(static_cast<size_t>(n) * n_cand), d_lim(static_cast<size_t>(n) * n_cand);
+    CHK_CUDA_BPF(cudaMemcpyAsync(thrust::raw_pointer_cast(d_slots.data()), slots.data(),
+                                 static_cast<size_t>(n) * sizeof(int), cudaMemcpyHostToDevice, cs));
+    oc_unrealistic_list_kernel<<<nr_grid_size(n, BS), BS, 0, cs>>>(
+        thrust::raw_pointer_cast(d_n.data()), thrust::raw_pointer_cast(d_bus.data()),
+        thrust::raw_pointer_cast(d_vm.data()), thrust::raw_pointer_cast(d_lim.data()), buf.d_V,
+        Lo.pin_bus.empty() ? nullptr : thrust::raw_pointer_cast(d_oc_pin_.data()),
+        thrust::raw_pointer_cast(d_oc_cand_bus_.data()),
+        thrust::raw_pointer_cast(d_oc_cand_pin_.data()),
+        thrust::raw_pointer_cast(d_slots.data()),
+        n, n_cand, static_cast<int>(Lo.pin_bus.size()), base.n_bus,
+        static_cast<cuda_real_type>(Lo.min_realistic_v), static_cast<cuda_real_type>(Lo.max_realistic_v));
+    CHK_CUDA_BPF(cudaGetLastError());
+    std::vector<int> h_n(static_cast<size_t>(n)), h_bus(d_bus.size());
+    std::vector<cuda_real_type> h_vm(d_vm.size()), h_lim(d_lim.size());
+    CHK_CUDA_BPF(cudaMemcpyAsync(h_n.data(), thrust::raw_pointer_cast(d_n.data()), h_n.size() * sizeof(int), cudaMemcpyDeviceToHost, cs));
+    CHK_CUDA_BPF(cudaMemcpyAsync(h_bus.data(), thrust::raw_pointer_cast(d_bus.data()), h_bus.size() * sizeof(int), cudaMemcpyDeviceToHost, cs));
+    CHK_CUDA_BPF(cudaMemcpyAsync(h_vm.data(), thrust::raw_pointer_cast(d_vm.data()), h_vm.size() * sizeof(cuda_real_type), cudaMemcpyDeviceToHost, cs));
+    CHK_CUDA_BPF(cudaMemcpyAsync(h_lim.data(), thrust::raw_pointer_cast(d_lim.data()), h_lim.size() * sizeof(cuda_real_type), cudaMemcpyDeviceToHost, cs));
+    cs.synchronize();
+    for (int i = 0; i < n; ++i) {
+        std::vector<outer::UnrealisticVoltage> v;
+        for (int k = 0; k < h_n[static_cast<size_t>(i)]; ++k) {
+            const size_t o = static_cast<size_t>(i) * static_cast<size_t>(n_cand) + static_cast<size_t>(k);
+            const int bus = h_bus[o];
+            const auto it = std::lower_bound(Lo.realistic_bus.begin(), Lo.realistic_bus.end(), bus);
+            const size_t c = static_cast<size_t>(it - Lo.realistic_bus.begin());
+            const double vn = (it != Lo.realistic_bus.end() && *it == bus && c < Lo.realistic_vn_kv.size())
+                              ? Lo.realistic_vn_kv[c] : 0.;
+            v.push_back(outer::UnrealisticVoltage{bus, static_cast<double>(h_vm[o]), static_cast<double>(h_lim[o]), vn});
+        }
+        outer_hook_->set_unrealistic_voltages(rows[static_cast<size_t>(i)], std::move(v));
+    }
+}
+
+template<class BatchSource>
 void BatchPfDriver<BatchSource>::_oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download)
 {
     const outer::Layout& Lo = outer_hook_->layout();
@@ -3212,6 +3265,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
         if (keep_outer_adjoint_) _oa_alloc();
         hook->set_keep_adjoint(keep_outer_adjoint_);
         hook->begin(S, n_contingencies);
+        hook->clear_unrealistic_voltages(n_contingencies);
         t.t_oc_load += TimingEntry{0., ms_since(t_l0)};
     }
 
@@ -3474,6 +3528,7 @@ void BatchPfDriver<BatchSource>::_solve_continuous(BatchTimings& t)
             t.t_oc_decide += TimingEntry{0., std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_g1).count()};
         }
+        if (outer_hook_ != nullptr) _oc_record_unrealistic(leave_st, S, buf);
         for (int s = 0; s < S; ++s) {
             const int a = h_evict()[s];
             if (a < 0) continue;

@@ -1729,11 +1729,21 @@ PYBIND11_MODULE(_gpusim2grid, m)
       .value("Continuous", BatchScheduling::Continuous,
              "batch_size slots; a row leaves as soon as it converged (residual < tol), "
              "diverged or used its nb_iter budget, and its slot is refilled at once.");
+  pybind11::class_<outer::UnrealisticVoltage>(m, "UnrealisticVoltage",
+      "One bus the unrealistic-voltage check rejected a row on (lightsim2grid's UnrealisticVoltage): "
+      "bus_id its SOLVER bus (lightsim2grid's is the grid bus), vm_pu its magnitude and limit_pu "
+      "the bound of the realistic band it crossed.")
+      .def_readonly("bus_id", &outer::UnrealisticVoltage::bus_id)
+      .def_readonly("vm_pu", &outer::UnrealisticVoltage::vm_pu)
+      .def_readonly("limit_pu", &outer::UnrealisticVoltage::limit_pu)
+      .def_readonly("vn_kv", &outer::UnrealisticVoltage::vn_kv);
   pybind11::class_<outer::RowResult>(m, "OuterRowResult",
       "The outcome of one row's outer loops (lightsim2grid's OuterRowResult).")
       .def_readonly("status", &outer::RowResult::status,
                     "OuterLoopStatus: 0 STABLE, 1 UNSTABLE (max_outer_iterations), 2 FAILED; -1 never ran")
       .def_readonly("unrealistic_state", &outer::RowResult::unrealistic)
+      .def_readonly("unrealistic_voltages", &outer::RowResult::unrealistic_voltages,
+                    "The buses the row was rejected on, solver bus order (empty unless unrealistic_state).")
       .def_readonly("failed_loop", &outer::RowResult::failed_loop)
       .def_readonly("nb_outer_iterations", &outer::RowResult::nb_outer_iterations)
       .def_readonly("nb_nr_iterations", &outer::RowResult::nb_nr_iterations,
@@ -2037,7 +2047,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
             if (m == nullptr)
                 throw std::runtime_error("no outer loops on this session");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->full_row_result(r));
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
@@ -2506,7 +2516,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
             if (m == nullptr)
                 throw std::runtime_error("no outer loops on this session");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->full_row_result(r));
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
@@ -3113,7 +3123,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
                 throw std::runtime_error("ScenarioSweepSession: no outer loops (build the session "
                                          "with _make_ss_outer_session_from_lsgrid)");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->full_row_result(r));
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
