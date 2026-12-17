@@ -3,6 +3,8 @@ Change Log
 
 [0.4.1] (unreleased)
 --------------------
+- [FIXED] ``Action.apply_to`` opens one end of a branch alone again: lightsim2grid 1.3.2's ``deactivate_*_side*``
+  opens both while the grid synchronises the ends (its default), so half-open branches came out disconnected.
 - [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
 - [BREAKING] ``batch_size`` is a constructor argument and attribute of ``ContingencyAnalysisGPU``,
   ``InjectionSweepGPU`` and ``ScenarioSweepGPU`` (default 512), no longer a ``compute()`` one: options in the
