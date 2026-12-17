@@ -54,6 +54,9 @@ env:
   PYTHON_VERSION: "3.12"
   # Keep in sync with pyproject.toml's lightsim2grid requirement.
   LS2G_MIN: "1.3.1"
+  # The first lightsim2grid the bridge does not compile against (1.4.0 removed its slack API
+  # and the outer-loop resume point it reads): latest = the newest release below it.
+  LS2G_BELOW: "1.4"
   # The optional bridge features (`have_ls2g_*`) that need a lightsim2grid NEWER than
   # LS2G_MIN: the ls2g=min leg does not require them (their tests skip there). Space
   # separated. Drop a flag once LS2G_MIN is raised to a release that has it -- that leg
@@ -123,7 +126,7 @@ jobs:
           if [ "${{ matrix.ls2g }}" = min ]; then
             LS2G_REQ="lightsim2grid==$LS2G_MIN"
           else
-            LS2G_REQ="lightsim2grid>=$LS2G_MIN"
+            LS2G_REQ="lightsim2grid>=$LS2G_MIN,<$LS2G_BELOW"
           fi
           python3 -m pip install -q uv
           # uv's own Python ships its headers; --seed puts pip in the environment.
@@ -296,6 +299,6 @@ jobs:
           if [ "${{ matrix.ls2g }}" = min ]; then
             export G2G_LS2G_REQ="lightsim2grid==$LS2G_MIN"
           else
-            export G2G_LS2G_REQ="lightsim2grid>=$LS2G_MIN"
+            export G2G_LS2G_REQ="lightsim2grid>=$LS2G_MIN,<$LS2G_BELOW"
           fi
           modal run ci/modal/gpu_tests.py --tests "$TESTS"

@@ -23,7 +23,7 @@ module re-imported inside the container sees the same values):
     G2G_PRECISION  fp64 | fp32, checked against the wheel (default fp64)
     G2G_GPU        Modal GPU type                      (default T4)
     G2G_LS2G_REQ   lightsim2grid requirement, the one the wheel was built
-                   against                             (default lightsim2grid>=1.3.1;
+                   against                             (default lightsim2grid>=1.3.1,<1.4;
                    CI's pinned leg: lightsim2grid==1.3.1)
 """
 
@@ -38,7 +38,7 @@ import modal
 CUDA = os.environ.get("G2G_CUDA", "13")
 PRECISION = os.environ.get("G2G_PRECISION", "fp64")
 GPU = os.environ.get("G2G_GPU", "T4")
-LS2G_REQ = os.environ.get("G2G_LS2G_REQ", "lightsim2grid>=1.3.1")
+LS2G_REQ = os.environ.get("G2G_LS2G_REQ", "lightsim2grid>=1.3.1,<1.4")
 CUDA_MAJOR = CUDA.split(".")[0]
 # Must match the Python the wheels were built with (PYTHON_VERSION in build.yml).
 PY = "3.12"
