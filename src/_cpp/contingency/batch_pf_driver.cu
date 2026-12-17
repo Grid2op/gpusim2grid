@@ -2158,7 +2158,7 @@ void BatchPfDriver<BatchSource>::_oc_write_controls_device(outer::DeviceOuterHoo
         t.sc_b_new = device_model_f64(thrust::raw_pointer_cast(d_sc_in_b_.data()));
         t.sc_ctl = thrust::raw_pointer_cast(d_sc_in_ctl_.data());
     }
-    dev->write_controls(n, thrust::raw_pointer_cast(d_sl.data()), t, static_cast<cudaStream_t>(cs));
+    dev->write_controls(n, thrust::raw_pointer_cast(d_sl.data()), slots.data(), t, static_cast<cudaStream_t>(cs));
     // BranchControl: the transformers' taps and controls into each slot's Ybus (a fresh load first
     // resets them to the grid's taps), then ShuntControl's
     if (nbcs > 0)

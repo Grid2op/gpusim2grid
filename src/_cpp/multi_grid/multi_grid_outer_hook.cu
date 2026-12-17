@@ -15,6 +15,8 @@
 #include <cuda_runtime.h>
 #include <thrust/device_vector.h>
 
+#include "../cuda_utils.h"   // upload_h2d_grow
+
 namespace multi_grid {
 
 namespace {
@@ -549,7 +551,7 @@ void MultiGridOuterHook::move_slots(int n, const int*, const int*, const int* h_
     for (int i = 0; i < n; ++i) slot_snap_[static_cast<std::size_t>(h_to[i])] = moved[static_cast<std::size_t>(i)];
 }
 
-void MultiGridOuterHook::write_controls(int n, const int* d_slots, const ControlTargets& t, void* stream)
+void MultiGridOuterHook::write_controls(int n, const int*, const int* h, const ControlTargets& t, void* stream)
 {
     if (t.sc_set != nullptr || t.bc_out != nullptr)
         refuse("write_controls: ShuntControl / BranchControl are not supported yet");
@@ -558,10 +560,11 @@ void MultiGridOuterHook::write_controls(int n, const int* d_slots, const Control
     const std::size_t P = models_.size();
     stream_ = stream;
     auto cs = static_cast<cudaStream_t>(stream);
-    const std::vector<int> h = download_slots(n, d_slots);
+    // the driver's host list: no download, nothing here waits for the stream (the round's Newton
+    // kernels are still running when the controls are written)
     std::vector<std::vector<int>> idx(P), sl(P);
     for (int i = 0; i < n; ++i) {
-        const int s = h[static_cast<std::size_t>(i)];
+        const int s = h[i];
         const int p = slot_snap_.at(static_cast<std::size_t>(s));
         if (p < 0) refuse("write_controls: a slot holds no row");
         idx[static_cast<std::size_t>(p)].push_back(i);
@@ -574,7 +577,9 @@ void MultiGridOuterHook::write_controls(int n, const int* d_slots, const Control
         all.insert(all.end(), idx[p].begin(), idx[p].end());
         all.insert(all.end(), sl[p].begin(), sl[p].end());
     }
-    upload(d_->ints, all);
+    // stream-ordered (a pageable copy, staged before it returns): the previous call's kernels read
+    // d_->ints before this copy lands
+    upload_h2d_grow(d_->ints, all.data(), all.size(), cs);
     const std::size_t nb = static_cast<std::size_t>(std::max(n, 1)) * static_cast<std::size_t>(std::max(sbus_block_, 1));
     const std::size_t nv = static_cast<std::size_t>(std::max(n, 1)) * static_cast<std::size_t>(std::max(vm_reset_block_, 1));
     grow(d_->ds_slot, nb); grow(d_->ds_bus, nb); grow(d_->ds_p, nb); grow(d_->ds_q, nb);
@@ -597,7 +602,7 @@ void MultiGridOuterHook::write_controls(int n, const int* d_slots, const Control
         tp.slack_w = t.slack_w != nullptr ? raw(d_->slack_w) : nullptr;
         tp.ds_slot = raw(d_->ds_slot); tp.ds_bus = raw(d_->ds_bus); tp.ds_p = raw(d_->ds_p); tp.ds_q = raw(d_->ds_q);
         tp.vr_slot = raw(d_->vr_slot); tp.vr_bus = raw(d_->vr_bus); tp.vr_vm = raw(d_->vr_vm);
-        dev_[p]->write_controls(n_p, d_sl, tp, stream);
+        dev_[p]->write_controls(n_p, d_sl, sl[p].data(), tp, stream);
         const Widths wp{n_pin_[p], n_ctrl_[p], n_grp_[p], n_hvdc_[p], sbus_blk_[p], vr_blk_[p], n_slack_[p]};
         const CtlIn in{tp.pin, tp.held_q, tp.plan_held, tp.v_set, tp.hvdc, tp.slack_w, tp.ds_slot, tp.ds_bus, tp.ds_p, tp.ds_q,
                        tp.vr_slot, tp.vr_bus, tp.vr_vm};
