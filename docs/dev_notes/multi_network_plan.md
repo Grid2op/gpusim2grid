@@ -280,7 +280,12 @@ participants of `NROuterDist_*`). Same requirements as today, by design: `schedu
   with another slack generator, moved), cuDSS and own LU. A grid's participants are some of the
   driver's (a participant bus it lacks has no P row there): its weights go over the driver's
   table, 0 on the others (`snap_slack_w_`). PtFige day, 200 contingencies per hour, own LU: every
-  row its grid's (statuses, Newton / outer iterations; V 2e-12), 1.6 s end to end vs 2.1 s.
+  row its grid's (statuses, Newton / outer iterations; V 2e-12), 1.6 s end to end vs 2.1 s. Full
+  N-1 (252,786 rows): 13.9 s end to end vs 17.4 s, every row its grid's but 8, all in the two
+  hours whose slack generator is another one (08:00, 09:00), 4 each: the two trips islanding that
+  hour's own slack bus (not simulated by its own analysis, converged in the batch) and the two
+  islanding the batch's reference (the reverse) -- the reference move below, nothing else.
+  `oc_controls` costs 485 ms there vs 48 ms per grid (to look at).
 - **Refused in v1**: the host backend, BranchControl / ShuntControl, grids with different unrealistic-voltage bands (other OLF parameters), gradients,
   strategy resume points.
 - Pinned in `tests/python/multi_grid/test_multi_outer.py`: every row = its grid's own
