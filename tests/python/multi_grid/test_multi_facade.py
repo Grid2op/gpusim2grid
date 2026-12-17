@@ -229,12 +229,12 @@ def test_contingencies_by_name(ieee14_day):
     assert mg.n_contingencies == 4
     n_lines = len(lines)
     # grid 1 lacks lines[0] (renamed) and only it has ONLY_IN_GRID_1 (its line 0)
-    assert mg.get_contingencies(0) == [[0], [2, n_lines], [n_lines + 1], []]
-    assert mg.get_contingencies(1) == [[], [2, n_lines], [n_lines + 1], [0]]
+    assert [c[0] for c in mg.get_contingencies(0)] == [[0], [2, n_lines], [n_lines + 1], []]
+    assert [c[0] for c in mg.get_contingencies(1)] == [[], [2, n_lines], [n_lines + 1], [0]]
     mg.compute()
     by_id = MultiGridContingencyAnalysisGPU(grids, keys=_rename_line(1, 0, "ONLY_IN_GRID_1"),
                                             batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
-    by_id.add_contingencies_by_branch_id([mg.get_contingencies(p) for p in range(3)])
+    by_id.add_contingencies_by_branch_id([[c[0] for c in mg.get_contingencies(p)] for p in range(3)])
     by_id.compute()
     assert_array_equal(mg.get_row_status(), by_id.get_row_status())
     assert_array_equal(mg.get_row_iterations(across=True), by_id.get_row_iterations().reshape(3, 4))
@@ -258,7 +258,7 @@ def test_add_all_n1_contingencies(ieee14_day):
     mg = MultiGridContingencyAnalysisGPU(grids, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
     mg.add_all_n1_contingencies()
     for p, g in enumerate(grids):
-        assert mg.get_contingencies(p) == n1_contingencies(g)
+        assert [c[0] for c in mg.get_contingencies(p)] == n1_contingencies(g)
     with pytest.raises(ValueError, match="add_contingencies_by_name"):
         _ = mg.n_contingencies
 

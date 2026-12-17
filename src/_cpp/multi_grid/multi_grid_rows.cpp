@@ -7,6 +7,7 @@
 #include "../gen_contingency_rows.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -82,7 +83,7 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
             throw std::invalid_argument(std::string("[multi_grid] rows: ") + what + " must have one list per row, or none");
     };
     sized(L.side1, "side1"); sized(L.side2, "side2"); sized(L.shunts, "shunts"); sized(L.loads, "loads");
-    sized(L.gens, "gens"); sized(L.triplets, "triplets");
+    sized(L.gens, "gens"); sized(L.triplets, "triplets"); sized(L.blocks, "blocks"); sized(L.reasons, "reasons");
     static const std::vector<int> none;
     const auto at = [&none](const std::vector<std::vector<int>>& v, size_t r) -> const std::vector<int>& {
         return v.empty() ? none : v[r];
@@ -94,6 +95,7 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
     out.sbus.assign(n, {});
     out.pv_to_pq.assign(n, {});
     out.reason.assign(n, std::string());
+    if (!L.reasons.empty()) out.reason = L.reasons;
     for (size_t r = 0; r < n; ++r) {
         for (const auto* ids : {&L.branches[r], &at(L.side1, r), &at(L.side2, r)})
             element_trips::check_ids(*ids, n_bra, "branch", who);
@@ -130,7 +132,7 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
     if (any_gen) {
         for (size_t r = 0; r < n; ++r) {
             const std::vector<int>& gens = L.gens[r];
-            if (gens.empty()) continue;
+            if (gens.empty() || !out.reason[r].empty()) continue;   // (a reason given: kept)
             if (outer_ledger == nullptr) {
                 out.reason[r] = "a generator trip in a multi-grid batch needs the outer loops (not supported "
                                 "without them yet)";
@@ -196,8 +198,33 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
                 throw std::out_of_range("[multi_grid] tripped branch out of range");
             br = g.branch_to_union[static_cast<size_t>(br)];
         }
-        if (!c.own_branches.empty() || !c.empty_effective.empty())
-            throw std::logic_error("[multi_grid] a row has no own branch blocks nor empty buses here");
+        if (!c.empty_effective.empty())
+            throw std::logic_error("[multi_grid] a row has no empty buses here");
+        // its own blocks: union branch and ends, the current bases of the two sides (the nominal
+        // voltage of its bus, the other end's when it is Kron-reduced), as the single-grid facade
+        if (!L.blocks.empty() && c.own_branches.empty() && !c.skip) {
+            for (const auto& [b, y11, y12, y21, y22] : L.blocks[r]) {
+                if (b < 0 || b >= n_bra) throw std::out_of_range("[multi_grid] rows: a block's branch out of range");
+                const int f = g.branch_from(b), t = g.branch_to(b);
+                RowBranchBlock ob;
+                ob.branch = g.branch_to_union[static_cast<size_t>(b)];
+                ob.from = f >= 0 ? to_union(g.solver_to_union, f, "block") : -1;
+                ob.to = t >= 0 ? to_union(g.solver_to_union, t, "block") : -1;
+                ob.y[0] = y11; ob.y[1] = y12; ob.y[2] = y21; ob.y[3] = y22;
+                const auto base = [&](int own, int other) {
+                    const int bus = own >= 0 ? own : other;
+                    return bus >= 0 ? g.sn_mva * 1e6 / (std::sqrt(3.0) * g.bus_vn_kv(bus) * 1e3) : 0.;
+                };
+                ob.base_or_A = base(f, t);
+                ob.base_ex_A = base(t, f);
+                c.own_branches.push_back(ob);
+            }
+            std::sort(c.own_branches.begin(), c.own_branches.end(),
+                      [](const RowBranchBlock& a, const RowBranchBlock& b) { return a.branch < b.branch; });
+            for (size_t k = 1; k < c.own_branches.size(); ++k)
+                if (c.own_branches[k].branch == c.own_branches[k - 1].branch)
+                    throw std::invalid_argument("[multi_grid] rows: a branch twice in a row's blocks");
+        }
         // one entry per union bus, sorted (the device adds them without atomics)
         std::map<int, std::complex<double>> merged;
         for (const auto& [b, ds] : out.sbus[r])

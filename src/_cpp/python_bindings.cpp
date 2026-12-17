@@ -3703,7 +3703,11 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readwrite("shunts", &multi_grid::SnapshotRowLists::shunts)
         .def_readwrite("loads", &multi_grid::SnapshotRowLists::loads)
         .def_readwrite("gens", &multi_grid::SnapshotRowLists::gens)
-        .def_readwrite("triplets", &multi_grid::SnapshotRowLists::triplets);
+        .def_readwrite("triplets", &multi_grid::SnapshotRowLists::triplets)
+        .def_readwrite("blocks", &multi_grid::SnapshotRowLists::blocks,
+                       "per row, (own branch id, y11, y12, y21, y22) of the branches whose admittance it changes")
+        .def_readwrite("reasons", &multi_grid::SnapshotRowLists::reasons,
+                       "per row, why it cannot run ('' when it can): not simulated, the reason in row_reasons");
     pybind11::class_<multi_grid::MultiGridContingencySession,
                      std::shared_ptr<multi_grid::MultiGridContingencySession>>(
         m, "_MultiGridContingencySession",
