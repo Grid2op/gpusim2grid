@@ -2,7 +2,8 @@
 
 docs/dev_notes/multi_network_plan.md, steps 3-4: both sides solve the plain Newton (each grid
 re-solved from its outer-loop state with ``--algo``) or, ``--outer_loops``, the grids' outer loops
-on the device. The same contingencies (every closed line, ``--all_branches`` and transformer; the
+on the device (``--distributed_slack_inner_loop``: ``NROuterDist_KLU``, the slack shared inside each
+inner Newton). The same contingencies (every closed line, ``--all_branches`` and transformer; the
 first ``--n_contingencies`` of each grid), the same settings on both sides; the rows are checked
 against each other (statuses, iterations, V on every grid's own buses).
 
@@ -31,9 +32,10 @@ def _closed(grid: LSGrid, all_branches: bool) -> list[list[int]]:
     return [[c] for c in out]
 
 
-def _grid(path: str, params: Any, nb_iter: int, tol_mva: float, algo: str | None) -> LSGrid:
-    """The grid solved with its outer loops, then (``algo``) re-solved by that algorithm."""
-    grid, v0 = load(path, params)
+def _grid(path: str, params: Any, nb_iter: int, tol_mva: float, algo: str | None,
+          outer_algo: str = "NROuter_KLU") -> LSGrid:
+    """The grid solved with its outer loops ``outer_algo``, then (``algo``) re-solved by that algorithm."""
+    grid, v0 = load(path, params, outer_algo)
     if grid.ac_pf(v0, nb_iter, tol_mva).size == 0:
         raise RuntimeError(f"{path}: the outer 'n' solve did not converge")
     if algo is None:
@@ -101,8 +103,9 @@ def main(args: argparse.Namespace) -> None:
     params, nb_iter, tol_mva, _ = convergence(args.conv)
     t0 = time.perf_counter()
     algo = None if args.outer_loops else args.algo
-    grids = [_grid(p, params, nb_iter, tol_mva, algo) for p in args.snapshots]
-    how = algo or "outer loops"
+    outer_algo = "NROuterDist_KLU" if args.distributed_slack_inner_loop else "NROuter_KLU"
+    grids = [_grid(p, params, nb_iter, tol_mva, algo, outer_algo) for p in args.snapshots]
+    how = algo or f"outer loops, {outer_algo}"
     print(f"{len(grids)} grids loaded and solved ({how}) in {time.perf_counter() - t0:.1f} s")
     sn = grids[0].get_sn_mva()
     tol = tol_mva / sn
@@ -174,6 +177,8 @@ if __name__ == "__main__":
     ap.add_argument("--all_branches", action="store_true", help="transformers too, not only lines")
     ap.add_argument("--outer_loops", action="store_true",
                     help="the grids' outer loops on the device on both sides (--algo ignored)")
+    ap.add_argument("--distributed_slack_inner_loop", action="store_true",
+                    help="with --outer_loops: NROuterDist_KLU, the slack shared inside each inner Newton")
     ap.add_argument("--n_contingencies", type=int, default=None,
                     help="the first n contingencies of each grid (default: all)")
     ap.add_argument("--skip_per_grid", action="store_true",

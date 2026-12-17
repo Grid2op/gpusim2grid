@@ -6,6 +6,7 @@ import pytest
 
 from tests.python.helpers.multi_grid import (
     Snapshot,
+    ieee14_dist_series,
     ieee14_outer_series,
     ieee14_series,
     ieee14_standby_svc_series,
@@ -46,3 +47,10 @@ def ieee14_standby_day() -> list[Snapshot]:
     """A standby SVC held by its outer loops, its thresholds varying over the day."""
     pytest.importorskip("pypowsybl")
     return ieee14_standby_svc_series()
+
+
+@pytest.fixture(scope="session")
+def ieee14_dist_day() -> list[Snapshot]:
+    """Distributed-slack grids (NROuterDist_KLU) whose participants and capped units differ."""
+    pytest.importorskip("pandapower")
+    return ieee14_dist_series()

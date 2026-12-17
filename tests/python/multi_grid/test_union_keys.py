@@ -96,3 +96,22 @@ def test_a_duplicate_key_is_refused(ieee14_day):
 
     with pytest.raises(ValueError, match="key"):
         GridUnion.build([grid], keys=same_key_everywhere)
+
+
+def test_grids_without_names_are_keyed_by_ids():
+    """A pandapower grid carries no substation or branch names: its keys are its ids."""
+    pytest.importorskip("pandapower")
+    from tests.python.helpers.outer_device import MAX_IT, TOL_MVA
+    from tests.python.helpers.outer_model_cpu import _case14
+
+    grid = _case14()
+    keys = grid_keys(grid)
+    n_sub = grid.get_n_sub()
+    assert keys.buses == tuple((str(b % n_sub), b // n_sub) for b in range(grid.total_bus()))
+    assert keys.lines == tuple(str(i) for i in range(len(grid.get_lines())))
+    assert keys.trafos == tuple(str(i) for i in range(len(grid.get_trafos())))
+    other = _case14(line_off=3)
+    for g in (grid, other):
+        assert g.ac_pf(np.full(g.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
+    union = GridUnion.build([grid, other])
+    assert union.n_bus == len(_solver_bus_keys(grid))   # the same buses, the line out changes none

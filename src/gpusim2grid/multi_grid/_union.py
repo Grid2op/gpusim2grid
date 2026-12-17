@@ -45,16 +45,21 @@ def grid_keys(grid: LSGrid) -> GridKeys:
     """The default keys: a bus by (substation, local index), a branch by name.
 
     lightsim2grid numbers grid bus ``b`` as substation ``b % n_sub``, local bus ``b // n_sub``
-    (``init_from_pypowsybl``: the substations are the voltage levels).
+    (``init_from_pypowsybl``: the substations are the voltage levels). A grid without names
+    (``init_from_pandapower``) is keyed by ids: its substation and branch indices.
     """
     n_sub = grid.get_n_sub()
-    subs = grid.get_substation_names()
-    buses = tuple((str(subs[b % n_sub]), b // n_sub) for b in range(grid.total_bus()))
-    return GridKeys(
-        buses=buses,
-        lines=tuple(str(n) for n in grid.get_line_names()),
-        trafos=tuple(str(n) for n in grid.get_trafo_names()),
-    )
+    subs = [str(s) for s in grid.get_substation_names()]
+    if len(subs) != n_sub:
+        subs = [str(s) for s in range(n_sub)]
+    buses = tuple((subs[b % n_sub], b // n_sub) for b in range(grid.total_bus()))
+    lines = [str(n) for n in grid.get_line_names()]
+    trafos = [str(n) for n in grid.get_trafo_names()]
+    if len(lines) != len(grid.get_lines()):
+        lines = [str(i) for i in range(len(grid.get_lines()))]
+    if len(trafos) != len(grid.get_trafos()):
+        trafos = [str(i) for i in range(len(grid.get_trafos()))]
+    return GridKeys(buses=buses, lines=tuple(lines), trafos=tuple(trafos))
 
 
 def _first_seen_union(
