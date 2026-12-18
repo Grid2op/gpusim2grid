@@ -1,6 +1,7 @@
 # Multi-network security analysis: P grids, one pattern, one batch
 
-Status: **plan, nothing implemented** (branch `feat/multi-network`, 2026-12-16).
+Status: **implemented** (branch `feat/multi-network`, plan 2026-12-16): steps 0-6 done,
+`MultiGridContingencyAnalysisGPU`; what it does not take yet is § 4, the measurements § 7.
 
 ## 1. Goal
 
@@ -343,6 +344,7 @@ contingencies by name and the limit violations the night after; `NROuterDist_*` 
 | `calibrate_tail_cudss` | refused (`NotImplementedError`) | measure on one grid's `ContingencyAnalysisGPU` (the union system is that size) |
 | rows taking out static generators, storage units, SVCs, HVDC lines | `element_rows` (ValueError) | their `MoreTrips` per snapshot, as the loads / generators (2026-12-17: branches at one or both ends, shunts, loads, generators are rows of the session, `set_rows`) |
 | a generator trip or move without the outer loops | the row (NOT_SIMULATED, `row_reasons`) | the buses it releases reserved per grid on the union ledger (`add_switchable_vm_buses` on each grid's, merged) and per-row slack weights per snapshot |
+| one batch keeps every row's V on the device (rows x union buses x 16 B): a full day's N-1 at P = 96 (~1 M rows of a 7k-bus grid, ~120 GB) does not fit | the session's `d_V_results` | run the day in parts (a few hours per batch), or keep only the rows asked (V per row streamed out, as `get_max_loading` already reduces on the device) |
 | reruns with the outer loops build a new driver (one ANALYSIS per `compute()`; without them, same settings and rows reuse it) | the session | as `ContingencyAnalysisSession`, which goes cold there too: the outer hook's repeated runs on one driver, tested |
 
 **Accepted, worth knowing**
@@ -441,3 +443,24 @@ Newton and outer iterations on every row; V within 2.6e-12 pu).
 | full N-1, 252 786 rows: build / compute / total | 2.9 s / 12.6 s / 15.5 s | 0.8 s + 0.25 s rows / 11.8 s / 12.8 s |
 | 2000 rows per hour, 48 000 rows: build / compute / total | 0.8 s / 3.9 s / 4.7 s | 0.8 s + 0.05 s rows / 2.5 s / 3.4 s |
 | the same 48 000 rows on cuDSS: compute | 21.9 s | 15.0 s |
+
+**P = 96, every 15 minutes (2026-12-18, GPU 0, same settings, outer loops; `claude_data/multi_grid/bench96.sh`):**
+2000 rows per snapshot, 192 000 rows. The 96 grids take 580 s to load and solve on the CPU (not counted).
+
+| 96 snapshots, 2000 rows each | one analysis per grid | one multi-grid batch |
+|---|---|---|
+| own LU: build / compute / total | 3.1 s / 15.6 s / 18.7 s | 3.6 s + 0.4 s rows / 13.3 s / 17.3 s |
+| own LU: rounds (tail) | 1407 (1311) | 296 (13) |
+| cuDSS: compute | 84.6 s | 62.2 s |
+
+- own LU: every row identical to its grid's own analysis (status, Newton and outer iterations;
+  V within 2.4e-12 pu, every 50th row). cuDSS: same statuses, 278 rows with another Newton
+  iteration count and V within 2.8e-5 pu -- consistent with cuDSS' run-to-run differences (§ 4),
+  not checked further.
+- The gain is smaller than at P = 24 (own LU total 1.08x here, 1.4x there): the build grows with
+  P (keys and union numbering 1.1 s, grid inputs and ledger merge 1.2 s: host work per grid,
+  serial), and the compute gains 1.17x where it gained 1.56x at P = 24 (69.5 vs 52.7 us per row
+  in the batch). Not attributed yet.
+- The union stays the size of one grid (7445 buses, dim_J 15 013, vs 7443 / 15 007 at P = 24).
+- **The full N-1 of the 96 snapshots does not fit in one batch**: ~1.01 M rows, and the device
+  keeps every row's V (rows x union buses x 16 B, ~120 GB on a 96 GB GPU). See § 4.

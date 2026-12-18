@@ -32,6 +32,10 @@ In order of maturity:
    injection profile is solved together with row `i`'s own set of tripped
    branches, independently of every other row. Mirrors lightsim2grid's own
    `ScenarioSweep`.
+5. **Several snapshots in one batch** (`MultiGridContingencyAnalysisGPU`) — the
+   contingency analyses of P solved grids, e.g. a day's snapshots of one network, in
+   one GPU batch on the union of their Jacobian patterns; every row is its own grid's
+   `ContingencyAnalysisGPU` row. Example: `examples/multi_grid_day.py`.
 
 The three batch workloads run in one of two schedules: **chunked** (every row of a
 chunk runs the same number of iterations) or **continuous** (`scheduling="continuous"`:
@@ -307,7 +311,8 @@ Directions we plan to pursue — **any help or ideas are very welcome**:
   plain contingency-analysis path.
 - **Best action selector** — given one or several grid snapshots and a list of
   candidate actions, find the best action(s) to apply, by evaluating the candidates in
-  batch on the GPU.
+  batch on the GPU. The evaluation is there (strategies on `ContingencyAnalysisGPU` and
+  `MultiGridContingencyAnalysisGPU`, ranked by `get_max_loading`); the selection is not.
 - **Performance** — a single kernel assembling the Jacobian and the mismatch straight
   into the batched LU's own layout, and the LU itself (factor and solve fused).
 - Deeper `lightsim2grid` integration and a simpler, more ergonomic public API.

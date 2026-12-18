@@ -83,8 +83,11 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
 
     Remedial actions: :meth:`set_actions` and :meth:`add_strategies`, one list per grid; grid
     ``p``'s rows are its contingencies, then its strategies (``strategy_condition``,
-    ``strategy_warm_start``). Not yet: bus moves (a NOT_SIMULATED row,
-    :meth:`get_batch_unsupported_reasons`).
+    ``strategy_warm_start``), as :class:`~gpusim2grid.ContingencyAnalysisGPU`'s: elements opened,
+    transformer values, elements moved to another bus of their substation (a grid loaded with room
+    for it: ``init_from_pypowsybl(..., n_busbar_per_sub=2)``).
+    A row the batch cannot solve is NOT_SIMULATED, with its reason in
+    :meth:`get_batch_unsupported_reasons`.
 
     The schedule is the continuous one, with ``handle_disconnected_grid`` (an island is masked,
     its V NaN): what the batch is tested with. Known limitations: § 4 of
