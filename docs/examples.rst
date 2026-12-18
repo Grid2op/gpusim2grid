@@ -115,3 +115,14 @@ contingency by the highest loading they leave.
 
 .. literalinclude:: ../examples/contingency_x_actions.py
    :language: python
+
+The N-1 of a day of snapshots in one batch
+------------------------------------------
+
+A day of IEEE 14 snapshots (a load profile, one hour with a line out), each solved by
+lightsim2grid; ``MultiGridContingencyAnalysisGPU`` runs every snapshot's N-1 in one batch, on the
+union of their Jacobian patterns, and the script checks each snapshot's rows against its own
+``ContingencyAnalysisGPU``. Needs pypowsybl.
+
+.. literalinclude:: ../examples/multi_grid_day.py
+   :language: python
