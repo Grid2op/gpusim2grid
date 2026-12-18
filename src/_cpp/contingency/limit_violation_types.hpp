@@ -120,7 +120,18 @@ enum class LimitViolationType  : int {
     // deadband (BUS, kV).
     TRANSFORMER_VOLTAGE_DEADBAND = 19,
     // A bus that shunt sections regulate off its target (BUS, kV).
-    SHUNT_VOLTAGE_CONTROL = 20
+    SHUNT_VOLTAGE_CONTROL = 20,
+    // The batch cannot solve what the row takes out (GRID; written by the Python layer).
+    BATCH_UNSUPPORTED = 21,
+    // The outer loops rejected the converged state on its voltages (lightsim2grid 1.3.2,
+    // OpenLoadFlow's UNREALISTIC_STATE): one GRID entry, then one BUS entry per bus outside
+    // the realistic band (value its voltage, limit the bound crossed, kV). Written by the
+    // Python layer from the outer results.
+    UNREALISTIC_STATE = 22,
+    // An outer loop declared the solve failed (GRID; the Python layer).
+    OUTER_LOOP_FAILED = 23,
+    // The linear solver failed (GRID; lightsim2grid's, mirrored, never written here).
+    SOLVER_FAILED = 24
 };
 
 // What KIND of statement a violation is -- a pure function of its type, so the

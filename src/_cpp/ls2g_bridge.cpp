@@ -65,6 +65,8 @@ CplxVect concat_cplx(Eigen::Ref<const ls2g::CplxVect> a,
     return out;
 }
 
+}  // namespace
+
 // Resolve the (scaling_max_voltage_change, max_dVa, max_dVm) triple to hand to
 // AcPfNrState. By default (all three *_override args at their sentinel: -1
 // for the tri-state bool, negative for the doubles) this mirrors whatever the
@@ -94,6 +96,8 @@ std::tuple<bool, double, double> resolve_scaling_policy(
     return {scaling, max_dVa, max_dVm};
 }
 
+namespace {
+
 // Concatenate two branch bus-id vectors (global ids), relabeling each to the
 // AC-solver bus numbering used by Ybus_solver. The relabel map is global→solver
 // (id_me_to_ac_solver); isolated buses map to a negative id. When the grid has
@@ -119,13 +123,7 @@ Eigen::VectorXi concat_busids_to_solver(
     return out;
 }
 
-// Pull the eight set_branch_data() arguments off the grid (lines then trafos).
-struct BranchData {
-    Eigen::VectorXi branch_from, branch_to;
-    CplxVect        yff_eff, yft_eff, ytf_eff, ytt_eff;
-    RealVect        bus_vn_kv;
-    double          sn_mva;
-};
+}  // namespace
 
 BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver)
 {
@@ -168,19 +166,15 @@ BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver)
     return bd;
 }
 
+namespace {
+
 // Convert an ls2g IntVect (Eigen) to a std::vector<int>.
 std::vector<int> to_int_vector(const ls2g::IntVect& v)
 {
     return std::vector<int>(v.data(), v.data() + v.size());
 }
 
-// compute_limit_violations limits pulled off the grid (lines-then-trafos for
-// branch limits; solver bus numbering for bus limits), for
-// ContingencyAnalysisSession::set_limits().
-struct LimitData {
-    RealVect bus_vmin_kv, bus_vmax_kv;    // solver numbering, size n_bus_solver
-    RealVect limit_a1_ka, limit_a2_ka;    // lines-then-trafos, size n_branches
-};
+}  // namespace
 
 // n_bus_solver is passed in (rather than re-derived from get_Ybus_solver(),
 // which is non-const and returns a full copy) since every caller already has
@@ -252,6 +246,8 @@ LimitData extract_limits(const ls2g::LSGrid& grid, int n_bus_solver)
     }
     return ld;
 }
+
+namespace {
 
 // Pick the ledger a session is built on, honouring use_distributed_slack.
 //

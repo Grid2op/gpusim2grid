@@ -50,12 +50,12 @@ def get_parser() -> argparse.ArgumentParser:
 
 def bench(grid: LSGrid, contingencies: Sequence[Sequence[int]], batch_size: int, repeat: int,
           **kwargs: Any) -> dict[str, Any]:
-    ca = ContingencyAnalysisGPU(grid, **kwargs)
+    ca = ContingencyAnalysisGPU(grid, **kwargs, batch_size=batch_size)
     ca.add_contingencies_by_branch_id(contingencies)
     best: float | None = None
     for _ in range(repeat):
         t0 = time.perf_counter()
-        ca.compute(batch_size=batch_size)
+        ca.compute()
         wall = 1e3 * (time.perf_counter() - t0)
         best = wall if best is None else min(best, wall)
     t = ca.timings

@@ -153,7 +153,8 @@ def _sweep(grid: LSGrid, n_rows: int = N_ROWS, gen_ids: Sequence[int] | IntArray
 
 
 def _V(sw: ScenarioSweepGPU, n_rows: int = N_ROWS) -> ComplexArray:
-    sw.compute(batch_size=n_rows)
+    sw.batch_size = n_rows
+    sw.compute()
     return sw.solver.V_results.to_numpy().reshape(n_rows, sw.n_bus)
 
 
@@ -304,12 +305,13 @@ def test_gen_p_check_follows_the_rows_weights(solver_atol):
     load_p, load_q, gen_p = _elements(grid)
     load_p = np.repeat(load_p[None, :], N_ROWS, axis=0) * (1. + 0.01 * np.arange(N_ROWS))[:, None]
     from gpusim2grid import ScenarioSweepGPU
-    sw = ScenarioSweepGPU(grid, nb_iter=MAX_IT, tol_base=TOL, compute_physical_violations=True)
+    sw = ScenarioSweepGPU(grid, nb_iter=MAX_IT, tol_base=TOL, compute_physical_violations=True,
+                          batch_size=N_ROWS)
     sw.physical_violation_tol_mva = 0.
     sw.set_injections_from_elements(load_p, np.repeat(load_q[None, :], N_ROWS, axis=0),
                                     np.repeat(gen_p[None, :], N_ROWS, axis=0))
     sw.set_gen_slack_weights(gen_ids, w)
-    sw.compute(batch_size=N_ROWS)
+    sw.compute()
     got = gpv._p_records(sw.get_physical_violations())
 
     ls = ScenarioSweepCPP(grid)
@@ -335,12 +337,12 @@ def test_gen_p_plan_follows_weights_set_while_the_checks_are_off(solver_atol):
     grid, v0 = _feeder_colocated()
     ref = _colocated_reference(grid, v0)
     n_rows = COLOCATED_W.shape[0]
-    sw = _sweep(grid, n_rows=n_rows, compute_physical_violations=True)   # the grid's plan
+    sw = _sweep(grid, n_rows=n_rows, compute_physical_violations=True, batch_size=n_rows)   # the grid's plan
     sw.physical_violation_tol_mva = 0.
     sw.compute_physical_violations = False
     sw.set_gen_slack_weights([2], COLOCATED_W)
     sw.compute_physical_violations = True
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     got = gpv._p_records(sw.get_physical_violations())
     gpv._assert_same(ref, got, gpv._mw_atol(grid, solver_atol))
 
@@ -355,12 +357,12 @@ def test_gen_p_check_follows_weights_changed_between_runs(solver_atol):
     grid, v0 = _feeder_colocated()
     n_rows = COLOCATED_W.shape[0]
     first_w = COLOCATED_W[::-1].copy()
-    sw = _sweep(grid, n_rows=n_rows, compute_physical_violations=True)
+    sw = _sweep(grid, n_rows=n_rows, compute_physical_violations=True, batch_size=n_rows)
     sw.physical_violation_tol_mva = 0.
     atol = gpv._mw_atol(grid, solver_atol)
     for w in (first_w, COLOCATED_W):
         sw.set_gen_slack_weights([2], w)
-        sw.compute(batch_size=n_rows)
+        sw.compute()
         gpv._assert_same(_colocated_reference(grid, v0, weights=w),
                          gpv._p_records(sw.get_physical_violations()), atol)
     assert sw._inner._s.driver_build_counter == 1   # the second run reused the driver
@@ -376,7 +378,7 @@ def test_refused_weights_leave_the_previous_ones(monkeypatch, solver_atol):
     grid, v0 = _feeder_colocated()
     ref = _colocated_reference(grid, v0)
     n_rows = COLOCATED_W.shape[0]
-    sw = _sweep(grid, n_rows=n_rows, compute_physical_violations=True)
+    sw = _sweep(grid, n_rows=n_rows, compute_physical_violations=True, batch_size=n_rows)
     sw.physical_violation_tol_mva = 0.
     sw.set_gen_slack_weights([2], COLOCATED_W)
 
@@ -388,7 +390,7 @@ def test_refused_weights_leave_the_previous_ones(monkeypatch, solver_atol):
         m.setattr(_cpp, "_extract_gen_p_plan_from_lsgrid", refuse)
         with pytest.raises(RuntimeError, match="PR #303"):
             sw.set_gen_slack_weights([2], np.full((n_rows, 1), 7.))
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     gpv._assert_same(ref, gpv._p_records(sw.get_physical_violations()), gpv._mw_atol(grid, solver_atol))
 
 
@@ -402,10 +404,10 @@ def test_gen_p_check_ignores_a_weight_the_solve_ignores():
 
     grid, _ = _feeder_colocated(max_p=(30., 30., 3.))
     w = np.array([[0.], [1e-8], [1.]])
-    sw = _sweep(grid, n_rows=3, compute_physical_violations=True)
+    sw = _sweep(grid, n_rows=3, compute_physical_violations=True, batch_size=3)
     sw.physical_violation_tol_mva = 0.
     sw.set_gen_slack_weights([2], w)
-    sw.compute(batch_size=3)
+    sw.compute()
     got = gpv._p_records(sw.get_physical_violations())
     gen2 = [[rec for rec in row if rec[1] == 2] for row in got]
     assert not gen2[0] and not gen2[1], got
@@ -420,17 +422,17 @@ def test_explicit_prepass_data_lacking_a_weighted_unit_is_refused():
     refuses it; the grid's data (set_slack_redistribution_data_from_grid) lists the unit."""
     grid, _ = _feeder_colocated()
     n_rows = COLOCATED_W.shape[0]
-    sw = _sweep(grid, n_rows=n_rows, redistribute_slack=True)
+    sw = _sweep(grid, n_rows=n_rows, redistribute_slack=True, batch_size=n_rows)
     sw.set_gen_slack_weights([2], COLOCATED_W)
     # the grid's data without the rows' units: generator 2 is not listed
     sw.set_slack_redistribution_data(_cpp._extract_slack_redistribution_data_from_lsgrid(grid, sw.n_bus))
     with pytest.raises(ValueError, match="pre-pass data does not list it"):
-        sw.compute(batch_size=n_rows)
+        sw.compute()
     sw.set_gen_slack_weights([2], COLOCATED_W)   # leaves the caller's data as it is
     with pytest.raises(ValueError, match="pre-pass data does not list it"):
-        sw.compute(batch_size=n_rows)
+        sw.compute()
     sw.set_slack_redistribution_data_from_grid()
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     assert np.all(np.isfinite(sw.solver.V_results.to_numpy()))
 
 
@@ -441,15 +443,15 @@ def test_explicit_gen_p_plan_lacking_a_weighted_unit_is_refused():
     weighting a unit it lacks -- it would neither check that unit nor count it in its bus' total."""
     grid, _ = _feeder_colocated()
     n_rows = COLOCATED_W.shape[0]
-    sw = _sweep(grid, n_rows=n_rows)
+    sw = _sweep(grid, n_rows=n_rows, batch_size=n_rows)
     sw.set_gen_p_capability(_cpp._extract_gen_p_plan_from_lsgrid(grid, sw.n_bus))   # without generator 2
     sw.compute_physical_violations = True   # keeps the plan it finds
     sw.set_gen_slack_weights([2], COLOCATED_W)
     with pytest.raises(ValueError, match="plan does not list it"):
-        sw.compute(batch_size=n_rows)
+        sw.compute()
     # the grid's plan lists it
     sw.set_gen_p_capability_from_grid()
-    sw.compute(batch_size=n_rows)
+    sw.compute()
 
 
 @needs_ls2g_weights
@@ -493,10 +495,10 @@ def test_outer_loops_share_with_the_rows_weights(init_from_n, solver_atol):
     ls.compute(np.asarray(grid.get_V(), dtype=complex), olb.MAX_IT, olb.TOL_MVA)
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=olb.MAX_IT, init_from_n_powerflow=init_from_n,
-                          tol=olb.TOL_MVA / grid.get_sn_mva(), ir_n_steps=1)
+                          tol=olb.TOL_MVA / grid.get_sn_mva(), ir_n_steps=1, batch_size=N_ROWS)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     sw.set_gen_slack_weights(gen_ids, w)
-    sw.compute(batch_size=N_ROWS)
+    sw.compute()
     conv_ls = np.asarray(ls.converged_mask(), dtype=bool)
     assert conv_ls.all()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
@@ -534,18 +536,18 @@ def test_outer_loops_ignore_a_weight_to_a_unit_the_row_disconnects():
     gen_off[:, out] = True
     w = np.array([[np.nan], [50.]])   # row 1 weights the unit it disconnects
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=olb.MAX_IT, init_from_n_powerflow=False,
-                          tol=olb.TOL_MVA / grid.get_sn_mva(), ir_n_steps=1)
+                          tol=olb.TOL_MVA / grid.get_sn_mva(), ir_n_steps=1, batch_size=n_rows)
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(grid.get_gen_target_p()))
     sw.set_contingency_gens(gen_off)
     sw.set_gen_slack_weights([out], w)
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     V = sw.solver.V_results.to_numpy().reshape(n_rows, sw.n_bus)
     assert np.all(np.isfinite(V))
     np.testing.assert_allclose(V[1], V[0], rtol=0, atol=parity_tol("state"))
     # connected, it is refused
     sw.set_contingency_gens(np.zeros((n_rows, n_gen), dtype=bool))
     with pytest.raises(ValueError, match="takes no part in the grid's distributed slack"):
-        sw.compute(batch_size=n_rows)
+        sw.compute()
 
 
 def test_refusals():
@@ -556,7 +558,7 @@ def test_refusals():
     gens = grid.get_generators()
     n_gen = len(gens)
     off_slack = next(g for g in range(n_gen) if not gens[g].is_slack)
-    sw = _sweep(grid)
+    sw = _sweep(grid, batch_size=N_ROWS)
     with pytest.raises(ValueError, match="negative or infinite"):
         sw.set_gen_slack_weights([0], np.full((N_ROWS, 1), -1.))
     with pytest.raises(ValueError, match="out of range"):
@@ -577,8 +579,8 @@ def test_refusals():
         w[2, 0] = 1.
         sw.set_gen_slack_weights([off_slack], w)
         with pytest.raises(ValueError, match="no unit takes part"):
-            sw.compute(batch_size=N_ROWS)
+            sw.compute()
         # ... 0 there is fine (it takes it out: it was not in)
         w[2, 0] = 0.
         sw.set_gen_slack_weights([off_slack], w)
-        sw.compute(batch_size=N_ROWS)
+        sw.compute()

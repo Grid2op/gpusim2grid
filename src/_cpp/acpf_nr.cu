@@ -785,8 +785,14 @@ AcPfNrState::AcPfNrState(
         // n_spare_buses): no element in the base case, an all-zero Ybus row -- both their P
         // and their Q rows identity-pinned in the base solve (F 0 there: the base residual
         // is unchanged). The batch rows mask them per row (Contingency::empty_buses).
-        const int n_spare = ledger != nullptr ? ledger->n_spare_buses : 0;
-        for (int bus = n_bus - n_spare; bus < n_bus; ++bus) {
+        std::vector<int> spares;
+        if (ledger != nullptr) {
+            spares = ledger->spare_buses;   // by id (a grid's on a multi-grid union), else the last ones
+            if (spares.empty())
+                for (int bus = n_bus - ledger->n_spare_buses; bus < n_bus; ++bus) spares.push_back(bus);
+        }
+        for (int bus : spares) {
+            if (bus < 0 || bus >= n_bus) throw std::invalid_argument("AcPfNrState: a spare bus out of range");
             if (h_p_row_of_bus[bus] >= 0 && h_p_diag_pos[bus] >= 0) {
                 h_pin_slot.push_back(0);
                 h_pin_row.push_back(h_p_row_of_bus[bus]);
@@ -796,6 +802,21 @@ AcPfNrState::AcPfNrState(
                 h_pin_slot.push_back(0);
                 h_pin_row.push_back(h_q_row_of_bus[bus]);
                 h_pin_diag.push_back(h_q_diag_pos[bus]);
+            }
+        }
+        // A grid on a multi-grid union pattern: the union rows it does not have, each an
+        // identity on its absent column (LedgerData::absent_rows / absent_cols)
+        if (ledger != nullptr) {
+            if (ledger->absent_rows.size() != ledger->absent_cols.size())
+                throw std::invalid_argument("AcPfNrState: absent_rows and absent_cols differ in length");
+            for (size_t k = 0; k < ledger->absent_rows.size(); ++k) {
+                const int r = ledger->absent_rows[k];
+                const int pos = find_J_pos(r, ledger->absent_cols[k]);
+                if (pos < 0)
+                    throw std::invalid_argument("AcPfNrState: an absent (row, column) pair is not in the pattern");
+                h_pin_slot.push_back(0);
+                h_pin_row.push_back(r);
+                h_pin_diag.push_back(pos);
             }
         }
         n_pin = static_cast<int>(h_pin_slot.size());
@@ -2164,4 +2185,136 @@ const std::vector<int>& AcPfNrState::own_lu_perm(ReorderingAlg alg) const
                                                  h_ord_ledger->J_inner, h_ord_ledger.get(),
                                                  up ? *up : std::vector<int>{});
     return own_lu_perms_.emplace(static_cast<int>(alg), std::move(perm)).first->second;
+}
+
+// =============================================================================
+// AcPfNrState::adopt_snapshot_features -- see the header
+// =============================================================================
+namespace {
+
+// dst = [snaps.size() x n_max]: row p the n_p entries of snapshot p's member, then `pad`.
+template <typename T>
+void pad_rows(thrust::device_vector<T>& dst, const std::vector<const AcPfNrState*>& snaps,
+              thrust::device_vector<T> AcPfNrState::* member, int AcPfNrState::* count_of,
+              int n_max, T pad, const char* what)
+{
+    const size_t P = snaps.size();
+    thrust::device_vector<T> out(P * static_cast<size_t>(n_max), pad);
+    for (size_t p = 0; p < P; ++p) {
+        const thrust::device_vector<T>& src = snaps[p]->*member;
+        const int n = snaps[p]->*count_of;
+        if (n == 0) continue;
+        if (static_cast<int>(src.size()) < n)
+            throw std::logic_error(std::string("adopt_snapshot_features: ") + what + " shorter than its count");
+        cudaMemcpy(thrust::raw_pointer_cast(out.data()) + p * static_cast<size_t>(n_max),
+                   thrust::raw_pointer_cast(src.data()), sizeof(T) * static_cast<size_t>(n), cudaMemcpyDeviceToDevice);
+    }
+    dst.swap(out);
+}
+
+}  // namespace
+
+void AcPfNrState::adopt_snapshot_features(const std::vector<const AcPfNrState*>& snaps)
+{
+    if (snaps.empty()) throw std::invalid_argument("adopt_snapshot_features: no snapshot");
+    int n_h = 0, n_c = 0, n_g = 0, n_s = 0, n_f = 0;
+    for (const AcPfNrState* b : snaps) {
+        if (b->dim_J != dim_J || b->nnz_J != nnz_J)
+            throw std::invalid_argument("adopt_snapshot_features: a snapshot off this state's system");
+        if (b->n_bc > 0 || b->n_sc > 0)
+            throw std::invalid_argument("adopt_snapshot_features: BranchControl / ShuntControl are not supported "
+                                        "in a multi-grid batch yet");
+        b->cs.synchronize();
+        n_h = std::max(n_h, b->n_hvdc);
+        n_c = std::max(n_c, b->n_vc_ctrl);
+        n_g = std::max(n_g, b->n_vc_grp);
+        n_s = std::max(n_s, b->n_vc_share);
+        n_f = std::max(n_f, b->n_vc_feat);
+    }
+    using S = AcPfNrState;
+    const cuda_real_type z = 0;
+    pad_rows(d_hvdc_bus1, snaps, &S::d_hvdc_bus1, &S::n_hvdc, n_h, 0, "hvdc bus1");
+    pad_rows(d_hvdc_bus2, snaps, &S::d_hvdc_bus2, &S::n_hvdc, n_h, 0, "hvdc bus2");
+    pad_rows(d_hvdc_status, snaps, &S::d_hvdc_status, &S::n_hvdc, n_h, 0, "hvdc status");
+    for (auto m : {&S::d_hvdc_p0, &S::d_hvdc_k, &S::d_hvdc_lf1, &S::d_hvdc_lf2, &S::d_hvdc_r,
+                   &S::d_hvdc_pmax12, &S::d_hvdc_pmax21})
+        pad_rows(this->*m, snaps, m, &S::n_hvdc, n_h, z, "hvdc parameter");
+    for (auto m : {&S::d_hvdc_prow1, &S::d_hvdc_prow2, &S::d_hvdc_h11, &S::d_hvdc_h12, &S::d_hvdc_h21, &S::d_hvdc_h22})
+        pad_rows(this->*m, snaps, m, &S::n_hvdc, n_h, -1, "hvdc row / position");
+    pad_rows(d_vc_qrow, snaps, &S::d_vc_qrow, &S::n_vc_ctrl, n_c, -1, "vc q row");
+    pad_rows(d_vc_qcol, snaps, &S::d_vc_qcol, &S::n_vc_ctrl, n_c, -1, "vc q col");
+    pad_rows(d_vc_slope, snaps, &S::d_vc_slope, &S::n_vc_ctrl, n_c, z, "vc slope");
+    pad_rows(d_vc_reg_bus, snaps, &S::d_vc_reg_bus, &S::n_vc_grp, n_g, 0, "vc regulated bus");
+    pad_rows(d_vc_vrow, snaps, &S::d_vc_vrow, &S::n_vc_grp, n_g, -1, "vc voltage row");
+    pad_rows(d_vc_grp_start, snaps, &S::d_vc_grp_start, &S::n_vc_grp, n_g, 0, "vc group start");
+    pad_rows(d_vc_grp_count, snaps, &S::d_vc_grp_count, &S::n_vc_grp, n_g, 0, "vc group count");
+    pad_rows(d_vc_vset, snaps, &S::d_vc_vset, &S::n_vc_grp, n_g, z, "vc set-point");
+    pad_rows(d_vc_sh_row, snaps, &S::d_vc_sh_row, &S::n_vc_share, n_s, -1, "vc sharing row");
+    pad_rows(d_vc_sh_first, snaps, &S::d_vc_sh_first, &S::n_vc_share, n_s, 0, "vc sharing first");
+    pad_rows(d_vc_sh_other, snaps, &S::d_vc_sh_other, &S::n_vc_share, n_s, 0, "vc sharing other");
+    pad_rows(d_vc_sh_wfirst, snaps, &S::d_vc_sh_wfirst, &S::n_vc_share, n_s, z, "vc sharing weight");
+    pad_rows(d_vc_sh_wother, snaps, &S::d_vc_sh_wother, &S::n_vc_share, n_s, z, "vc sharing weight");
+    pad_rows(d_vc_feat_pos, snaps, &S::d_vc_feat_pos, &S::n_vc_feat, n_f, -1, "vc feature position");
+    pad_rows(d_vc_feat_val, snaps, &S::d_vc_feat_val, &S::n_vc_feat, n_f, z, "vc feature value");
+    // the hold formulation (outer loops): its J positions and rows by snapshot too; d_vch_rowpos is
+    // every snapshot's list end to end, each snapshot's offsets shifted to its part
+    bool hold = false;
+    for (const AcPfNrState* b : snaps) hold = hold || b->vc_may_hold;
+    if (hold) {
+        for (const AcPfNrState* b : snaps)
+            if (b->n_vc_ctrl > 0 && !b->vc_may_hold)
+                throw std::invalid_argument("adopt_snapshot_features: every grid holds its controllers, or none");
+        pad_rows(d_vch_slope_pos, snaps, &S::d_vch_slope_pos, &S::n_vc_ctrl, n_c, -1, "vc hold slope position");
+        pad_rows(d_vch_sh_row, snaps, &S::d_vch_sh_row, &S::n_vc_ctrl, n_c, -1, "vc hold sharing row");
+        pad_rows(d_vc_weight, snaps, &S::d_vc_weight, &S::n_vc_ctrl, n_c, z, "vc weight");
+        pad_rows(d_vch_vm_pos, snaps, &S::d_vch_vm_pos, &S::n_vc_grp, n_g, -1, "vc hold vm position");
+        std::vector<int> off_all(snaps.size() * static_cast<size_t>(n_c), -1), pos_all;
+        for (size_t p = 0; p < snaps.size(); ++p) {
+            const AcPfNrState& b = *snaps[p];
+            if (b.n_vc_ctrl == 0) continue;
+            std::vector<int> off(b.d_vch_rowpos_off.size()), pos(b.d_vch_rowpos.size());
+            thrust::copy(b.d_vch_rowpos_off.begin(), b.d_vch_rowpos_off.end(), off.begin());
+            thrust::copy(b.d_vch_rowpos.begin(), b.d_vch_rowpos.end(), pos.begin());
+            const int shift = static_cast<int>(pos_all.size());
+            for (int j = 0; j < b.n_vc_ctrl && static_cast<size_t>(j) < off.size(); ++j)
+                if (off[static_cast<size_t>(j)] >= 0)
+                    off_all[p * static_cast<size_t>(n_c) + static_cast<size_t>(j)] = off[static_cast<size_t>(j)] + shift;
+            pos_all.insert(pos_all.end(), pos.begin(), pos.end());
+        }
+        if (pos_all.empty()) pos_all.push_back(-1);
+        d_vch_rowpos_off.assign(off_all.begin(), off_all.end());
+        d_vch_rowpos.assign(pos_all.begin(), pos_all.end());
+        vc_may_hold = true;
+    }
+    // held controllers (set_hold_frozen_regulators): each grid's frozen outputs, 0 for a grid
+    // holding none (its model never plan-holds one: qoff only offsets the mismatch there)
+    bool held = false;
+    for (const AcPfNrState* b : snaps) held = held || b->has_vc_held;
+    if (held) {
+        std::vector<cuda_real_type> q(snaps.size() * static_cast<size_t>(n_c), z);
+        for (size_t p = 0; p < snaps.size(); ++p) {
+            const AcPfNrState& b = *snaps[p];
+            if (!b.has_vc_held) continue;
+            std::vector<cuda_real_type> h(b.d_vc_qoff.size());
+            thrust::copy(b.d_vc_qoff.begin(), b.d_vc_qoff.end(), h.begin());
+            for (int j = 0; j < b.n_vc_ctrl && static_cast<size_t>(j) < h.size(); ++j)
+                q[p * static_cast<size_t>(n_c) + static_cast<size_t>(j)] = h[static_cast<size_t>(j)];
+        }
+        d_vc_qoff.assign(q.begin(), q.end());
+        has_vc_held = true;
+        h_vc_held.clear();
+        h_vc_q_held.clear();
+    } else {
+        has_vc_held = false;
+    }
+    n_hvdc = n_h;
+    n_vc_ctrl = n_c;
+    n_vc_grp = n_g;
+    n_vc_share = n_s;
+    n_vc_feat = n_f;
+    h_hvdc_status.clear();
+    d_hvdc_id.clear();
+    h_hvdc_id.clear();
+    d_vc_q.assign(static_cast<size_t>(n_c), z);
+    multi_snapshot_features = true;
 }

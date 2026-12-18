@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, TypeAlias, TypeVar, cast, overload
 
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
         ScenarioSweepSession,
         TailCalibration,
         TailConfig,
+        UnrealisticVoltage,
+        _MultiGridContingencySession,
     )
     from .._options import (
         CudssTailArg,
@@ -50,7 +52,7 @@ if TYPE_CHECKING:
         OwnLuTailOptions,
         RunContext,
     )
-    from .._typing import NDArray
+    from .._typing import IntArray, IntLike, NDArray
     from ..enums import (
         LinearSolverKindLike,
         LinearSolverKindName,
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
         SchedulingLike,
         SchedulingName,
     )
+    from ._limit_violations import LimitViolation
 
     #: a ``scheduling`` value: its name, a :class:`~gpusim2grid.enums.Scheduling` member or
     #: the compiled enum
@@ -140,6 +143,53 @@ OUTER_FAILURE_STATUSES: frozenset[RowStatus] = frozenset(
     (RowStatus.OUTER_FAILED, RowStatus.OUTER_UNSTABLE, RowStatus.UNREALISTIC))
 
 
+def outer_failure_violations(
+    status: int,
+    unrealistic: Sequence[UnrealisticVoltage] = (),
+    bus_id: Callable[[int], int] | None = None,
+) -> list[LimitViolation]:
+    """The violations of a row the outer loops gave up on (``status`` in
+    OUTER_FAILURE_STATUSES), as lightsim2grid's batch reports them (1.3.2): one GRID
+    entry naming why -- OUTER_LOOP_FAILED for a failed loop, UNREALISTIC_STATE for a
+    state rejected on its voltages, DIVERGENCE for max_outer_iterations (its
+    TooManyIterations) -- then, for an unrealistic state, one BUS UNREALISTIC_STATE entry
+    per bus in ``unrealistic`` (``OuterRowResult.unrealistic_voltages``): value its
+    voltage and limit the bound it crossed, kV. ``bus_id`` maps the record's solver bus
+    (the identity when None)."""
+    from ._limit_violations import LimitViolation, LimitViolationType, ViolationElementType
+
+    nan = float("nan")
+    s = RowStatus(int(status))
+    if s == RowStatus.OUTER_FAILED:
+        kind = LimitViolationType.OUTER_LOOP_FAILED
+    elif s == RowStatus.UNREALISTIC:
+        kind = LimitViolationType.UNREALISTIC_STATE
+    else:
+        kind = LimitViolationType.DIVERGENCE
+    out = [LimitViolation(ViolationElementType.GRID, -1, 0, kind, nan, nan)]
+    if s == RowStatus.UNREALISTIC:
+        for u in unrealistic:
+            bus = int(u.bus_id) if bus_id is None else bus_id(int(u.bus_id))
+            vn = float(u.vn_kv)
+            out.append(LimitViolation(ViolationElementType.BUS, bus, 0, LimitViolationType.UNREALISTIC_STATE,
+                                      float(u.vm_pu) * vn, float(u.limit_pu) * vn))
+    return out
+
+
+def unrealistic_voltages_by_row(
+    session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession
+    | _MultiGridContingencySession,
+    status: Sequence[int] | IntArray,
+) -> dict[int, list[UnrealisticVoltage]]:
+    """Per row rejected as unrealistic (``status``), the buses it was rejected on:
+    {} without one, so get_outer_results() is only read when it is needed."""
+    rows = [i for i, s in enumerate(status) if int(s) == int(RowStatus.UNREALISTIC)]
+    if not rows:
+        return {}
+    results = session.get_outer_results()
+    return {i: list(results[i].unrealistic_voltages) for i in rows if i < len(results)}
+
+
 def outer_failure_rows(
     session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession, n_rows: int
 ) -> NDArray[np.bool_]:
@@ -215,7 +265,15 @@ class _RemovedTailNames:
 
 #: the compiled session of an engine carrying :class:`SchedulingEngineMixin`
 _SchedSession = TypeVar("_SchedSession", "ContingencyAnalysisSession", "InjectionSweepSession",
-                        "ScenarioSweepSession")
+                        "ScenarioSweepSession", "_MultiGridContingencySession")
+
+
+def positive_int(name: str, value: IntLike) -> int:
+    """``int(value)``, refused below 1 (ValueError naming the option)."""
+    v = int(value)
+    if v < 1:
+        raise ValueError(f"{name} must be >= 1, got {v}")
+    return v
 
 
 class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
@@ -230,6 +288,26 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
         self.nb_iter_per_round = nb_iter_per_round
         self.tol = tol
         self.scheduling = scheduling
+
+    @property
+    def batch_size(self) -> int:
+        """int (>= 1): rows solved together (chunked: the chunk size; continuous: the
+        slots). Takes effect on the next run()."""
+        return self._s.batch_size
+
+    @batch_size.setter
+    def batch_size(self, value: int) -> None:
+        self._s.batch_size = positive_int("batch_size", value)
+
+    @property
+    def nb_iter(self) -> int:
+        """int (>= 1): Newton iterations of a row (with the outer loops: of each inner
+        solve). Takes effect on the next run()."""
+        return self._s.nb_iter
+
+    @nb_iter.setter
+    def nb_iter(self, value: int) -> None:
+        self._s.nb_iter = positive_int("nb_iter", value)
 
     @property
     def scheduling(self) -> SchedulingName:
@@ -516,8 +594,9 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
         g = self._resolved_tail_config().cudss.group_size if group_size is None else int(group_size)
         if g < 1:
             raise ValueError("group_size must be >= 1")
-        return self._s.calibrate_tail_cudss(
-            int(n_repeat), -1 if batch_size is None else int(batch_size), g)
+        # the multi-grid facade overrides this method: its session has no calibration
+        s = cast("ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession", self._s)
+        return s.calibrate_tail_cudss(int(n_repeat), -1 if batch_size is None else int(batch_size), g)
 
     @property
     def tol(self) -> float:
@@ -569,6 +648,25 @@ class SchedulingFacadeMixin(_RemovedTailNames, Generic[_SchedEngine]):
     (``SchedulingFacadeMixin[_ScenarioSweepSolver]``)."""
 
     _inner: _SchedEngine
+
+    @property
+    def batch_size(self) -> int:
+        """See :attr:`SchedulingEngineMixin.batch_size`. A constructor argument (default
+        512); set it between two :meth:`compute` calls to sweep batch sizes."""
+        return self._inner.batch_size
+
+    @batch_size.setter
+    def batch_size(self, value: int) -> None:
+        self._inner.batch_size = value
+
+    @property
+    def nb_iter(self) -> int:
+        """See :attr:`SchedulingEngineMixin.nb_iter`."""
+        return self._inner.nb_iter
+
+    @nb_iter.setter
+    def nb_iter(self, value: int) -> None:
+        self._inner.nb_iter = value
 
     def effective_options(self) -> OptionsReport:
         """See :meth:`SchedulingEngineMixin.effective_options`."""

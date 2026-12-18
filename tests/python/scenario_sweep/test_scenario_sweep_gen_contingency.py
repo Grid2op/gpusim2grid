@@ -142,8 +142,8 @@ def test_gen_n1_matches_one_off_powerflow(case, solver_atol):
     mask = np.zeros((len(rows), case["n_gen"]), dtype=bool)
     for r, g in enumerate(rows):
         mask[r, g] = True
-    sw = _sweep(case, len(rows), mask)
-    sw.compute(batch_size=4)
+    sw = _sweep(case, len(rows), mask, batch_size=4)
+    sw.compute()
     assert np.all(sw.last_residuals() < 100 * solver_atol)
     V = _V(sw, len(rows), case["n_bus"])
     for r, g in enumerate(rows):
@@ -165,8 +165,8 @@ def test_matches_lightsim2grid_scenario_sweep(case, solver_atol):
     mask = np.zeros((len(rows), case["n_gen"]), dtype=bool)
     for r, g in enumerate(rows):
         mask[r, g] = True
-    sw = _sweep(case, len(rows), mask)
-    sw.compute(batch_size=4)
+    sw = _sweep(case, len(rows), mask, batch_size=4)
+    sw.compute()
     V = _V(sw, len(rows), case["n_bus"])
 
     ls = ScenarioSweepCPP(case["grid"])
@@ -219,11 +219,11 @@ def test_bus_stays_pv_while_one_gen_remains(solver_atol):
 
     load_p, load_q = grid.get_loads_res_full()[:2]
     gen_p = np.asarray(grid.get_gen_target_p())
-    sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, tol_base=TOL, batch_size=4)
     rep = lambda a: np.repeat(np.asarray(a)[None, :], 3, axis=0)   # noqa: E731
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.reserved_switchable_buses.tolist() == [5]
     V = _V(sw, 3, n_bus)
     assert np.all(sw.last_residuals() < 100 * solver_atol)
@@ -252,14 +252,14 @@ def test_empty_mask_is_bit_identical(case):
     from gpusim2grid import ScenarioSweepGPU
 
     def run(with_mask: bool) -> tuple[ComplexArray, int, NDArray[np.int64]]:
-        sw = ScenarioSweepGPU(case["grid"], nb_iter=8, tol_base=TOL)
+        sw = ScenarioSweepGPU(case["grid"], nb_iter=8, tol_base=TOL, batch_size=4)
         sw.set_injections_from_elements(
             scale[:, None] * case["load_p"][None, :],
             scale[:, None] * case["load_q"][None, :],
             np.repeat(case["gen_p"][None, :], n, axis=0))
         if with_mask:
             sw.set_contingency_gens(np.zeros((n, case["n_gen"]), dtype=bool))
-        sw.compute(batch_size=4)
+        sw.compute()
         return _V(sw, n, case["n_bus"]), sw.dim_J, sw.reserved_switchable_buses
 
     V0, d0, r0 = run(False)
@@ -278,13 +278,13 @@ def test_rebuild_on_change(case, solver_atol):
     n_bus = case["n_bus"]
     non_slack = [g for g in range(case["n_gen"]) if g not in case["slack_gens"]]
     g_a, g_b = non_slack[0], non_slack[1]
-    sw = _sweep(case, 2)
+    sw = _sweep(case, 2, batch_size=4)
     dim0 = sw.dim_J
 
     mask = np.zeros((2, case["n_gen"]), dtype=bool)
     mask[0, g_a] = True
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.reserved_switchable_buses.tolist() == [case["bus_of_gen"][g_a]]
     assert sw.dim_J == dim0 + 1
     V = _V(sw, 2, n_bus)
@@ -293,7 +293,7 @@ def test_rebuild_on_change(case, solver_atol):
 
     mask[1, g_b] = True
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.reserved_switchable_buses.tolist() == sorted(
         [case["bus_of_gen"][g_a], case["bus_of_gen"][g_b]])
     assert sw.dim_J == dim0 + 2
@@ -302,7 +302,7 @@ def test_rebuild_on_change(case, solver_atol):
     _assert_row(case, V[1], [g_b], atol=10 * solver_atol)
 
     sw.set_contingency_gens(np.zeros((2, case["n_gen"]), dtype=bool))
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.reserved_switchable_buses.size == 0 and sw.dim_J == dim0
     V = _V(sw, 2, n_bus)
     np.testing.assert_allclose(V[0], case["v_ref"][case["buses"]], atol=10 * solver_atol)
@@ -316,15 +316,15 @@ def test_v_base_view_outlives_a_base_state_rebuild(case, solver_atol):
     memory (re-allocating after the rebuild must not overwrite it)"""
     torch = pytest.importorskip("torch")
     non_slack = [g for g in range(case["n_gen"]) if g not in case["slack_gens"]]
-    sw = _sweep(case, 2)
-    sw.compute(batch_size=4)
+    sw = _sweep(case, 2, batch_size=4)
+    sw.compute()
     view = torch.from_dlpack(sw.solver.v_base_dlpack())
     before = view.clone()
 
     mask = np.zeros((2, case["n_gen"]), dtype=bool)
     mask[0, non_slack[0]] = True
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)                 # new reserved set: base state rebuilt
+    sw.compute()                 # new reserved set: base state rebuilt
     junk = [torch.full((view.numel(),), 1e6, dtype=view.dtype, device=view.device)
             for _ in range(64)]
     torch.cuda.synchronize()
@@ -350,11 +350,11 @@ def test_with_injections(case, solver_atol):
         mask[r, non_slack[r % len(non_slack)]] = True
 
     from gpusim2grid import ScenarioSweepGPU
-    sw = ScenarioSweepGPU(case["grid"], nb_iter=10, tol_base=TOL)
+    sw = ScenarioSweepGPU(case["grid"], nb_iter=10, tol_base=TOL, batch_size=4)
     # mask BEFORE the injections: the facade must re-assemble either way
     sw.set_contingency_gens(mask)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
-    sw.compute(batch_size=4)
+    sw.compute()
     V = _V(sw, n, case["n_bus"])
     for r in range(n):
         _assert_row(case, V[r], [non_slack[r % len(non_slack)]], atol=10 * solver_atol,
@@ -370,8 +370,8 @@ def test_combined_with_line_contingency(case, solver_atol):
     line = 5
     mask = np.zeros((2, case["n_gen"]), dtype=bool)
     mask[0, g] = True
-    sw = _sweep(case, 2, mask, topology=[[line], [line]])
-    sw.compute(batch_size=4)
+    sw = _sweep(case, 2, mask, topology=[[line], [line]], batch_size=4)
+    sw.compute()
     assert np.all(sw.get_disconnected() == 0)
     V = _V(sw, 2, case["n_bus"])
     _assert_row(case, V[0], [g], [line], atol=10 * solver_atol)
@@ -391,8 +391,8 @@ def test_only_slack_gen_off_matches_lightsim2grid(case, solver_atol):
     g = case["slack_gens"][0]
     mask = np.zeros((1, case["n_gen"]), dtype=bool)
     mask[0, g] = True
-    sw = _sweep(case, 1, mask)
-    sw.compute(batch_size=4)
+    sw = _sweep(case, 1, mask, batch_size=4)
+    sw.compute()
     assert sw.last_residuals()[0] < 100 * solver_atol
     V = _V(sw, 1, case["n_bus"])
 
@@ -426,11 +426,11 @@ def test_distributed_slack_participant_off(solver_atol):
     mask = np.zeros((2, n_gen), dtype=bool)
     mask[0, slack_gens[0]] = True
     mask[1, slack_gens[1]] = True
-    sw = ScenarioSweepGPU(grid, nb_iter=12, tol_base=TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=12, tol_base=TOL, batch_size=4)
     rep = lambda a: np.repeat(np.asarray(a)[None, :], 2, axis=0)   # noqa: E731
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert np.all(sw.last_residuals() < 100 * solver_atol)
     V = _V(sw, 2, n_bus)
 
@@ -490,11 +490,11 @@ def test_storage_slack_participant_survives_a_generator_off(solver_atol):
 
     mask = np.zeros((2, n_gen), dtype=bool)
     mask[0, b2] = True
-    sw = ScenarioSweepGPU(grid, nb_iter=12, tol_base=TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=12, tol_base=TOL, batch_size=4)
     rep = lambda a: np.repeat(np.asarray(a)[None, :], 2, axis=0)   # noqa: E731
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert np.all(sw.last_residuals() < 100 * solver_atol)
     V = _V(sw, 2, n_bus)
 
@@ -525,11 +525,11 @@ def test_with_handle_disconnected_grid(solver_atol):
 
     mask = np.zeros((1, n_gen), dtype=bool)
     mask[0, g] = True
-    sw = ScenarioSweepGPU(grid, handle_disconnected_grid=True, nb_iter=12, tol_base=TOL)
+    sw = ScenarioSweepGPU(grid, handle_disconnected_grid=True, nb_iter=12, tol_base=TOL, batch_size=4)
     sw.set_injections_from_elements(load_p[None, :], load_q[None, :], gen_p[None, :])
     sw.set_topology([[int(spur_line)]])
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.get_disconnected()[0] == 0
     assert sw.last_residuals()[0] < 100 * solver_atol
     V = _V(sw, 1, n_bus)[0]
@@ -579,7 +579,7 @@ def test_remote_controller_off_matches_one_off_powerflow(solver_atol):
 
     model, V0 = make()
     n_gen = len(model.get_generators())
-    sw = ScenarioSweepGPU(model, nb_iter=8, tol_base=1e-10)
+    sw = ScenarioSweepGPU(model, nb_iter=8, tol_base=1e-10, batch_size=2)
     mask = np.zeros((2, n_gen), dtype=bool)
     mask[0, 3] = True
     mask[1, 0] = True
@@ -588,7 +588,7 @@ def test_remote_controller_off_matches_one_off_powerflow(solver_atol):
         np.tile([float(x.target_q_mvar) for x in model.get_loads()], (2, 1)),
         np.tile([float(x.target_p_mw) for x in model.get_generators()], (2, 1)))
     sw.set_contingency_gens(mask)
-    sw.compute(batch_size=2)
+    sw.compute()
     assert list(sw.get_batch_unsupported_reasons()) == ["", ""]
     assert list(sw.get_disconnected()) == [0, 0]
     V = _V(sw, 2, V0.shape[0])
@@ -638,12 +638,12 @@ def test_row_permutation_independence(case, solver_atol):
     mask = np.zeros((n, case["n_gen"]), dtype=bool)
     for r, g in enumerate(non_slack):
         mask[r, g] = True
-    sw = _sweep(case, n, mask)
-    sw.compute(batch_size=2)
+    sw = _sweep(case, n, mask, batch_size=2)
+    sw.compute()
     V = _V(sw, n, case["n_bus"])
     perm = np.array([n - 1 - i for i in range(n)])
-    sw2 = _sweep(case, n, mask[perm])
-    sw2.compute(batch_size=3)
+    sw2 = _sweep(case, n, mask[perm], batch_size=3)
+    sw2.compute()
     V2 = _V(sw2, n, case["n_bus"])
     np.testing.assert_allclose(V2, V[perm], atol=solver_atol)
 
@@ -657,12 +657,12 @@ def test_strategies_match(case, solver_atol, strategy):
     g = non_slack[0]
     mask = np.zeros((1, case["n_gen"]), dtype=bool)
     mask[0, g] = True
-    sw = _sweep(case, 1, mask)
+    sw = _sweep(case, 1, mask, batch_size=4)
     sw.solver.strategy = strategy
     if strategy == "direct_refactor_every_n":
         sw.solver.refactor_period = 2
     sw.solver.nb_iter = 15
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.last_residuals()[0] < 100 * solver_atol
     _assert_row(case, _V(sw, 1, case["n_bus"])[0], [g], atol=10 * solver_atol)
 
@@ -673,10 +673,10 @@ def test_base_case_factors_strategy_raises(case):
     non_slack = [g for g in range(case["n_gen"]) if g not in case["slack_gens"]]
     mask = np.zeros((1, case["n_gen"]), dtype=bool)
     mask[0, non_slack[0]] = True
-    sw = _sweep(case, 1, mask)
+    sw = _sweep(case, 1, mask, batch_size=4)
     sw.solver.strategy = "direct_base_case_factors"
     with pytest.raises(RuntimeError, match="direct_base_case_factors"):
-        sw.compute(batch_size=4)
+        sw.compute()
 
 
 @requires_gpu
@@ -689,11 +689,11 @@ def test_set_gen_v_with_released_bus(case, solver_atol):
     new_vm = float(gens[g_v].target_vm_pu) + 0.02
     mask = np.zeros((1, case["n_gen"]), dtype=bool)
     mask[0, g_off] = True
-    sw = _sweep(case, 1, mask)
+    sw = _sweep(case, 1, mask, batch_size=4)
     gen_v = np.full((1, case["n_gen"]), np.nan)
     gen_v[0, g_v] = new_vm
     sw.set_gen_v(gen_v)
-    sw.compute(batch_size=4)
+    sw.compute()
     assert sw.last_residuals()[0] < 100 * solver_atol
     V = _V(sw, 1, case["n_bus"])[0]
 
@@ -749,9 +749,9 @@ def test_gen_tripped_next_to_another_regulator_keeps_the_bus_pv(kind, solver_ato
     assert V_ref.shape[0] > 0
     assert abs(V_ref[bus]) == pytest.approx(vm, abs=solver_atol)
 
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10)   # (the precision's default tol_base)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, batch_size=1)   # (the precision's default tol_base)
     ca.add_contingency_gen(gen_id)
-    ca.compute(batch_size=1)
+    ca.compute()
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(1, buses.shape[0])[0]
     assert abs(V[list(buses).index(bus)]) == pytest.approx(vm, abs=solver_atol)

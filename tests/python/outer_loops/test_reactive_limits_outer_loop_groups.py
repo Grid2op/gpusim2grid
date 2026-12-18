@@ -125,11 +125,11 @@ def _build(spec: GridSpec, gens: Sequence[Sequence[Any]] | None = None,
 def _ca(grid: LSGrid, n_lines: int, outer_loop: bool = True) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True,
-                                reactive_limits_outer_loop=outer_loop)
+                                reactive_limits_outer_loop=outer_loop, batch_size=16)
     ca.physical_violation_tol_mva = TOL_MVA
     ca.physical_violation_tol_vm_pu = TOL_VM
     ca.add_contingencies_by_branch_id([[i] for i in range(n_lines)])
-    ca.compute(batch_size=16)
+    ca.compute()
     return ca
 
 
@@ -242,7 +242,7 @@ def test_session_refuses_a_partial_group():
     sharing rows refer to it): checked when the row is solved."""
     from gpusim2grid import ScenarioSweepGPU
     grid, _ = _build(GROUPS)
-    sweep = ScenarioSweepGPU(grid, nb_iter=10)
+    sweep = ScenarioSweepGPU(grid, nb_iter=10, batch_size=1)
     sess = sweep.solver._s
     groups = np.asarray(sess.vc_ctrl_group)
     two = [j for j in range(groups.size) if np.sum(groups == groups[j]) == 2]
@@ -253,4 +253,4 @@ def test_session_refuses_a_partial_group():
         np.array([[ld.target_q_mvar for ld in grid.get_loads()]]),
         np.array([[g.target_p_mw for g in grid.get_generators()]]))
     with pytest.raises(RuntimeError, match="either all of them are held"):
-        sweep.compute(batch_size=1)
+        sweep.compute()

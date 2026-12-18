@@ -144,12 +144,13 @@ def test_tail_keeps_operational_violations_contingency_analysis(case118, solver_
     out, tim = {}, {}
     for mg, G in TAIL_CONFIGS:
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous",
-                                    handle_disconnected_grid=True, compute_limit_violations=True)
+                                    handle_disconnected_grid=True, compute_limit_violations=True,
+                                    batch_size=64)
         ca.cudss_tail = {"nb_groups": mg, "group_size": G}
         ca.set_limits(*limits, len(grid.get_lines()))
         ca.solver.violation_capacity = 3
         ca.add_contingencies_by_branch_id(ctgs)
-        ca.compute(batch_size=64)
+        ca.compute()
         out[(mg, G)] = _operational(ca)
         tim[(mg, G)] = ca.timings
     ref = out.pop((0, 15))
@@ -185,13 +186,13 @@ def test_tail_keeps_operational_violations_scenario_sweep(case118, solver_atol):
     out, tim = {}, {}
     for mg, G in TAIL_CONFIGS:
         sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous",
-                              handle_disconnected_grid=True, compute_limit_violations=True)
+                              handle_disconnected_grid=True, compute_limit_violations=True, batch_size=32)
         sw.cudss_tail = {"nb_groups": mg, "group_size": G}
         sw.solver.set_limits(*limits, n_lines)
         sw.solver.violation_capacity = 3
         sw.set_injections(p, q, sn)
         sw.set_topology(topo)
-        sw.compute(batch_size=32)
+        sw.compute()
         out[(mg, G)] = _operational(sw)
         tim[(mg, G)] = sw.timings
     ref = out.pop((0, 15))
@@ -227,12 +228,12 @@ def test_tail_keeps_physical_violations(case118, solver_atol):
     out, tim = {}, {}
     for mg, G in TAIL_CONFIGS:
         sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous",
-                              handle_disconnected_grid=True, compute_physical_violations=True)
+                              handle_disconnected_grid=True, compute_physical_violations=True, batch_size=32)
         sw.cudss_tail = {"nb_groups": mg, "group_size": G}
         sw.physical_violation_capacity = 2
         sw.set_injections(p, q, sn)
         sw.set_topology(topo)
-        sw.compute(batch_size=32)
+        sw.compute()
         out[(mg, G)] = (np.asarray(sw.get_row_status()), sw.get_physical_violations(),
                         sw.get_physical_violations_truncated())
         tim[(mg, G)] = sw.timings
@@ -268,10 +269,10 @@ def test_tail_stays_off_while_live_rows_exceed_its_groups(case118, solver_atol):
     q = np.repeat((Sbus.imag * sn * 1.1)[None], n_rows, 0)
     out, tim = {}, {}
     for mg in (0, 3, 4):
-        sw = InjectionSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous")
+        sw = InjectionSweepGPU(grid, precision=PREC, nb_iter=10, scheduling="continuous", batch_size=16)
         sw.cudss_tail = {"nb_groups": mg, "group_size": 2}
         sw.set_injections(p, q, sn)
-        sw.compute(batch_size=16)
+        sw.compute()
         out[mg] = (np.asarray(sw.get_row_status()), np.asarray(sw.get_row_iterations()),
                    sw.V_results.to_numpy().reshape(n_rows, -1))
         tim[mg] = sw.timings
@@ -402,12 +403,13 @@ def test_operational_check_continuous_equals_chunked(case118, solver_atol):
     configs: tuple[tuple[SchedulingName, int], ...] = (("chunked", 0), ("continuous", 0), ("continuous", 16))
     for sched, mg in configs:
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, scheduling=sched,
-                                    handle_disconnected_grid=True, compute_limit_violations=True)
+                                    handle_disconnected_grid=True, compute_limit_violations=True,
+                                    batch_size=32)
         ca.cudss_tail = {"nb_groups": mg}
         ca.set_limits(*limits, len(grid.get_lines()))
         ca.solver.violation_capacity = 3
         ca.add_contingencies_by_branch_id(ctgs)
-        ca.compute(batch_size=32)
+        ca.compute()
         out[(sched, mg)] = _operational(ca)
     ref = out.pop(("chunked", 0))
     assert np.sum(ref[0] == CONVERGED) > 0.8 * nbr
@@ -434,12 +436,12 @@ def test_truncation_next_to_divergence_and_not_simulated(case118, scheduling):
     nbr = len(grid.get_lines()) + len(grid.get_trafos())
     K = 2
     ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=3, scheduling=scheduling,
-                                handle_disconnected_grid=False, compute_limit_violations=True)
+                                handle_disconnected_grid=False, compute_limit_violations=True, batch_size=32)
     ca.set_limits(*_tight_limits(grid, nbr, seed=3), len(grid.get_lines()))
     ca.solver.violation_capacity = K
     ca.solver.violation_tol = ca.tol
     ca.add_contingencies_by_branch_id([[i] for i in range(nbr)])
-    ca.compute(batch_size=32)
+    ca.compute()
     st = np.asarray(ca.get_row_status())
     res = ca.last_residuals()
     viol = ca.get_violations()

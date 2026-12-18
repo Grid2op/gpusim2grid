@@ -80,7 +80,8 @@ def _sweep(grid: LSGrid) -> InjectionSweepGPU:
 def _run(sweep: InjectionSweepGPU, grid: LSGrid, P: FloatArray,
          Q: FloatArray) -> tuple[NDArray[Any], NDArray[Any]]:
     sweep.set_injections(P, Q, grid.get_sn_mva())
-    sweep.compute(batch_size=N_ROWS)
+    sweep.batch_size = N_ROWS
+    sweep.compute()
     return np.asarray(sweep.last_residuals()).copy(), sweep.V_results.to_numpy().reshape(N_ROWS, -1).copy()
 
 
@@ -142,11 +143,12 @@ def _n1(grid: LSGrid, strategy: StrategyLike, refactor_period: int = 1, batch_si
     """The N-1 of a grid, a fixed number of iterations: V of every row."""
     from gpusim2grid import ContingencyAnalysisGPU
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
-    ca = ContingencyAnalysisGPU(grid, precision="fp64", nb_iter=3, linear_solver="own_lu", **kw)
+    ca = ContingencyAnalysisGPU(grid, precision="fp64", nb_iter=3, linear_solver="own_lu", **kw,
+                                batch_size=batch_size)
     ca.strategy = strategy
     ca._inner.refactor_period = refactor_period
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=batch_size)
+    ca.compute()
     return ca.V_results.to_numpy().reshape(n_br, -1).copy()
 
 
@@ -160,11 +162,11 @@ def test_refactor_every_n_is_refused(case118, monkeypatch):
         _n1(case118, "direct_refactor_every_n", 2)
     S, sn = case118.get_Sbus_solver(), case118.get_sn_mva()
     for cls in (InjectionSweepGPU, ScenarioSweepGPU):
-        sweep = cls(case118, precision="fp64", nb_iter=3, linear_solver="own_lu")
+        sweep = cls(case118, precision="fp64", nb_iter=3, linear_solver="own_lu", batch_size=4)
         sweep.strategy = "direct_refactor_every_n"
         sweep.set_injections(np.tile(S.real * sn, (4, 1)), np.tile(S.imag * sn, (4, 1)), sn)
         with pytest.raises(ValueError, match="direct_refactor_every_n"):
-            sweep.compute(batch_size=4)
+            sweep.compute()
 
 
 @pytest.mark.parametrize("env", [{LOWRANK: None}, {LOWRANK: "0"}, {LOWRANK: "1",
@@ -181,10 +183,10 @@ def test_refactor_every_n_on_cudss_ignores_the_low_rank_path(case118, monkeypatc
     from gpusim2grid import InjectionSweepGPU
     monkeypatch.setenv(LOWRANK, "1")
     S, sn = case118.get_Sbus_solver(), case118.get_sn_mva()
-    sweep = InjectionSweepGPU(case118, precision="fp64", nb_iter=6)
+    sweep = InjectionSweepGPU(case118, precision="fp64", nb_iter=6, batch_size=4)
     sweep.strategy = "direct_refactor_every_n"
     sweep.set_injections(np.tile(S.real * sn, (4, 1)), np.tile(S.imag * sn, (4, 1)), sn)
-    sweep.compute(batch_size=4)
+    sweep.compute()
     assert (np.asarray(sweep.last_residuals()) < CONV_TOL).all()
 
 
@@ -200,9 +202,9 @@ def test_more_rows_than_a_launch_dimension(monkeypatch, n_rows):
     grid = _grid("case14")
     S, sn = grid.get_Sbus_solver(), grid.get_sn_mva()
     scale = np.linspace(0.95, 1.05, n_rows)[:, None]
-    sweep = InjectionSweepGPU(grid, precision="fp64", nb_iter=5, linear_solver="own_lu")
+    sweep = InjectionSweepGPU(grid, precision="fp64", nb_iter=5, linear_solver="own_lu", batch_size=n_rows)
     sweep.set_injections(S.real * sn * scale, S.imag * sn * scale, sn)
-    sweep.compute(batch_size=n_rows)
+    sweep.compute()
     assert (np.asarray(sweep.last_residuals()) < CONV_TOL).all()
 
 
@@ -252,9 +254,9 @@ def _n1_one_iteration(grid: LSGrid, ir_n_steps: int,
     from gpusim2grid import ContingencyAnalysisGPU
     n_br = len(grid.get_lines()) + len(grid.get_trafos())
     ca = ContingencyAnalysisGPU(grid, precision="fp64", nb_iter=1, linear_solver="own_lu",
-                                ir_n_steps=ir_n_steps)
+                                ir_n_steps=ir_n_steps, batch_size=n_br)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=n_br)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(n_br, -1).copy()
     return (V, ca) if with_session else V
 
@@ -358,10 +360,11 @@ def test_continuous_schedule(case118, monkeypatch, tail, batch_size):
             monkeypatch.setenv(LOWRANK, "1")
             monkeypatch.setenv(LOWRANK + "_MIN", "1")
         ca = ContingencyAnalysisGPU(case118, precision="fp64", nb_iter=10, scheduling="continuous",
-                                    handle_disconnected_grid=True, linear_solver="own_lu")
+                                    handle_disconnected_grid=True, linear_solver="own_lu",
+                                    batch_size=batch_size)
         ca.own_lu_tail = {"enabled": tail}
         ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-        ca.compute(batch_size=batch_size)
+        ca.compute()
         out[name] = (np.asarray(ca.get_row_status()).copy(), np.asarray(ca.get_row_iterations()).copy(),
                      ca.V_results.to_numpy().reshape(n_br, -1).copy())
     np.testing.assert_array_equal(out["on"][0], out["off"][0])

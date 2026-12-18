@@ -39,9 +39,9 @@ def test_contingency_gpu_matches_reference(
     n_ctg = n_lines + n_trafos
 
     ca = ContingencyAnalysisGPU(ieee14_grid, init_from_n_powerflow=True,
-                                nb_iter=10)
+                                nb_iter=10, batch_size=64)
     ca.add_contingencies_by_branch_id([[c] for c in range(n_ctg)])
-    ca.compute(batch_size=64)
+    ca.compute()
 
     n_bus = ca.n_bus
     V_gpu = ca.V_results.to_numpy().reshape(n_ctg, n_bus)
@@ -67,15 +67,15 @@ def test_init_from_n_powerflow_true_vs_false(ieee14_grid, solver_atol):
     ctgs = [[0], [1], [5]]
 
     ca_true = ContingencyAnalysisGPU(ieee14_grid, init_from_n_powerflow=True,
-                                     nb_iter=10)
+                                     nb_iter=10, batch_size=8)
     ca_true.add_contingencies_by_branch_id(ctgs)
-    ca_true.compute(batch_size=8)
+    ca_true.compute()
     V_true = ca_true.V_results.to_numpy()
 
     ca_false = ContingencyAnalysisGPU(ieee14_grid, init_from_n_powerflow=False,
-                                      nb_iter=10, max_iter_base=10)
+                                      nb_iter=10, max_iter_base=10, batch_size=8)
     ca_false.add_contingencies_by_branch_id(ctgs)
-    ca_false.compute(batch_size=8)
+    ca_false.compute()
     V_false = ca_false.V_results.to_numpy()
 
     np.testing.assert_allclose(V_true, V_false, atol=10 * solver_atol)
@@ -109,14 +109,14 @@ def test_bridge_vs_python_extraction_agree(ieee14_grid, solver_atol):
 
     ctgs = [[0], [1], [2], [5], [0, 1]]
 
-    ca_bridge = ContingencyAnalysisGPU(ieee14_grid, nb_iter=10, use_bridge=True)
+    ca_bridge = ContingencyAnalysisGPU(ieee14_grid, nb_iter=10, use_bridge=True, batch_size=8)
     ca_bridge.add_contingencies_by_branch_id(ctgs)
-    ca_bridge.compute(batch_size=8)
+    ca_bridge.compute()
     V_bridge = ca_bridge.V_results.to_numpy()
 
-    ca_py = ContingencyAnalysisGPU(ieee14_grid, nb_iter=10, use_bridge=False)
+    ca_py = ContingencyAnalysisGPU(ieee14_grid, nb_iter=10, use_bridge=False, batch_size=8)
     ca_py.add_contingencies_by_branch_id(ctgs)
-    ca_py.compute(batch_size=8)
+    ca_py.compute()
     V_py = ca_py.V_results.to_numpy()
 
     np.testing.assert_allclose(V_bridge, V_py, atol=10 * solver_atol)
@@ -141,9 +141,9 @@ def test_injection_gpu_base_case_matches_reference(
     p_mw = (Sbus.real * sn_mva).reshape(1, n_bus)
     q_mvar = (Sbus.imag * sn_mva).reshape(1, n_bus)
 
-    sweep = InjectionSweepGPU(grid, nb_iter=10)
+    sweep = InjectionSweepGPU(grid, nb_iter=10, batch_size=4)
     sweep.set_injections(p_mw, q_mvar, sn_mva)
-    sweep.compute(batch_size=4)
+    sweep.compute()
 
     V = sweep.V_results.to_numpy().reshape(1, n_bus)
     res = sweep.last_residuals()
@@ -203,9 +203,9 @@ def test_dlpack_round_trip(ieee14_grid):
 
     from gpusim2grid import ContingencyAnalysisGPU
 
-    ca = ContingencyAnalysisGPU(ieee14_grid, nb_iter=4)
+    ca = ContingencyAnalysisGPU(ieee14_grid, nb_iter=4, batch_size=2)
     ca.add_contingencies_by_branch_id([[0], [1]])
-    capsule = ca.compute(batch_size=2)
+    capsule = ca.compute()
 
     t = torch.from_dlpack(capsule)
     assert tuple(t.shape) == (2, ca.n_bus)
@@ -364,18 +364,18 @@ def test_contingency_gpu_step_scaling_recovers_convergence():
     _seed_v_solver(grid, v_poor, 1e-10)
     ca_unscaled = ContingencyAnalysisGPU(
         grid, init_from_n_powerflow=False, nb_iter=50, max_iter_base=1,
-        scaling_max_voltage_change=False)
+        scaling_max_voltage_change=False, batch_size=8)
     ca_unscaled.add_contingencies_by_branch_id([[c] for c in range(n_lines)])
-    ca_unscaled.compute(batch_size=8)
+    ca_unscaled.compute()
     assert np.all(ca_unscaled.last_residuals() > 1.0), (
         "test seed should defeat the undamped batch NR loop")
 
     _seed_v_solver(grid, v_poor, 1e-10)
     ca_scaled = ContingencyAnalysisGPU(
         grid, init_from_n_powerflow=False, nb_iter=100, max_iter_base=1,
-        scaling_max_voltage_change=True, max_dVa=0.02, max_dVm=0.01)
+        scaling_max_voltage_change=True, max_dVa=0.02, max_dVm=0.01, batch_size=8)
     ca_scaled.add_contingencies_by_branch_id([[c] for c in range(n_lines)])
-    ca_scaled.compute(batch_size=8)
+    ca_scaled.compute()
     np.testing.assert_array_less(ca_scaled.last_residuals(), 1e-8)
 
 
@@ -394,18 +394,18 @@ def test_injection_sweep_gpu_step_scaling_recovers_convergence():
     _seed_v_solver(grid, v_poor, 1e-10)
     is_unscaled = InjectionSweepGPU(
         grid, init_from_n_powerflow=False, nb_iter=50, max_iter_base=1,
-        scaling_max_voltage_change=False)
+        scaling_max_voltage_change=False, batch_size=4)
     is_unscaled.set_injections(p_mw, q_mvar, sn)
-    is_unscaled.compute(batch_size=4)
+    is_unscaled.compute()
     assert np.all(is_unscaled.last_residuals() > 1.0), (
         "test seed should defeat the undamped batch NR loop")
 
     _seed_v_solver(grid, v_poor, 1e-10)
     is_scaled = InjectionSweepGPU(
         grid, init_from_n_powerflow=False, nb_iter=100, max_iter_base=1,
-        scaling_max_voltage_change=True, max_dVa=0.02, max_dVm=0.01)
+        scaling_max_voltage_change=True, max_dVa=0.02, max_dVm=0.01, batch_size=4)
     is_scaled.set_injections(p_mw, q_mvar, sn)
-    is_scaled.compute(batch_size=4)
+    is_scaled.compute()
     np.testing.assert_array_less(is_scaled.last_residuals(), 1e-8)
 
 

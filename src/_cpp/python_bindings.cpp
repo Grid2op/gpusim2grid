@@ -28,6 +28,10 @@
 #include "outer/ls2g_outer_model.hpp"        // the outer-loop model (test harness)
 #include "outer/device_outer_model.hpp"     // DeviceNotImplemented -> NotImplementedError
 #include "ledger_extend.hpp"                 // move_reference (test hook)
+#include "multi_grid/union_ledger.hpp"      // merge_ledgers (test hook)
+#ifdef GPUSIM2GRID_HAVE_LS2G
+#include "multi_grid/multi_grid_bridge.hpp" // extract_multi_grid_inputs (test hook)
+#endif
 #include "contingency/slot_ranges.hpp"       // slot_upload_ranges (test hook)
 #include "Ls2gAbiTag.hpp"                    // ls2g_current_abi_tag, core_abi_tag
 #endif
@@ -1725,11 +1729,21 @@ PYBIND11_MODULE(_gpusim2grid, m)
       .value("Continuous", BatchScheduling::Continuous,
              "batch_size slots; a row leaves as soon as it converged (residual < tol), "
              "diverged or used its nb_iter budget, and its slot is refilled at once.");
+  pybind11::class_<outer::UnrealisticVoltage>(m, "UnrealisticVoltage",
+      "One bus the unrealistic-voltage check rejected a row on (lightsim2grid's UnrealisticVoltage): "
+      "bus_id its SOLVER bus (lightsim2grid's is the grid bus), vm_pu its magnitude and limit_pu "
+      "the bound of the realistic band it crossed.")
+      .def_readonly("bus_id", &outer::UnrealisticVoltage::bus_id)
+      .def_readonly("vm_pu", &outer::UnrealisticVoltage::vm_pu)
+      .def_readonly("limit_pu", &outer::UnrealisticVoltage::limit_pu)
+      .def_readonly("vn_kv", &outer::UnrealisticVoltage::vn_kv);
   pybind11::class_<outer::RowResult>(m, "OuterRowResult",
       "The outcome of one row's outer loops (lightsim2grid's OuterRowResult).")
       .def_readonly("status", &outer::RowResult::status,
                     "OuterLoopStatus: 0 STABLE, 1 UNSTABLE (max_outer_iterations), 2 FAILED; -1 never ran")
       .def_readonly("unrealistic_state", &outer::RowResult::unrealistic)
+      .def_readonly("unrealistic_voltages", &outer::RowResult::unrealistic_voltages,
+                    "The buses the row was rejected on, solver bus order (empty unless unrealistic_state).")
       .def_readonly("failed_loop", &outer::RowResult::failed_loop)
       .def_readonly("nb_outer_iterations", &outer::RowResult::nb_outer_iterations)
       .def_readonly("nb_nr_iterations", &outer::RowResult::nb_nr_iterations,
@@ -2033,7 +2047,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
             if (m == nullptr)
                 throw std::runtime_error("no outer loops on this session");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->full_row_result(r));
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
@@ -2502,7 +2516,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
             if (m == nullptr)
                 throw std::runtime_error("no outer loops on this session");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->full_row_result(r));
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
@@ -3109,7 +3123,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
                 throw std::runtime_error("ScenarioSweepSession: no outer loops (build the session "
                                          "with _make_ss_outer_session_from_lsgrid)");
             std::vector<outer::RowResult> out;
-            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->row_result(r));
+            for (int r = 0; r < m->n_rows(); ++r) out.push_back(m->full_row_result(r));
             return out;
         },
         "Per row (original order), the outcome of its outer loops after the last run() "
@@ -3604,6 +3618,290 @@ PYBIND11_MODULE(_gpusim2grid, m)
         },
         pybind11::arg("grid"), pybind11::arg("move_reference_to") = -1,
         pybind11::arg("presolved_v") = true);
+
+    // Test hook: the union ledger of P solved grids (multi_grid::merge_ledgers), each
+    // grid's ledger extracted as a session would; solver_to_union from GridUnion.
+    m.def("_merge_ledgers",
+        [](const std::vector<pybind11::object>& grids_py,
+           const std::vector<std::vector<int>>& solver_to_union, int n_union_bus, bool presolved_v, bool outer) {
+            std::vector<LedgerData> ledgers;
+            for (const pybind11::object& g : grids_py) {
+                ls2g::LSGrid& grid = g.cast<ls2g::LSGrid&>();
+                ledgers.push_back(outer ? extract_outer_inputs(grid).ledger
+                                        : extract_ledger_data(grid, presolved_v, 1e-8));
+            }
+            const multi_grid::UnionLedger U = multi_grid::merge_ledgers(ledgers, solver_to_union, n_union_bus);
+            const LedgerData& L = U.ledger;
+            auto keys = [](const std::vector<multi_grid::EqKey>& ks) {
+                std::vector<std::tuple<int, int, int>> out;
+                for (const auto& k : ks) out.emplace_back(static_cast<int>(k.kind), k.bus, k.occ);
+                return out;
+            };
+            pybind11::dict d;
+            d["dim_J"] = L.dim_J;
+            d["J_outer"] = L.J_outer;
+            d["J_inner"] = L.J_inner;
+            d["p_row_of_bus"] = L.p_row_of_bus;
+            d["q_row_of_bus"] = L.q_row_of_bus;
+            d["theta_col_of_bus"] = L.theta_col_of_bus;
+            d["vm_col_of_bus"] = L.vm_col_of_bus;
+            d["p_buses"] = L.p_buses; d["p_rows"] = L.p_rows;
+            d["q_buses"] = L.q_buses; d["q_rows"] = L.q_rows;
+            d["theta_buses"] = L.theta_buses; d["theta_cols"] = L.theta_cols;
+            d["vm_buses"] = L.vm_buses; d["vm_cols"] = L.vm_cols;
+            d["slack_col"] = L.slack_col;
+            d["slack_weights"] = L.slack_weights;
+            d["slack_participant_buses"] = L.slack_participant_buses;
+            d["reference_bus"] = ledger_reference_bus(L);
+            d["row_keys"] = keys(U.row_keys);
+            d["col_keys"] = keys(U.col_keys);
+            d["row_of"] = U.row_of;
+            d["col_of"] = U.col_of;
+            d["absent"] = U.absent;
+            d["off_diagonal"] = U.off_diagonal;
+            d["outer_loops"] = L.outer_loops;
+            d["ord_constraints_read"] = L.ord_constraints_read;
+            d["ord_n_constraints"] = L.ord_n_constraints();
+            pybind11::list per_grid;
+            for (const LedgerData& G : U.grids) {
+                pybind11::dict g;
+                g["vc_bus"] = G.vc_bus; g["vc_q_col"] = G.vc_q_col; g["vc_reg_bus"] = G.vc_reg_bus;
+                g["vc_v_rows"] = G.vc_v_rows; g["vc_share_rows"] = G.vc_share_rows;
+                g["vc_grp_count"] = G.vc_grp_count; g["hvdc_bus1"] = G.hvdc_bus1; g["hvdc_bus2"] = G.hvdc_bus2;
+                g["switchable_vm_buses"] = G.switchable_vm_buses;
+                g["p_row_of_bus"] = G.p_row_of_bus; g["q_row_of_bus"] = G.q_row_of_bus;
+                g["theta_col_of_bus"] = G.theta_col_of_bus; g["vm_col_of_bus"] = G.vm_col_of_bus;
+                g["ord_n_constraints"] = G.ord_n_constraints();
+                per_grid.append(g);
+            }
+            d["grids"] = per_grid;
+            return d;
+        },
+        pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("n_union_bus"),
+        pybind11::arg("presolved_v") = true, pybind11::arg("outer") = false);
+
+    // Test hook (multi-grid step 2): one base session per grid, each on the union system
+    // (the union Ybus pattern, the union Jacobian pattern, its absent rows pinned).
+    // Multi-grid contingency analysis (docs/dev_notes/multi_network_plan.md): P solved grids'
+    // contingencies in one batch on their union system; public through
+    // gpusim2grid.MultiGridContingencyAnalysisGPU.
+    using MGS = multi_grid::MultiGridContingencySession;
+    pybind11::class_<MGS::Violations>(m, "MultiGridViolations",
+        "A multi-grid run's limit violations: row r's records are [r * stride, r * stride + count[r]) "
+        "(count -1: not simulated; stride = len(element_type) // len(count)); a BUS record names a "
+        "union bus, a branch record (LINE) a union branch.")
+        .def_readonly("count", &MGS::Violations::count)
+        .def_readonly("truncated", &MGS::Violations::truncated)
+        .def_readonly("count_low_voltage", &MGS::Violations::count_low_voltage)
+        .def_readonly("count_high_voltage", &MGS::Violations::count_high_voltage)
+        .def_readonly("count_current", &MGS::Violations::count_current)
+        .def_readonly("element_type", &MGS::Violations::element_type)
+        .def_readonly("element_id", &MGS::Violations::element_id)
+        .def_readonly("side", &MGS::Violations::side)
+        .def_readonly("type", &MGS::Violations::type)
+        .def_readonly("value", &MGS::Violations::value)
+        .def_readonly("limit", &MGS::Violations::limit);
+    pybind11::class_<multi_grid::SnapshotRowLists>(m, "MultiGridRowLists",
+        "One grid's rows in a multi-grid batch, its own ids: per row the branches it opens at both "
+        "ends, at side 1 / side 2 only, the shunts, loads and generators it takes out, and Ybus value "
+        "changes (row, col, re, im) in its solver numbering, subtracted (a transformer's new tap). "
+        "A list left empty is none on every row; otherwise one entry per row.")
+        .def(pybind11::init<>())
+        .def_readwrite("branches", &multi_grid::SnapshotRowLists::branches)
+        .def_readwrite("side1", &multi_grid::SnapshotRowLists::side1)
+        .def_readwrite("side2", &multi_grid::SnapshotRowLists::side2)
+        .def_readwrite("shunts", &multi_grid::SnapshotRowLists::shunts)
+        .def_readwrite("loads", &multi_grid::SnapshotRowLists::loads)
+        .def_readwrite("gens", &multi_grid::SnapshotRowLists::gens)
+        .def_readwrite("triplets", &multi_grid::SnapshotRowLists::triplets)
+        .def_readwrite("blocks", &multi_grid::SnapshotRowLists::blocks,
+                       "per row, (own branch id, y11, y12, y21, y22, from, to) of the branches whose admittance "
+                       "or ends it changes (own buses, -1 an open end, -2 the grid's ends)")
+        .def_readwrite("reasons", &multi_grid::SnapshotRowLists::reasons,
+                       "per row, why it cannot run ('' when it can): not simulated, the reason in row_reasons")
+        .def_readwrite("empty_buses", &multi_grid::SnapshotRowLists::empty_buses,
+                       "bus moves: per row, the solver buses it leaves with no element (always masked)")
+        .def_readwrite("sbus", &multi_grid::SnapshotRowLists::sbus,
+                       "bus moves: per row, (bus, dS pu) of the injections it moves (own buses, spares too)")
+        .def_readwrite("pv_release", &multi_grid::SnapshotRowLists::pv_release,
+                       "bus moves: per row, the PV buses its moved generators release (outer loops)")
+        .def_readwrite("pv_set", &multi_grid::SnapshotRowLists::pv_set,
+                       "bus moves: per row, (bus, |V| pu) its moved generators hold PV (outer loops)")
+        .def_readwrite("gen_bus", &multi_grid::SnapshotRowLists::gen_bus,
+                       "bus moves: per row, (generator, bus) of every generator it moves (outer loops)");
+    pybind11::class_<multi_grid::MultiGridContingencySession,
+                     std::shared_ptr<multi_grid::MultiGridContingencySession>>(
+        m, "_MultiGridContingencySession",
+        "P solved grids' contingency analyses in ONE batch, every grid on the union system "
+        "of their Jacobians (multi_grid/), each row its own grid's contingency. Results on the "
+        "union numbering; rows grid by grid.")
+        .def("set_rows", &multi_grid::MultiGridContingencySession::set_rows, pybind11::arg("rows"),
+             "rows[p]: grid p's rows (MultiGridRowLists, its own ids); rows grid by grid")
+        .def_property_readonly("row_reasons", &multi_grid::MultiGridContingencySession::row_reasons,
+             "Per row, why it is not simulated because the batch cannot run it yet ('' otherwise)")
+        .def("set_streaming", &multi_grid::MultiGridContingencySession::set_streaming,
+             pybind11::arg("parent_of_row"), pybind11::arg("condition"), pybind11::arg("warm"),
+             "Streamed strategies: per row, the row of its contingency (-1: a contingency row, the same "
+             "grid's); each contingency releases its strategies when it finishes, if the condition holds "
+             "(0 TRUE, 1 ANY_VIOLATION), each starting from its contingency's converged voltages when warm.")
+        .def("clear_streaming", &multi_grid::MultiGridContingencySession::clear_streaming)
+        .def_property_readonly("streamed_rows", [](const multi_grid::MultiGridContingencySession& s) {
+                 std::vector<bool> out(s.streamed_rows().begin(), s.streamed_rows().end());
+                 return out;
+             }, "Last streamed run: per row, whether it was released (a contingency row: always).")
+        .def("run", &multi_grid::MultiGridContingencySession::run, pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("copy_options_from",
+             [](multi_grid::MultiGridContingencySession& s, const multi_grid::MultiGridContingencySession& o) {
+                 s.opt = o.opt;
+             }, pybind11::arg("other"), "every option of `other` (a session rebuilt on new spare buses)")
+        .def_property_readonly("n_snapshots", &multi_grid::MultiGridContingencySession::n_snapshots)
+        .def_property_readonly("n_bus", &multi_grid::MultiGridContingencySession::n_bus)
+        .def_property_readonly("dim_J", &multi_grid::MultiGridContingencySession::dim_J)
+        .def_property_readonly("n_rows", &multi_grid::MultiGridContingencySession::n_rows)
+        .def("row_snapshot", &multi_grid::MultiGridContingencySession::row_snapshot)
+        .def("disconnected", &multi_grid::MultiGridContingencySession::disconnected)
+        .def("masked_buses", &multi_grid::MultiGridContingencySession::masked_buses)
+        .def("get_V_results", &multi_grid::MultiGridContingencySession::get_V_results)
+        .def("get_outer_results", &multi_grid::MultiGridContingencySession::get_outer_results,
+             "With the outer loops, each row's OuterRowResult (its grid's own ids).")
+        .def("get_V_rows", &multi_grid::MultiGridContingencySession::get_V_rows, pybind11::arg("rows"),
+             "The voltages of those rows only (len(rows) x n_bus, union numbering).")
+        .def("get_residuals", &multi_grid::MultiGridContingencySession::get_residuals)
+        .def("get_row_iterations", &multi_grid::MultiGridContingencySession::get_row_iterations)
+        .def("get_row_status", &multi_grid::MultiGridContingencySession::get_row_status)
+        .def("get_V_base", &multi_grid::MultiGridContingencySession::get_V_base, pybind11::arg("p"))
+        // the options a run reads (MultiGridOptions): mutable, the next run() takes them
+        .def_property("batch_size", [](const MGS& s) { return s.opt.batch_size; },
+                      [](MGS& s, int v) {
+                          if (v < 1) throw std::invalid_argument("batch_size must be >= 1");
+                          s.opt.batch_size = v;
+                      })
+        .def_property("nb_iter", [](const MGS& s) { return s.opt.nb_iter; },
+                      [](MGS& s, int v) {
+                          if (v < 1) throw std::invalid_argument("nb_iter must be >= 1");
+                          s.opt.nb_iter = v;
+                      })
+        .def_property("tol", [](const MGS& s) { return s.opt.tol; }, [](MGS& s, double v) { s.opt.tol = v; })
+        .def_property("scheduling", [](const MGS& s) { return s.opt.scheduling; },
+                      [](MGS& s, BatchScheduling v) { s.opt.scheduling = v; })
+        .def_property("nb_iter_per_round", [](const MGS& s) { return s.opt.nb_iter_per_round; },
+                      [](MGS& s, int v) { s.opt.nb_iter_per_round = v; })
+        .def_property("linear_solver", [](const MGS& s) { return s.opt.linear_solver; },
+                      [](MGS& s, LinearSolver v) { s.opt.linear_solver = v; })
+        .def_property("ir_n_steps", [](const MGS& s) { return s.opt.ir_n_steps; },
+                      [](MGS& s, int v) {
+                          if (v < 0) throw std::invalid_argument("ir_n_steps must be >= 0");
+                          s.opt.ir_n_steps = v;
+                      })
+        .def_property("own_lu_config", [](const MGS& s) { return s.opt.own_lu; },
+                      [](MGS& s, const OwnLuConfig& v) { s.opt.own_lu = v; })
+        .def_property("diagnostics_config", [](const MGS& s) { return s.opt.diagnostics; },
+                      [](MGS& s, const DiagnosticsConfig& v) { s.opt.diagnostics = v; })
+        .def_property("tail_config", [](const MGS& s) { return s.opt.tail; },
+                      [](MGS& s, const TailConfig& v) { check_tail_config(v); s.opt.tail = v; })
+        // the batch's analysis settings: fixed (cuDSS's defaults, no matching)
+        .def_property_readonly("reordering_alg", [](const MGS&) { return ReorderingAlg::Default; })
+        .def_property_readonly("matching_alg", [](const MGS&) { return MatchingAlg::None; })
+        // construction time
+        .def_property_readonly("init_from_n_powerflow", [](const MGS& s) { return s.opt.init_from_n_powerflow; })
+        .def_property_readonly("outer_loops", [](const MGS& s) { return s.opt.outer_loops; })
+        .def_property_readonly("handle_disconnected_grid",
+                               [](const MGS& s) { return s.opt.handle_disconnected_grid; })
+        .def_property("compute_limit_violations", [](const MGS& s) { return s.opt.compute_limit_violations; },
+                      [](MGS& s, bool v) { s.opt.compute_limit_violations = v; })
+        .def_property("violation_tol", [](const MGS& s) { return s.opt.violation_tol; },
+                      [](MGS& s, double v) {
+                          if (!(v > 0.)) throw std::invalid_argument("violation_tol must be > 0");
+                          s.opt.violation_tol = v;
+                      })
+        .def_property("violation_rel_tol", [](const MGS& s) { return s.opt.violation_rel_tol; },
+                      [](MGS& s, double v) {
+                          if (!(v >= 0. && v < 1.)) throw std::invalid_argument("violation_rel_tol must be in [0, 1[");
+                          s.opt.violation_rel_tol = v;
+                      })
+        .def_property("violation_capacity", [](const MGS& s) { return s.opt.violation_capacity; },
+                      [](MGS& s, int v) {
+                          if (v < 1) throw std::invalid_argument("violation_capacity must be >= 1");
+                          s.opt.violation_capacity = v;
+                      })
+        .def_property("violation_threshold", [](const MGS& s) { return s.opt.violation_threshold; },
+                      [](MGS& s, double v) {
+                          if (!(v > 0. && v <= 1.))
+                              throw std::invalid_argument("violation_threshold must be in ]0, 1]");
+                          s.opt.violation_threshold = v;
+                      })
+        .def("compute_max_loading", &MGS::compute_max_loading,
+             "Per row of the last run: (rho, branch), the highest |I| / limit over the branches and "
+             "their two sides (the grids' own current limits, not the threshold's) and the branch "
+             "reaching it (its grid's own id), reduced on the device; NaN / -1: none.")
+        .def_property_readonly("build_ms", [](const MGS& s) { return s.build_ms; },
+                               "The construction's wall time by phase: (phase, ms) pairs, in order.")
+        .def_property_readonly("driver_build_counter", &MGS::driver_build_counter,
+                               "Drivers built so far: a compute() reusing the last one builds none.")
+        .def("get_violations", &MGS::get_violations,
+             "The last run's limit violations (compute_limit_violations): the compact arrays, union ids.")
+        .def("get_timings", &MGS::get_timings)
+        .def("set_run_options", &MGS::set_run_options, pybind11::arg("records"), pybind11::arg("warnings"))
+        .def("get_linear_solver_applied", &MGS::get_linear_solver_applied)
+        .def("get_tail_applied", &MGS::get_tail_applied)
+        .def("collect_diagnostics", &MGS::collect_diagnostics);
+
+    m.def("_multi_grid_session",
+        [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,
+           const std::vector<std::vector<int>>& branch_to_union, int n_union_bus, int batch_size, int nb_iter,
+           double tol, BatchScheduling scheduling, int nb_iter_per_round, bool handle_disconnected_grid,
+           LinearSolver linear_solver, int ir_n_steps, bool init_from_n_powerflow, int max_iter_base, double tol_base,
+           int device, bool outer_loops, const std::string& outer_loops_backend,
+           const std::vector<std::tuple<std::vector<int>, std::vector<std::pair<int, int>>, std::vector<int>>>& spares) {
+            if (outer_loops && outer_loops_backend != "device")
+                throw std::invalid_argument("a multi-grid batch runs the outer loops on the device only "
+                                            "(outer_loops_backend='device'), not '" + outer_loops_backend + "'");
+            std::vector<const ls2g::LSGrid*> grids;
+            for (const pybind11::object& g : grids_py) grids.push_back(&g.cast<const ls2g::LSGrid&>());
+            multi_grid::MultiGridOptions o;
+            o.outer_loops = outer_loops;
+            o.batch_size = batch_size; o.nb_iter = nb_iter; o.tol = tol; o.scheduling = scheduling;
+            o.nb_iter_per_round = nb_iter_per_round; o.handle_disconnected_grid = handle_disconnected_grid;
+            o.linear_solver = linear_solver; o.ir_n_steps = ir_n_steps; o.init_from_n_powerflow = init_from_n_powerflow;
+            o.max_iter_base = max_iter_base; o.tol_base = tol_base; o.device = device;
+            std::vector<multi_grid::SpareBuses> sp;
+            for (const auto& [parents, entries, grid_bus] : spares) sp.push_back({parents, entries, grid_bus});
+            return multi_grid::make_multi_grid_session(grids, solver_to_union, branch_to_union, n_union_bus, o, sp);
+        },
+        pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("branch_to_union"),
+        pybind11::arg("n_union_bus"), pybind11::arg("batch_size") = 2048, pybind11::arg("nb_iter") = 30,
+        pybind11::arg("tol") = 1e-8, pybind11::arg("scheduling") = BatchScheduling::Continuous,
+        pybind11::arg("nb_iter_per_round") = 1, pybind11::arg("handle_disconnected_grid") = true,
+        pybind11::arg("linear_solver") = LinearSolver::Cudss, pybind11::arg("ir_n_steps") = 0,
+        pybind11::arg("init_from_n_powerflow") = true, pybind11::arg("max_iter_base") = 30,
+        pybind11::arg("tol_base") = 1e-8, pybind11::arg("device") = -1, pybind11::arg("outer_loops") = false,
+        pybind11::arg("outer_loops_backend") = "device",
+        pybind11::arg("spares") = std::vector<std::tuple<std::vector<int>, std::vector<std::pair<int, int>>, std::vector<int>>>(),
+        "spares[p] (empty: none): grid p's spare buses (bus moves) as (parents, entries, grid_bus), appended "
+        "after its solver buses (solver_to_union[p] maps them too)");
+
+    m.def("_multi_grid_base_sessions",
+        [](const std::vector<pybind11::object>& grids_py, const std::vector<std::vector<int>>& solver_to_union,
+           int n_union_bus, bool outer, bool presolved_v, int max_iter, double tol, int device) {
+            std::vector<const ls2g::LSGrid*> grids;
+            for (const pybind11::object& g : grids_py) grids.push_back(&g.cast<const ls2g::LSGrid&>());
+            const multi_grid::MultiGridInputs in = multi_grid::extract_multi_grid_inputs(
+                grids, solver_to_union, n_union_bus, outer, /*resume_from_n=*/false, presolved_v, tol);
+            std::vector<std::shared_ptr<AcPfNrSession>> out;
+            for (std::size_t p = 0; p < grids.size(); ++p) {
+                const multi_grid::SnapshotInputs& s = in.snaps[p];
+                const LedgerData L = multi_grid::snapshot_ledger(in.U, p);
+                out.push_back(std::make_shared<AcPfNrSession>(
+                    s.Ybus, s.V0, s.Sbus, s.slack, RealVect::Ones(s.slack.size()), s.pv, s.pq, max_iter, tol,
+                    device, &L, presolved_v, /*diag_stop_before_state_correction=*/false,
+                    ReorderingAlg::Default, MatchingAlg::None, PivotEpsilonAlg::Default, /*ir_n_steps=*/0,
+                    /*debug_base_case=*/false, s.scaling, s.max_dVa, s.max_dVm));
+            }
+            return out;
+        },
+        pybind11::arg("grids"), pybind11::arg("solver_to_union"), pybind11::arg("n_union_bus"),
+        pybind11::arg("outer") = false, pybind11::arg("presolved_v") = true, pybind11::arg("max_iter") = 30,
+        pybind11::arg("tol") = 1e-8, pybind11::arg("device") = -1);
 
     m.def("_extract_slack_redistribution_data_from_lsgrid",
         [](pybind11::object grid_py, int n_bus_solver, std::vector<int> extra_gens, std::vector<int> extra_stos) {

@@ -710,4 +710,5 @@ def run_second_pass(
         sess.clear_v_init()
     else:
         sess.set_v_init_from(v_init[0], list(v_init[1]))
-    sweep.compute(batch_size=batch_size)
+    sweep.batch_size = batch_size
+    sweep.compute()

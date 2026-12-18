@@ -100,12 +100,12 @@ def _same_adjoint_rows(
             init_from_n_powerflow=init_from_n,
             keep_outer_trace=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         ss._inner.keep_final_jacobian = True
         ss.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
         if gen_off is not None:
             ss.set_contingency_gens(gen_off)
-        ss.compute(batch_size=4)
+        ss.compute()
         return ss
 
     host, dev = run("host"), run("device")

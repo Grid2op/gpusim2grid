@@ -55,6 +55,9 @@ def get_parser() -> argparse.ArgumentParser:
     parser.add_argument("--n_ctg", type=int, default=1000,
                         help="contingencies (lines closed at both ends, at random)")
     parser.add_argument("--seed", type=int, default=0, help="which lines")
+    parser.add_argument("--all_branches", action="store_true",
+                        help="draw from the closed transformers too, not the lines only (with a large "
+                             "--n_ctg: the full N-1 on every branch)")
     parser.add_argument("--batch_size", type=int, default=256, help="GPU slots")
     conv = parser.add_mutually_exclusive_group()
     conv.add_argument("--loose", dest="conv", action="store_const", const="loose",
@@ -94,6 +97,8 @@ def get_parser() -> argparse.ArgumentParser:
     parser.add_argument("--linear_solver", default="cudss",
                         help="batch linear solver: 'cudss' or 'own_lu' (the batched LU of our own; its order "
                              "from --reordering_alg, 'default' = lightsim2grid's constrained order)")
+    parser.add_argument("--outer_loops_backend", default="host", choices=["host", "device"],
+                        help="where the outer loops decide: the host model or the CUDA kernels")
     parser.add_argument("--distributed_slack_inner_loop", action="store_true",
                         help="NROuterDist_KLU: the slack shared inside each inner Newton "
                              "(grid and reference)")
@@ -142,7 +147,7 @@ def load(network: str, params: Parameters,
     from lightsim2grid.network.from_pypowsybl import OlfLoadingParameters, set_olf_outer_loops
     from lightsim2grid.network.from_pypowsybl import init as init_from_pypowsybl
     from lightsim2grid.network.from_pypowsybl._aux_add_slack import _default_distributed_slack
-    if network.endswith((".xiidm", ".iidm", ".xz", ".zip")):
+    if network.endswith((".xiidm", ".iidm", ".xz", ".zip", ".biidm")):
         net = pp.network.load(network, {"iidm.die.with-extensions": "all"})  # pyright: ignore[reportPrivateImportUsage]
     else:
         net = getattr(pp.network, f"create_{network}")()
@@ -222,6 +227,9 @@ def main(args: argparse.Namespace) -> None:
     # lines closed at both ends, drawn at random (the same ones for a seed)
     closed = [i for i, line in enumerate(grid.get_lines()) if line.connected_global]
     rng = np.random.default_rng(args.seed)
+    if args.all_branches:   # every closed line and transformer (lines then trafos, branch ids)
+        n_lines = len(grid.get_lines())
+        closed += [n_lines + i for i, trafo in enumerate(grid.get_trafos()) if trafo.connected_global]
     ctgs = sorted(rng.choice(closed, size=min(args.n_ctg, len(closed)), replace=False).tolist())
     start = v0 if args.init_from_n else np.asarray(grid.get_V(), dtype=complex)
 
@@ -236,7 +244,8 @@ def main(args: argparse.Namespace) -> None:
                                 # ulp above it), as bench_n1.sh
                                 max_iter_base=args.nb_iter,
                                 tol_base=max(args.tol_mva / grid.get_sn_mva(), 1e-8),
-                                reordering_alg=args.reordering_alg, linear_solver=args.linear_solver)
+                                reordering_alg=args.reordering_alg, linear_solver=args.linear_solver,
+                                outer_loops_backend=args.outer_loops_backend, batch_size=args.batch_size)
     ca.cudss_tail = {"enabled": False if args.no_tail else None, "group_size": args.cudss_tail_group_size,
                      "nb_groups": args.cudss_tail_nb_groups}
     ca.own_lu_tail = {"enabled": False if args.no_tail else None,
@@ -247,7 +256,7 @@ def main(args: argparse.Namespace) -> None:
     if args.calibrate_tail:
         print(f"tail calibration: {ca.calibrate_tail_cudss(batch_size=min(args.batch_size, len(ctgs)))}")
     t0 = time.perf_counter()
-    ca.compute(batch_size=args.batch_size)
+    ca.compute()
     t_gpu = time.perf_counter() - t0
     status = np.asarray(ca.get_row_status())
     # no strategy rows: every contingency has its outer result

@@ -31,6 +31,7 @@ from ._kwargs import (
     BatchPowerFlowKwargs,
     ContingencyAnalysisKwargs,
     InjectionSweepKwargs,
+    MultiGridContingencyAnalysisKwargs,
     ScenarioSweepKwargs,
 )
 from ._options import (
@@ -66,6 +67,7 @@ from .enums import (
     Strategy,
 )
 from .injection_sweep import InjectionSweepGPU
+from .multi_grid import MultiGridContingencyAnalysisGPU
 from .scenario_sweep import ScenarioSweepGPU
 
 __all__ = [
@@ -77,6 +79,7 @@ __all__ = [
     "ResultRows",
     "InjectionSweepGPU",
     "ScenarioSweepGPU",
+    "MultiGridContingencyAnalysisGPU",
     "AcPfGPU",
     "warmup",
     "clear_solver_cache",
@@ -107,6 +110,7 @@ __all__ = [
     "InjectionSweepKwargs",
     "ScenarioSweepKwargs",
     "BatchPowerFlowKwargs",
+    "MultiGridContingencyAnalysisKwargs",
 ]
 
 

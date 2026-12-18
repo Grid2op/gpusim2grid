@@ -43,9 +43,9 @@ def _gpu_masked(grid: LSGrid, n_bus: int, spur_line_id: int, **kwargs: Any) -> t
     from gpusim2grid import ContingencyAnalysisGPU
 
     g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True,
-                               precision=None, nb_iter=15, tol_base=1e-10, **kwargs)
+                               precision=None, nb_iter=15, tol_base=1e-10, **kwargs, batch_size=8)
     g.add_contingencies_by_branch_id([[int(spur_line_id)]])
-    g.compute(batch_size=8)
+    g.compute()
     V = g.V_results.to_numpy().reshape(1, n_bus)[0]
     return V, g.last_residuals()[0]
 
@@ -122,9 +122,9 @@ def test_optimize_reference_slack_reduces_skips():
         # the grid's own reference (the facades pick one themselves by default,
         # see test_automatic_reference_slack below)
         g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True, reference_slack="grid",
-                                   precision=None, nb_iter=12, tol_base=1e-10)
+                                   precision=None, nb_iter=12, tol_base=1e-10, batch_size=64)
         g.add_contingencies_by_branch_id(cont)
-        g.compute(batch_size=64)
+        g.compute()
         return int(np.isnan(g.last_residuals()).sum())
 
     skips_default = n_skips()
@@ -139,9 +139,9 @@ def _gpu_ca_spur(grid: LSGrid, cont: list[list[int]],
                  **kw: Any) -> tuple[ContingencyAnalysisGPU, ComplexArray]:
     from gpusim2grid import ContingencyAnalysisGPU
     g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True, precision=None,
-                               nb_iter=12, tol_base=1e-10, **kw)
+                               nb_iter=12, tol_base=1e-10, **kw, batch_size=64)
     g.add_contingencies_by_branch_id(cont)
-    g.compute(batch_size=64)
+    g.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     return g, g.V_results.to_numpy().reshape(len(cont), n_bus)
 
@@ -168,13 +168,13 @@ def test_automatic_reference_slack(solver_atol, path):
 
         def ss(**kw: Any) -> tuple[ScenarioSweepGPU, ComplexArray]:
             sw = ScenarioSweepGPU(grid, handle_disconnected_grid=True, nb_iter=12,
-                                  tol_base=1e-10, precision=None, **kw)
+                                  tol_base=1e-10, precision=None, **kw, batch_size=64)
             S = grid.get_Sbus_solver()
             sn = grid.get_sn_mva()
             sw.set_injections(np.repeat((S.real * sn)[None, :], n_ctg, axis=0),
                               np.repeat((S.imag * sn)[None, :], n_ctg, axis=0), sn)
             sw.set_topology(cont)
-            sw.compute(batch_size=64)
+            sw.compute()
             return sw, sw.solver.V_results.to_numpy().reshape(n_ctg, n_bus)
         g_auto, V_auto = ss()
         g_grid, V_grid = ss(reference_slack="grid")
@@ -266,9 +266,9 @@ def test_flag_off_skips_the_contingency():
 
     grid, n_bus, spur_line, _ = _solved_spur_grid(distributed_slack=False)
     g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=False,
-                               precision=None, nb_iter=15, tol_base=1e-10)
+                               precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     g.add_contingencies_by_branch_id([[int(spur_line)]])
-    g.compute(batch_size=8)
+    g.compute()
     V = g.V_results.to_numpy().reshape(1, n_bus)[0]
     assert np.isnan(g.last_residuals()[0])
     assert np.all(np.isnan(V))
@@ -322,9 +322,9 @@ def test_double_circuit_n2_islands_the_spur(solver_atol):
     ctg = [[line_a], [line_b], [line_a, line_b]]
 
     g = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True,
-                               precision=None, nb_iter=15, tol_base=1e-10)
+                               precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     g.add_contingencies_by_branch_id(ctg)
-    g.compute(batch_size=8)
+    g.compute()
     V = g.V_results.to_numpy().reshape(len(ctg), n_bus)
     residual = g.last_residuals()
 
@@ -350,9 +350,9 @@ def test_double_circuit_n2_islands_the_spur(solver_atol):
 
     # With the flag off, the same N-2 is skipped outright (legacy behaviour).
     g_off = ContingencyAnalysisGPU(grid, handle_disconnected_grid=False,
-                                   precision=None, nb_iter=15, tol_base=1e-10)
+                                   precision=None, nb_iter=15, tol_base=1e-10, batch_size=8)
     g_off.add_contingencies_by_branch_id(ctg)
-    g_off.compute(batch_size=8)
+    g_off.compute()
     residual_off = g_off.last_residuals()
     assert np.all(np.isfinite(residual_off[:2]))
     assert np.isnan(residual_off[2])

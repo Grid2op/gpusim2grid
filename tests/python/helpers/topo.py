@@ -189,6 +189,8 @@ def make_ca(
     default (``own_lu_tail``: from the first free slot, one slot at a time)."""
     from gpusim2grid import ContingencyAnalysisGPU
 
+    if batch_size is not None:
+        kwargs["batch_size"] = batch_size
     ca = ContingencyAnalysisGPU(grid, nb_iter=MAX_IT, **settings, **kwargs)
     if settings.get("scheduling") == "continuous" and batch_size is not None:
         ca.cudss_tail = {"nb_groups": batch_size, "group_size": 1}

@@ -177,8 +177,12 @@ class ViolationThresholdFacadeMixin:
         semantics -- every checked limit moves towards a healthy anchor,
         ``t * limit + (1 - t) * anchor`` (0 for currents, the bus nominal voltage clamped into
         ``[vmin, vmax]`` for voltages); records keep the configured limit. A constructor
-        argument."""
+        argument; takes effect on the next ``compute()``."""
         return self._violation_threshold
+
+    @violation_threshold.setter
+    def violation_threshold(self, value: float) -> None:
+        self._violation_threshold = check_threshold(value)
 
     def _configured_limits(self: ThresholdHost) -> Limits:
         """(vmin, vmax, limit_a1, limit_a2, n_lines): the limits given, else the grid's."""

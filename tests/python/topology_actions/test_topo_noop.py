@@ -39,7 +39,7 @@ def _run(
         ca.set_actions(actions)
     if strategies is not None:
         ca.add_strategies(strategies)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     n = len(CTGS) + (len(strategies) if strategies else 0)
     return ca, batch_V(ca, n)
 

@@ -78,10 +78,10 @@ def test_context_init_is_reported_separately_from_gpu_compute(
     ca = ContingencyAnalysisGPU(
         (d["Ybus"], d["v_init"].copy(), d["Sbus"], d["slack"],
          d["slack_weights"], d["pv"], d["pq"]),
-        nb_iter=3, init_from_n_powerflow=False)
+        nb_iter=3, init_from_n_powerflow=False, batch_size=2)
     ca.set_branch_data(*branch_data)
     ca.add_contingencies_by_branch_id([[0], [1]])
-    ca.compute(batch_size=2)
+    ca.compute()
 
     t = ca.timings
     dd = t.to_dict()

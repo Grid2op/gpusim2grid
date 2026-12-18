@@ -411,6 +411,11 @@ struct BatchPfDriver {
     bool _has_branch_admittances = false;
     bool _has_branch_data        = false;
     int  n_branches_      = 0;
+    // a multi-grid batch (upload_snapshot_branch_admittances): the branch and bus arrays hold
+    // n_snap_ grids' values one after the other, a slot reading its own grid's (d_slot_snap)
+    int  n_snap_          = 1;
+    long long snap_bus_stride_    = 0;
+    long long snap_branch_stride_ = 0;
 
     thrust::device_vector<int>             d_branch_from;
     thrust::device_vector<int>             d_branch_to;
@@ -950,6 +955,21 @@ struct BatchPfDriver {
         Eigen::Ref<const RealVect>        bus_vn_kv,
         double                            sn_mva);
 
+    // A multi-grid batch's branch data: n_snap grids' arrays one after the other ([n_snap x
+    // n_branch] ends in the driver's bus numbering, effective blocks; bus_vn_kv [n_snap x n_bus]),
+    // each slot reading its own grid's (the source's d_slot_snap). For the limit check only: no
+    // flow buffers. set_violation_limits then takes [n_snap x n_bus] / [n_snap x n_branch] limits.
+    void upload_snapshot_branch_admittances(
+        int n_snap,
+        Eigen::Ref<const Eigen::VectorXi> branch_from,
+        Eigen::Ref<const Eigen::VectorXi> branch_to,
+        Eigen::Ref<const CplxVect>        yff_eff,
+        Eigen::Ref<const CplxVect>        yft_eff,
+        Eigen::Ref<const CplxVect>        ytf_eff,
+        Eigen::Ref<const CplxVect>        ytt_eff,
+        Eigen::Ref<const RealVect>        bus_vn_kv,
+        double                            sn_mva);
+
     void copy_flow_results_to_host(RealVect& or_amps_out,
                                     RealVect& ex_amps_out) const;
 
@@ -1230,6 +1250,9 @@ private:
     void _oc_write_controls(const std::vector<int>& slots, bool reload_sbus);
     // the converged slots `slots` gathered to the host; returns the row stride
     void _oc_gather(const std::vector<int>& slots, const NrIterBuffers& buf, bool download = true);
+    // The rows leaving as Unrealistic: the buses their slot's state was rejected on, handed
+    // to the outer hook (OuterHook::set_unrealistic_voltages). Before the slots are reloaded.
+    void _oc_record_unrealistic(const std::vector<RowStatus>& leave_st, int S, const NrIterBuffers& buf);
     void _oc_write_controls_device(outer::DeviceOuterHook* dev, const std::vector<int>& slots, bool reload_sbus);
 
     // Building blocks shared by the chunked and the continuous schedules (see

@@ -47,10 +47,10 @@ pytestmark = [
 def _outer_ca(grid: LSGrid, reordering_alg: ReorderingAlgorithmLike) -> tuple[ContingencyAnalysisGPU, int]:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                                tol=TOL_MVA / grid.get_sn_mva(), reordering_alg=reordering_alg)
+                                tol=TOL_MVA / grid.get_sn_mva(), reordering_alg=reordering_alg, batch_size=4)
     lines = [i for i, line in enumerate(grid.get_lines()) if line.connected_global]
     ca.add_contingencies_by_branch_id([[c] for c in lines])
-    ca.compute(batch_size=4)
+    ca.compute()
     return ca, len(lines)
 
 

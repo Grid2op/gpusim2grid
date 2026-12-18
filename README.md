@@ -32,6 +32,10 @@ In order of maturity:
    injection profile is solved together with row `i`'s own set of tripped
    branches, independently of every other row. Mirrors lightsim2grid's own
    `ScenarioSweep`.
+5. **Several snapshots in one batch** (`MultiGridContingencyAnalysisGPU`) — the
+   contingency analyses of P solved grids, e.g. a day's snapshots of one network, in
+   one GPU batch on the union of their Jacobian patterns; every row is its own grid's
+   `ContingencyAnalysisGPU` row. Example: `examples/multi_grid_day.py`.
 
 The three batch workloads run in one of two schedules: **chunked** (every row of a
 chunk runs the same number of iterations) or **continuous** (`scheduling="continuous"`:
@@ -168,7 +172,7 @@ grid.ac_pf(np.ones(grid.get_bus_vn_kv().shape[0], dtype=complex), 10, 1e-8)
 ca = g2g.ContingencyAnalysisGPU(grid, nb_iter=4)
 ca.add_contingencies_by_branch_id([[12], [4], [12, 4]])    # branch ids, lines-then-trafos
 
-V = ca.compute(batch_size=512)   # DLPack capsule, shape (n_ctg, n_bus), complex
+V = ca.compute()   # DLPack capsule, shape (n_ctg, n_bus), complex
 residuals = ca.last_residuals()  # per-contingency ‖F‖∞ (NaN = skipped)
 timings = ca.timings             # BatchTimings, per-phase breakdown
 ```
@@ -181,7 +185,7 @@ contingencies (`reference_slack="auto"`):
 ```python
 ca = g2g.ContingencyAnalysisGPU(grid, handle_disconnected_grid=True, nb_iter=4)
 ca.add_contingencies_by_branch_id([[12], [4], [12, 4]])
-V = ca.compute(batch_size=512)
+V = ca.compute()
 ```
 
 Rows of very different difficulty are better served by the continuous schedule,
@@ -196,7 +200,7 @@ before the next ``compute()`` if you need a snapshot):
 
 ```python
 import torch
-V_torch = torch.from_dlpack(ca.compute(batch_size=512))
+V_torch = torch.from_dlpack(ca.compute())
 ```
 
 Row `i`'s injection paired with row `i`'s own topology, independently of every
@@ -206,7 +210,7 @@ other row — the GPU analogue of lightsim2grid's `ScenarioSweep`:
 sweep = g2g.ScenarioSweepGPU(grid, nb_iter=4)
 sweep.set_injections_from_elements(load_p, load_q, gen_p)  # (n_scen, n_load/n_gen)
 sweep.set_topology([[], [3], [], [3, 12]])                 # one branch-id list per row
-V = sweep.compute(batch_size=512)
+V = sweep.compute()
 disconnected = sweep.get_disconnected()  # which rows a topology trip islanded
 ```
 
@@ -307,7 +311,8 @@ Directions we plan to pursue — **any help or ideas are very welcome**:
   plain contingency-analysis path.
 - **Best action selector** — given one or several grid snapshots and a list of
   candidate actions, find the best action(s) to apply, by evaluating the candidates in
-  batch on the GPU.
+  batch on the GPU. The evaluation is there (strategies on `ContingencyAnalysisGPU` and
+  `MultiGridContingencyAnalysisGPU`, ranked by `get_max_loading`); the selection is not.
 - **Performance** — a single kernel assembling the Jacobian and the mismatch straight
   into the batched LU's own layout, and the LU itself (factor and solve fused).
 - Deeper `lightsim2grid` integration and a simpler, more ergonomic public API.

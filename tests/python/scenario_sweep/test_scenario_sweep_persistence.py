@@ -82,13 +82,13 @@ def _fresh(grid: LSGrid, scales: Sequence[float] | FloatArray, topology: list[li
            gen_v: FloatArray | None = None, **kw: Any) -> tuple[ComplexArray, ScenarioSweepGPU]:
     """A brand-new session solving the same rows: the reference for every path."""
     from gpusim2grid import ScenarioSweepGPU
-    sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, **kw)
+    sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, **kw, batch_size=len(scales))
     sw.set_injections_from_elements(*_rows(grid, scales))
     if topology is not None:
         sw.set_topology(topology)
     if gen_v is not None:
         sw.set_gen_v(gen_v)
-    V = _np(sw.compute(batch_size=len(scales)))
+    V = _np(sw.compute())
     return V, sw
 
 
@@ -108,11 +108,11 @@ class TestHotPath:
     def test_second_compute_reuses_the_driver(self, ieee14_base_case, solver_atol):
         from gpusim2grid import ScenarioSweepGPU
         grid = ieee14_base_case["grid"]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=3)
         scales1, scales2 = [1.0, 1.1, 0.9], [0.95, 1.05, 1.2]
 
         sw.set_injections_from_elements(*_rows(grid, scales1))
-        V1 = _np(sw.compute(batch_size=3))
+        V1 = _np(sw.compute())
         t1 = sw.timings
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 1
         assert t1.t_analysis_ms > 0.0
@@ -122,7 +122,7 @@ class TestHotPath:
         _check_to_dict(t1)
 
         sw.set_injections_from_elements(*_rows(grid, scales2))
-        V2 = _np(sw.compute(batch_size=3))
+        V2 = _np(sw.compute())
         t2 = sw.timings
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 1
         assert sw.run_counter == 2
@@ -144,12 +144,12 @@ class TestHotPath:
         torch = pytest.importorskip("torch")
         from gpusim2grid import ScenarioSweepGPU
         grid = ieee14_base_case["grid"]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.1]))
-        view = torch.from_dlpack(sw.compute(batch_size=2))
+        view = torch.from_dlpack(sw.compute())
         snap = view.clone()
         sw.set_injections_from_elements(*_rows(grid, [0.9, 1.2]))
-        sw.compute(batch_size=2)
+        sw.compute()
         assert not torch.equal(view, snap)          # same memory, new values
         assert torch.equal(view, torch.from_dlpack(sw.solver.v_results_dlpack()))
 
@@ -157,23 +157,23 @@ class TestHotPath:
         from gpusim2grid import ScenarioSweepGPU
         grid = ieee14_base_case["grid"]
         n_gen = len(grid.get_generators())
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.05]))
         gv1 = np.full((2, n_gen), np.nan)
         gv1[0, 1] = 1.03
         gv2 = np.full((2, n_gen), np.nan)
         gv2[1, 2] = 1.02
         sw.set_gen_v(gv1)
-        V1 = _np(sw.compute(batch_size=2))
+        V1 = _np(sw.compute())
         sw.set_gen_v(gv2)
-        V2 = _np(sw.compute(batch_size=2))
+        V2 = _np(sw.compute())
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 1
         _one_time_costs_zero(sw.timings)
         np.testing.assert_allclose(V1, _fresh(grid, [1.0, 1.05], gen_v=gv1)[0], atol=solver_atol)
         np.testing.assert_allclose(V2, _fresh(grid, [1.0, 1.05], gen_v=gv2)[0], atol=solver_atol)
         # Dropping the override: back to the base-case voltages.
         sw.solver.clear_gen_v()
-        V3 = _np(sw.compute(batch_size=2))
+        V3 = _np(sw.compute())
         np.testing.assert_allclose(V3, _fresh(grid, [1.0, 1.05])[0], atol=solver_atol)
         assert sw.driver_build_counter == 1
 
@@ -194,10 +194,12 @@ class TestHotPath:
         sw = _with_limits(ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL))
         for scales in ([1.0, 1.1], [1.2, 0.8]):
             sw.set_injections_from_elements(*_rows(grid, scales))
-            sw.compute(batch_size=2)
+            sw.batch_size = 2
+            sw.compute()
             ref = _with_limits(ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL))
             ref.set_injections_from_elements(*_rows(grid, scales))
-            ref.compute(batch_size=2)
+            ref.batch_size = 2
+            ref.compute()
             for key in ("low_voltage", "high_voltage", "current"):
                 np.testing.assert_array_equal(sw.get_violation_counts()[key],
                                               ref.get_violation_counts()[key])
@@ -219,19 +221,19 @@ class TestWarmPath:
         from gpusim2grid import ScenarioSweepGPU
         grid, _, spur_line, _ = _solved_spur_grid(distributed_slack=False)
         scales = [1.0, 1.05, 0.95, 1.1]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=4)
         sw.set_injections_from_elements(*_rows(grid, scales))
 
         topo_a = [[], [3], [], [int(spur_line)]]        # row 3 islands the spur bus
         sw.set_topology(topo_a)
-        Va = _np(sw.compute(batch_size=4))
+        Va = _np(sw.compute())
         assert list(sw.get_disconnected()) == [0, 0, 0, 1]
         assert np.all(np.isnan(Va[3]))
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 1
 
         topo_b = [[int(spur_line)], [], [5], []]        # row 0 islands, row 3 recovers
         sw.set_topology(topo_b)
-        Vb = _np(sw.compute(batch_size=4))
+        Vb = _np(sw.compute())
         assert list(sw.get_disconnected()) == [1, 0, 0, 0]
         assert np.all(np.isnan(Vb[0])) and np.all(np.isfinite(Vb[3]))
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 2
@@ -253,14 +255,14 @@ class TestWarmPath:
         reporting them -- they used to be wiped by every run."""
         from gpusim2grid import ScenarioSweepGPU
         grid, _, spur_line, _ = _solved_spur_grid(distributed_slack=False)
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
         topo = [[], [int(spur_line)]]                   # row 1 islands the spur bus
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.05]))
         sw.set_topology(topo)
-        sw.compute(batch_size=2)
+        sw.compute()
         assert list(sw.get_disconnected()) == [0, 1]
         sw.set_injections_from_elements(*_rows(grid, [1.1, 0.95]))
-        V = _np(sw.compute(batch_size=2))
+        V = _np(sw.compute())
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 1   # hot
         assert list(sw.get_disconnected()) == [0, 1]
         assert sw.timings.n_disconnected == 1
@@ -276,12 +278,12 @@ class TestWarmPath:
         spur_solver = int(me_to_solver[spur_bus]) if me_to_solver.size else int(spur_bus)
         scales = [1.0, 1.1]
         sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL,
-                              handle_disconnected_grid=True)
+                              handle_disconnected_grid=True, batch_size=2)
         sw.set_injections_from_elements(*_rows(grid, scales))
         sw.set_topology([[], []])
-        V0 = _np(sw.compute(batch_size=2))
+        V0 = _np(sw.compute())
         sw.set_topology([[int(spur_line)], []])
-        V1 = _np(sw.compute(batch_size=2))
+        V1 = _np(sw.compute())
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 2
         assert list(sw.get_disconnected()) == [0, 0]
         assert np.isnan(V1[0, spur_solver]) and np.all(np.isfinite(V1[1]))
@@ -298,37 +300,39 @@ class TestColdPath:
     def test_shape_and_config_changes_rebuild(self, ieee14_base_case, solver_atol):
         from gpusim2grid import ScenarioSweepGPU
         grid = ieee14_base_case["grid"]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
 
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.1]))
-        sw.compute(batch_size=2)
+        sw.compute()
         assert sw.driver_build_counter == 1
 
         # n_scenarios changed -> cold
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.1, 0.9]))
-        V = _np(sw.compute(batch_size=3))
+        sw.batch_size = 3
+        V = _np(sw.compute())
         assert sw.driver_build_counter == 2
         assert sw.timings.t_analysis_ms > 0.0
         np.testing.assert_allclose(V, _fresh(grid, [1.0, 1.1, 0.9])[0], atol=solver_atol)
 
         # strategy changed -> cold
         sw.strategy = "direct_iter0_only"
-        sw.compute(batch_size=3)
+        sw.compute()
         assert sw.driver_build_counter == 3
 
         # reordering changed -> cold
         sw.reordering_alg = "amd"
-        sw.compute(batch_size=3)
+        sw.compute()
         assert sw.driver_build_counter == 4
 
         # nb_iter changed -> NOT a rebuild, but takes effect
         sw.nb_iter = NB_ITER + 3
-        sw.compute(batch_size=3)
+        sw.compute()
         assert sw.driver_build_counter == 4
         assert sw.timings.nb_iter == NB_ITER + 3
 
         # batch_size changed -> cold
-        sw.compute(batch_size=2)
+        sw.batch_size = 2
+        sw.compute()
         assert sw.driver_build_counter == 5
 
     @needs_bridge
@@ -337,11 +341,11 @@ class TestColdPath:
         grid, _, spur_line, _ = _solved_spur_grid(distributed_slack=False)
         scales = [1.0, 1.05, 0.95, 1.1, 1.02]
         topo = [[int(spur_line)], [], [int(spur_line)], [], []]   # 2 islanded rows
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=5)
         sw.solver.fixed_batch_capacity = True
         sw.set_injections_from_elements(*_rows(grid, scales))
         sw.set_topology(topo)
-        V = _np(sw.compute(batch_size=5))
+        V = _np(sw.compute())
         t = sw.timings
         assert t.n_chunks == 1
         assert t.chunk_size == 5 and sw.solver.used_batch_size == 5
@@ -379,12 +383,14 @@ class TestContinuous:
             if top is not topo:
                 sw.set_topology(top)
                 topo = top
-            V = _np(sw.compute(batch_size=3))
+            sw.batch_size = 3
+            V = _np(sw.compute())
             assert (sw.driver_build_counter, sw.source_build_counter) == builds
             ref = tail(ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, **kw))
             ref.set_injections_from_elements(*_rows(grid, scales))
             ref.set_topology(top)
-            V_ref = _np(ref.compute(batch_size=3))
+            ref.batch_size = 3
+            V_ref = _np(ref.compute())
             np.testing.assert_allclose(V, V_ref, atol=1e-3 * solver_atol)
             np.testing.assert_array_equal(sw.get_row_iterations(), ref.get_row_iterations())
         _one_time_costs_zero(sw.timings)
@@ -402,11 +408,11 @@ class TestContinuous:
         few = [[spur], [spur], [spur], [], []]          # 2 rows active
         none = [[], [], [], [], []]                       # 5 rows active
         some = [[spur], [], [spur], [], []]              # 3 rows active
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, scheduling="continuous")
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, scheduling="continuous", batch_size=5)
         sw.set_injections_from_elements(*_rows(grid, scales))
         for top, builds in ((few, (1, 1)), (none, (2, 2)), (some, (2, 3))):
             sw.set_topology(top)
-            V = _np(sw.compute(batch_size=5))
+            V = _np(sw.compute())
             assert (sw.driver_build_counter, sw.source_build_counter) == builds
             ref = _fresh(grid, scales, topology=top, scheduling="continuous")[0]
             np.testing.assert_allclose(V, ref, atol=1e-3 * solver_atol)   # NaN rows alike
@@ -420,7 +426,7 @@ class TestDevicePath:
         from gpusim2grid._ls2g_utils import build_bus_injections
         grid = ieee14_base_case["grid"]
         scales = [1.0, 1.1, 0.9]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=3)
         el = sw._elements
         assert el is not None
         p_mw, q_mvar = build_bus_injections(el, *_rows(grid, scales))
@@ -428,14 +434,14 @@ class TestDevicePath:
                          dtype=torch.complex64 if is_fp32 else torch.complex128,
                          device="cuda")
         sw.solver.set_injections_dlpack(S.__dlpack__(), torch.cuda.current_stream().cuda_stream)
-        V_dev = _np(sw.compute(batch_size=3))
+        V_dev = _np(sw.compute())
         ref = _fresh(grid, scales)[0]
         np.testing.assert_allclose(V_dev, ref, atol=solver_atol)
 
         # The tensor was consumed by copy: freeing it changes nothing.
         del S
         torch.cuda.synchronize()
-        V_again = _np(sw.compute(batch_size=3))
+        V_again = _np(sw.compute())
         np.testing.assert_allclose(V_again, ref, atol=solver_atol)
         assert sw.driver_build_counter == 1
 
@@ -459,10 +465,10 @@ class TestStateKeptAcrossRuns:
         from gpusim2grid import ScenarioSweepGPU
         grid, _, spur_line, _ = _solved_spur_grid(distributed_slack=False)
         scales = [1.0, 1.05, 0.95]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=3)
         sw.set_injections_from_elements(*_rows(grid, scales))
         sw.set_topology([[], [int(spur_line)], []])        # row 1 islands the spur bus
-        V1 = _np(sw.compute(batch_size=3))
+        V1 = _np(sw.compute())
         assert list(sw.get_disconnected()) == [0, 1, 0]
         assert sw.timings.n_disconnected == 1
         assert np.all(np.isnan(V1[1]))
@@ -473,7 +479,7 @@ class TestStateKeptAcrossRuns:
             gen_v = np.full((3, len(grid.get_gen_target_p())), np.nan)
             gen_v[:, 0] = 1.02
             sw.set_gen_v(gen_v)
-        V2 = _np(sw.compute(batch_size=3))
+        V2 = _np(sw.compute())
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 1   # hot
         assert np.all(np.isnan(V2[1]))
         assert list(sw.get_disconnected()) == [0, 1, 0]
@@ -486,9 +492,9 @@ class TestStateKeptAcrossRuns:
         from gpusim2grid._ls2g_utils import extract_branch_data
         grid = ieee14_base_case["grid"]
         scales = [1.0, 1.1]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
         sw.set_injections_from_elements(*_rows(grid, scales))
-        sw.compute(batch_size=2)
+        sw.compute()
         sw.compute_flows()
         or1 = sw.or_amps.to_numpy().copy()
         ex1 = sw.ex_amps.to_numpy().copy()
@@ -499,7 +505,7 @@ class TestStateKeptAcrossRuns:
         (b_from, b_to, yff, yft, ytf, ytt, vn_kv, sn_mva), _, _ = extract_branch_data(grid)
         sw.set_branch_data(b_from, b_to, 2 * np.asarray(yff), 2 * np.asarray(yft),
                            2 * np.asarray(ytf), 2 * np.asarray(ytt), vn_kv, sn_mva)
-        sw.compute(batch_size=2)
+        sw.compute()
         assert sw.driver_build_counter == 1                 # same driver
         sw.compute_flows()
         np.testing.assert_allclose(sw.or_amps.to_numpy(), 2 * or1, rtol=solver_atol, atol=solver_atol)
@@ -513,25 +519,25 @@ class TestStateKeptAcrossRuns:
         grid, _, spur_line, _ = _solved_spur_grid(distributed_slack=False)
         spur = int(spur_line)
         scales = [1.0, 1.05, 0.95, 1.1, 0.9, 1.02]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=6)
         sw.set_injections_from_elements(*_rows(grid, scales))
 
         sw.set_topology([[spur]] * 5 + [[]])               # 1 active row of 6
-        sw.compute(batch_size=6)
+        sw.compute()
         assert sw.solver.n_active == 1 and sw.solver.capacity == 1
         assert sw.driver_build_counter == 1
 
         # mild growth (1 -> 2 active): one extra chunk, no new analysis
         topo_mild = [[spur]] * 4 + [[], []]
         sw.set_topology(topo_mild)
-        V_mild = _np(sw.compute(batch_size=6))
+        V_mild = _np(sw.compute())
         assert sw.driver_build_counter == 1 and sw.source_build_counter == 2
         assert sw.solver.capacity == 1
 
         # all 6 active: 6 chunks at the live capacity vs 1 fresh -> rebuild
         topo_all = [[]] * 6
         sw.set_topology(topo_all)
-        V_all = _np(sw.compute(batch_size=6))
+        V_all = _np(sw.compute())
         assert sw.driver_build_counter == 2
         assert sw.solver.n_active == 6 and sw.solver.capacity == 6
         assert list(sw.get_disconnected()) == [0] * 6
@@ -546,14 +552,14 @@ class TestStateKeptAcrossRuns:
         from gpusim2grid import ScenarioSweepGPU
         grid = ieee14_base_case["grid"]
         sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL,
-                              compute_limit_violations=True)
+                              compute_limit_violations=True, batch_size=2)
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.1]))
-        sw.compute(batch_size=2)
+        sw.compute()
         t_on = sw.timings.t_violation_check
         assert t_on.wall_ms > 0.0 or t_on.gpu_ms > 0.0
 
         sw.compute_limit_violations = False
-        sw.compute(batch_size=2)
+        sw.compute()
         assert sw.driver_build_counter == 1                 # same driver
         t_off = sw.timings.t_violation_check
         assert t_off.wall_ms == 0.0 and t_off.gpu_ms == 0.0
@@ -567,10 +573,10 @@ class TestStateKeptAcrossRuns:
         grid = ieee14_base_case["grid"]
         scales = [1.0, 1.1]
         topo = [[3], []]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=2)
         sw.set_injections_from_elements(*_rows(grid, scales))
         sw.set_topology(topo)
-        V1 = _np(sw.compute(batch_size=2))
+        V1 = _np(sw.compute())
 
         args, _, _ = extract_branch_data(grid)
         short: tuple[Any, ...] = tuple(np.asarray(a)[:3] for a in args[:6]) + tuple(args[6:])
@@ -578,7 +584,7 @@ class TestStateKeptAcrossRuns:
             sw.set_branch_data(*short)
 
         # refused before anything was replaced: same topology, same answer
-        V2 = _np(sw.compute(batch_size=2))
+        V2 = _np(sw.compute())
         np.testing.assert_allclose(V2, V1, atol=solver_atol)
         np.testing.assert_allclose(V2, _fresh(grid, scales, topology=topo)[0],
                                    atol=solver_atol)
@@ -593,10 +599,10 @@ class TestStateKeptAcrossRuns:
         grid = ieee14_base_case["grid"]
         topo = [[3], []]
         sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL,
-                              compute_limit_violations=True)
+                              compute_limit_violations=True, batch_size=2)
         sw.set_injections_from_elements(*_rows(grid, [1.0, 1.1]))
         sw.set_topology(topo)
-        V1 = _np(sw.compute(batch_size=2))
+        V1 = _np(sw.compute())
         sw.compute_flows()
         or1 = sw.or_amps.to_numpy().reshape(2, -1).copy()
         n_bra = or1.shape[1]
@@ -607,10 +613,11 @@ class TestStateKeptAcrossRuns:
                            np.append(yff, z), np.append(yft, z),
                            np.append(ytf, z), np.append(ytt, z), vn_kv, sn_mva)
         with pytest.raises(RuntimeError, match="set_limits"):
-            sw.compute(batch_size=2)
+            sw.compute()
 
         sw.compute_limit_violations = False
-        V2 = _np(sw.compute(batch_size=2))
+        sw.batch_size = 2
+        V2 = _np(sw.compute())
         np.testing.assert_allclose(V2, V1, atol=solver_atol)
         sw.compute_flows()
         or2 = sw.or_amps.to_numpy().reshape(2, -1)
@@ -629,16 +636,16 @@ class TestStateKeptAcrossRuns:
         grid, _, spur_line, _ = _solved_spur_grid(distributed_slack=False)
         spur = int(spur_line)
         scales = [1.0, 1.05, 0.95, 1.1]
-        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL)
+        sw = ScenarioSweepGPU(grid, nb_iter=NB_ITER, tol_base=TOL, batch_size=4)
         sw.solver.keep_final_jacobian = True
         sw.set_injections_from_elements(*_rows(grid, scales))
         sw.set_topology([[spur], [spur], [], []])
-        sw.compute(batch_size=4)
+        sw.compute()
         assert sw.solver.capacity == 2
 
         topo = [[]] * 4
         sw.set_topology(topo)
-        V = _np(sw.compute(batch_size=4))                # used to raise
+        V = _np(sw.compute())                # used to raise
         assert sw.driver_build_counter == 2 and sw.solver.capacity == 4
         np.testing.assert_allclose(V, _fresh(grid, scales, topology=topo)[0],
                                    atol=solver_atol)

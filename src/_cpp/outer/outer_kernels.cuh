@@ -50,7 +50,9 @@ __global__ void vc_hold_fill_J_kernel(
     const int*            __restrict__ d_rowpos,     // flat, grp_count entries per sharing row
     const int*            __restrict__ d_grp_start,
     const int*            __restrict__ d_grp_count,
-    int n_ctrl, int n_grp, int nnz_J, int batch);
+    int n_ctrl, int n_grp, int nnz_J, int batch,
+    // a multi-grid batch: each slot's snapshot, the tables [n_snapshots x n] (nullptr: one grid)
+    const int* slot_snap = nullptr);
 
 // One thread per (slot, group): the voltage row and the sharing rows' residuals.
 __global__ void vc_hold_rows_kernel(
@@ -69,7 +71,9 @@ __global__ void vc_hold_rows_kernel(
     const int*             __restrict__ d_sh_row,     // [n_ctrl] -1 for a first controller
     const int*             __restrict__ d_grp_start,
     const int*             __restrict__ d_grp_count,
-    int n_ctrl, int n_grp, int n_bus, int dim_J, int batch);
+    int n_ctrl, int n_grp, int n_bus, int dim_J, int batch,
+    // a multi-grid batch: each slot's snapshot, the tables [n_snapshots x n] (nullptr: one grid)
+    const int* slot_snap = nullptr);
 
 // One thread per (listed slot, watched bus): V, V.conj(Ibus) and Sbus there, as
 // cuda_real_type, out[i * stride + {0..5} * n_watch + w]; then the slot's
@@ -89,6 +93,22 @@ __global__ void oc_gather_kernel(
 // Newton unknown in that slot (not a pinned switchable bus) is outside
 // [vmin, vmax], written to out[i * stride + stride - 1]; the slot's
 // slack_absorbed (0 without one) to out[i * stride + stride - 2].
+// One thread per listed slot (rows the check rejected, so few): the candidate buses
+// oc_unrealistic_kernel flags, in candidate (solver bus) order -- out_bus / out_vm / out_lim
+// [i * n_cand + k], their count in out_n[i]; out_lim the bound crossed.
+__global__ void oc_unrealistic_list_kernel(
+          int*             __restrict__ out_n,
+          int*             __restrict__ out_bus,
+          cuda_real_type*  __restrict__ out_vm,
+          cuda_real_type*  __restrict__ out_lim,
+    const cudaComplexType* __restrict__ d_V,
+    const unsigned char*   __restrict__ d_pin,        // [S * n_pin] or nullptr
+    const int*             __restrict__ d_cand_bus,   // [n_cand]
+    const int*             __restrict__ d_cand_pin,   // [n_cand] its switchable index, -1 none
+    const int*             __restrict__ d_slots,
+    int n_list, int n_cand, int n_pin, int n_bus,
+    cuda_real_type vmin, cuda_real_type vmax);
+
 __global__ void oc_unrealistic_kernel(
           cuda_real_type*  __restrict__ d_out,
     const cudaComplexType* __restrict__ d_V,

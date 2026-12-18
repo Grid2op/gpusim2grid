@@ -158,14 +158,14 @@ def test_element_path_matches_bus_level_api(ieee14_grid, ieee14_base_case,
     elements = extract_injection_elements(grid, n_bus)
     p_mw, q_mvar = build_bus_injections(elements, load_p_s, load_q_s, gen_p_s)
 
-    sweep_bus = InjectionSweepGPU(grid, nb_iter=_NB_ITER)
+    sweep_bus = InjectionSweepGPU(grid, nb_iter=_NB_ITER, batch_size=n_scen)
     sweep_bus.set_injections(p_mw, q_mvar, sn_mva)
-    sweep_bus.compute(batch_size=n_scen)
+    sweep_bus.compute()
     v_bus = sweep_bus.V_results.to_numpy().reshape(n_scen, n_bus).copy()
 
-    sweep_el = InjectionSweepGPU(grid, nb_iter=_NB_ITER)
+    sweep_el = InjectionSweepGPU(grid, nb_iter=_NB_ITER, batch_size=n_scen)
     sweep_el.set_injections_from_elements(load_p_s, load_q_s, gen_p_s)
-    sweep_el.compute(batch_size=n_scen)
+    sweep_el.compute()
     v_el = sweep_el.V_results.to_numpy().reshape(n_scen, n_bus).copy()
 
     assert np.abs(v_el - v_bus).max() <= solver_atol
@@ -207,9 +207,9 @@ def test_perturbed_scenario_matches_lightsim2grid(solver_atol):
     load_q_s = np.stack([load_q, load_q_new])
     gen_p_s = np.stack([gen_p, gen_p_new])
 
-    sweep = InjectionSweepGPU(grid, nb_iter=_NB_ITER)
+    sweep = InjectionSweepGPU(grid, nb_iter=_NB_ITER, batch_size=2)
     sweep.set_injections_from_elements(load_p_s, load_q_s, gen_p_s)
-    sweep.compute(batch_size=2)
+    sweep.compute()
     v_gpu = sweep.V_results.to_numpy().reshape(2, n_bus).copy()
     assert (sweep.last_residuals() < 1e-6).all()
 

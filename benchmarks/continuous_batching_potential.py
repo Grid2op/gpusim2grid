@@ -65,7 +65,8 @@ def needed_iterations(ca: ContingencyAnalysisGPU, batch_size: int, nb_iter_max: 
     for nb in range(1, nb_iter_max + 1):
         ca.solver.nb_iter = nb
         t0 = time.perf_counter()
-        ca.compute(batch_size=batch_size)
+        ca.batch_size = batch_size
+        ca.compute()
         wall[nb] = 1e3 * (time.perf_counter() - t0)
         res = np.asarray(ca.last_residuals(), dtype=float)
         if need is None:

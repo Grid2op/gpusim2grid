@@ -3,13 +3,32 @@ Change Log
 
 [0.4.1] (unreleased)
 --------------------
+- [ADDED] ``UNREALISTIC_STATE`` / ``OUTER_LOOP_FAILED`` / ``SOLVER_FAILED`` violation types (lightsim2grid 1.3.2, #314): a row
+  the outer loops reject now reports why, and an unrealistic one the buses it was rejected on
+  (``OuterRowResult.unrealistic_voltages``), not a lone ``DIVERGENCE``.
+- [FIXED] ``Action.apply_to`` opens one end of a branch alone again: lightsim2grid 1.3.2's ``deactivate_*_side*``
+  opens both while the grid synchronises the ends (its default), so half-open branches came out disconnected.
 - [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
+- [BREAKING] ``batch_size`` is a constructor argument and attribute of ``ContingencyAnalysisGPU``,
+  ``InjectionSweepGPU`` and ``ScenarioSweepGPU`` (default 512), no longer a ``compute()`` one: options in the
+  constructor, ``compute()`` takes none (scikit-learn's convention: parameters in ``__init__``, settable between
+  runs). To sweep batch sizes, set ``obj.batch_size`` between runs.
+- [IMPROVED] The facades take the same options in the same place: ``violation_tol`` / ``_rel_tol`` / ``_capacity``
+  in the constructors, ``violation_threshold`` and ``nb_iter`` settable, ``nb_iter_per_round`` in the multi-grid one.
 - [ADDED] ``gpusim2grid.enums``: str enums of the string options (``Strategy``, ``Scheduling``, ``LinearSolverKind``...),
   exported at top level; a member is its string, so the facades take either.
 - [ADDED] The package is typed (``py.typed``): every signature annotated, checked by pyright in CI (strict rules on
   ``src/``, standard on tests, benchmarks and examples; ``tools/generate_stubs.sh`` then ``pyright``).
 - [ADDED] ``ContingencyAnalysisKwargs`` and the other ``*Kwargs`` TypedDicts: the constructors' keyword arguments,
   for a caller building them as a dict (``kw: ContingencyAnalysisKwargs = {...}``).
+- [ADDED] ``MultiGridContingencyAnalysisGPU``: the contingencies of P solved grids (e.g. a day's snapshots) in one
+  GPU batch on their union Jacobian pattern, each row its own grid's; with ``outer_loops=True`` on the device.
+  Contingencies per grid or by branch name for every grid; the other facades' run options; limit violations
+  and branch flows per grid; ``NROuterDist_*`` grids (the slack shared inside each inner Newton); element
+  contingencies and remedial actions (``set_actions`` / ``add_strategies``) per grid, with ``strategy_condition``
+  and ``strategy_warm_start`` (with the outer loops, a strategy resumes its contingency's loops);
+  ``violation_threshold``, ``get_max_loading`` (reduced on the device), ``ResultRows``, ``get_strategy_ran``;
+  strategies moving elements to another bus (each grid's spare buses keyed into the union).
 - [FIXED] ``import gpusim2grid`` failed on ``libcudss.so.1`` (RHEL's linker) unless the core library was loaded first:
   ``_gpusim2grid.so`` gets the rpath to PyPI's CUDA libraries too.
 - [FIXED] ``examples/n1_screen.py`` set the read-only ``violation_threshold`` (now a constructor argument there), and

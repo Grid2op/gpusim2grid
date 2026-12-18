@@ -34,7 +34,8 @@ find_package(CUDAToolkit REQUIRED COMPONENTS cublas cudart cusolver cusparse)
 # was found at configure time (see ../CMakeLists.txt). It is a CUDA-free .cpp.
 set(_gpusim2grid_ls2g_sources "")
 if(GPUSIM2GRID_LS2G_CORE_FOUND)
-    list(APPEND _gpusim2grid_ls2g_sources ls2g_bridge.cpp outer/ls2g_outer_model.cpp)
+    list(APPEND _gpusim2grid_ls2g_sources ls2g_bridge.cpp outer/ls2g_outer_model.cpp
+         multi_grid/multi_grid_bridge.cpp)
 endif()
 
 # gpusim2grid_core: the solvers as a plain C++/CUDA shared library, with no Python in it,
@@ -47,6 +48,10 @@ add_library(
     acpf_nr.cu
     contingency_analysis_helper.cpp
     ledger_extend.cpp
+    multi_grid/union_ledger.cpp
+    multi_grid/multi_grid_rows.cpp
+    multi_grid/multi_grid_session.cu
+    multi_grid/multi_grid_outer_hook.cu
     acpf_nr_kernels.cu
     outer/outer_kernels.cu
     outer/branch_control_kernels.cu

@@ -58,6 +58,30 @@
 //      get_controller_q_solver() -- lightsim2grid's own converged extension
 //      state, letting AcPfNrState's presolved_v fast path seed it directly
 //      instead of deriving it via a cuDSS solve.
+// The eight set_branch_data() arguments of a grid (lines then trafos, solver numbering).
+struct BranchData {
+    Eigen::VectorXi branch_from, branch_to;
+    CplxVect        yff_eff, yft_eff, ytf_eff, ytt_eff;
+    RealVect        bus_vn_kv;
+    double          sn_mva;
+};
+BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver);
+
+// compute_limit_violations limits pulled off the grid (lines-then-trafos for
+// branch limits; solver bus numbering for bus limits; NaN: none), for
+// ContingencyAnalysisSession::set_limits().
+struct LimitData {
+    RealVect bus_vmin_kv, bus_vmax_kv;    // solver numbering, size n_bus_solver
+    RealVect limit_a1_ka, limit_a2_ka;    // lines-then-trafos, size n_branches
+};
+LimitData extract_limits(const ls2g::LSGrid& grid, int n_bus_solver);
+
+// The NR step scaling a session from `grid` uses: the grid's own (its ac algo config),
+// unless overridden (scaling: -1 = the grid's, 0 off, 1 on; max_dVa / max_dVm < 0 = the grid's).
+std::tuple<bool, double, double> resolve_scaling_policy(
+    const ls2g::LSGrid& grid, int scaling_max_voltage_change_override,
+    double max_dVa_override, double max_dVm_override);
+
 LedgerData extract_ledger_data(const ls2g::LSGrid& grid,
                                bool presolved_v = false, double tol = 0.0);
 

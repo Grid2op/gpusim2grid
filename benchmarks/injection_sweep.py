@@ -199,7 +199,7 @@ def main(args: argparse.Namespace) -> None:
 
     sweep = InjectionSweepGPU(grid, nb_iter=nb_iter, max_iter_base=10, tol_base=1e-6,
                               scheduling=args.scheduling,
-                              nb_iter_per_round=args.nb_iter_per_round)
+                              nb_iter_per_round=args.nb_iter_per_round, batch_size=batch_size)
     # branch data (needed for compute_flows) is extracted automatically from
     # `grid` -- call sweep.set_branch_data(...) only in explicit-array mode.
 
@@ -210,7 +210,7 @@ def main(args: argparse.Namespace) -> None:
     # Per-element injections: the sweep reads which solver bus each load /
     # generator sits on and assembles Sbus itself.
     sweep.set_injections_from_elements(load_p, load_q, gen_p)
-    sweep.compute(batch_size=batch_size)
+    sweep.compute()
     print(f"Effective batch size used: {sweep.solver.used_batch_size}")
 
     # --- Branch flows (GPU kernel, all scenarios at once) ---

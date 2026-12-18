@@ -82,10 +82,10 @@ def test_rows_tripping_a_load_on_transformer_voltage_control(init_from_n: bool):
             handle_disconnected_grid=True,
             keep_outer_trace=True,
             outer_loops_backend=backend,
-        )
+         batch_size=4)
         ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
         ca.add_contingencies(ctgs)
-        ca.compute(batch_size=4)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")
@@ -121,9 +121,9 @@ def test_copied_rows_report_the_template_targets(distributed: bool, init_from_n:
             handle_disconnected_grid=True,
             keep_outer_trace=True,
             outer_loops_backend=backend,
-        )
+         batch_size=batch)
         ca.add_contingencies(ctgs)
-        ca.compute(batch_size=batch)
+        ca.compute()
         return ca
 
     host, dev = run("host"), run("device")

@@ -217,10 +217,10 @@ def _ref_ca(grid: LSGrid, v0: ComplexArray, contingencies: Sequence[Sequence[int
 def _gpu_ca(grid: LSGrid, contingencies: list[list[int]], tol_mvar: float = 0.,
             **kwargs: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, **kwargs)
+    ca = ContingencyAnalysisGPU(grid, nb_iter=10, compute_physical_violations=True, **kwargs, batch_size=8)
     ca.physical_violation_tol_mva = tol_mvar
     ca.add_contingencies_by_branch_id(contingencies)
-    ca.compute(batch_size=8)
+    ca.compute()
     return ca
 
 
@@ -569,12 +569,12 @@ def test_scenario_sweep_matches_lightsim2grid(solver_atol):
         assert all(ls.converged_mask())
         return _ref_rows(_ls_physical(ls), me2s), _ref_rows([_ls_physical_n(ls)], me2s)
 
-    sw = ScenarioSweepGPU(grid, nb_iter=10, compute_physical_violations=True)
+    sw = ScenarioSweepGPU(grid, nb_iter=10, compute_physical_violations=True, batch_size=n_rows)
     sw.physical_violation_tol_mva = 0.
     sw.set_injections_from_elements(rep(load_p), rep(load_q), rep(gen_p))
     sw.set_topology([[], [0]] + [[] for _ in non_slack])
     sw.set_contingency_gens(gens_off)
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     ref_rows, ref_n = ref_run(1.0)
     got = sw.get_physical_violations()
     atol = _mvar_atol(grid, solver_atol)
@@ -586,12 +586,12 @@ def test_scenario_sweep_matches_lightsim2grid(solver_atol):
         assert all(v.element_id != bus for v in got[2 + r])
     # hot re-run with other injections: fresh report, no stale row
     sw.set_injections_from_elements(rep(load_p, 1.1), rep(load_q, 1.1), rep(gen_p))
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     ref_rows, _ = ref_run(1.1)
     _assert_same(ref_rows, _got_rows(sw.get_physical_violations()), atol)
     # warm re-run: drop the generator contingencies (structure released)
     sw.set_contingency_gens(np.zeros((n_rows, n_gen), dtype=bool))
-    sw.compute(batch_size=n_rows)
+    sw.compute()
     ls = ScenarioSweepCPP(grid)
     _ls_enable(ls, 0.)
     ls.set_contingency_lines(lines_off)

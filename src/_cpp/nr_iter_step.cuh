@@ -243,6 +243,17 @@ struct NrIterBuffers {
     const int*             d_oc_pin_row   = nullptr;   // [n_oc_pin] Q row of each switchable bus
     const int*             d_oc_pin_diag  = nullptr;   // [n_oc_pin] nnz pos of (q_row, vm_col)
     const unsigned char*   d_oc_pin       = nullptr;   // [actual_batch * n_oc_pin] 1: PV
+    // A multi-grid batch (multi_grid/snapshot_slots.cuh): the rows / columns of the union
+    // system a slot's snapshot does not have, identity-pinned (row zeroed, 1 on its diagonal
+    // partner, F = 0) -- the union of every snapshot's pairs, flagged per slot. 0: one grid.
+    // ... and each slot's snapshot ([actual_batch]): the VoltageControl / HVDC droop tables
+    // are then [n_snapshots x n] (padded with inert entries), a slot reading its snapshot's
+    // row (AcPfNrState::adopt_snapshot_features). nullptr: one grid.
+    const int*             d_slot_snap    = nullptr;
+    int                    n_sn_pin       = 0;
+    const int*             d_sn_pin_row   = nullptr;   // [n_sn_pin] J row
+    const int*             d_sn_pin_diag  = nullptr;   // [n_sn_pin] nnz pos of its diagonal partner
+    const unsigned char*   d_sn_pin       = nullptr;   // [actual_batch * n_sn_pin] 1: absent in the slot's snapshot
     bool                   vc_may_hold    = false;
     const cuda_real_type*  d_oc_held_q    = nullptr;   // [actual_batch * n_vc_ctrl] NaN: not held
     const unsigned char*   d_oc_plan_held = nullptr;   // [actual_batch * n_vc_ctrl]
@@ -355,19 +366,19 @@ inline void nr_feature_mismatch(const NrIterBuffers& buf,
             buf.d_F, buf.d_V, buf.d_hvdc_bus1, buf.d_hvdc_bus2, buf.d_hvdc_status,
             buf.hvdc_status_stride, buf.d_hvdc_p0, buf.d_hvdc_k, buf.d_hvdc_lf1, buf.d_hvdc_lf2, buf.d_hvdc_r,
             buf.d_hvdc_pmax12, buf.d_hvdc_pmax21, buf.d_hvdc_prow1, buf.d_hvdc_prow2,
-            buf.n_hvdc, n_bus, dim_J, batch);
+            buf.n_hvdc, n_bus, dim_J, batch, buf.d_slot_snap);
     if (buf.n_vc_ctrl > 0) {
         vc_adjust_mismatch_kernel<<<nr_grid_size((long long)batch * buf.n_vc_ctrl, BS), BS, 0, cs>>>(
-            buf.d_F, buf.d_vc_q, buf.d_vc_qrow, buf.d_vc_qoff, buf.n_vc_ctrl, dim_J, batch);
+            buf.d_F, buf.d_vc_q, buf.d_vc_qrow, buf.d_vc_qoff, buf.n_vc_ctrl, dim_J, batch, buf.d_slot_snap);
         vc_vrow_kernel<<<nr_grid_size((long long)batch * buf.n_vc_grp, BS), BS, 0, cs>>>(
             buf.d_F, buf.d_V, buf.d_vc_q, buf.d_vc_slope, buf.d_vc_reg_bus, buf.d_vc_vrow,
             buf.d_vc_grp_start, buf.d_vc_grp_count, buf.d_vc_vset, buf.vc_vset_stride,
-            buf.n_vc_grp, buf.n_vc_ctrl, n_bus, dim_J, batch);
+            buf.n_vc_grp, buf.n_vc_ctrl, n_bus, dim_J, batch, buf.d_slot_snap);
         if (buf.n_vc_share > 0)
             vc_share_kernel<<<nr_grid_size((long long)batch * buf.n_vc_share, BS), BS, 0, cs>>>(
                 buf.d_F, buf.d_vc_q, buf.d_vc_sh_row, buf.d_vc_sh_first, buf.d_vc_sh_other,
                 buf.d_vc_sh_wfirst, buf.d_vc_sh_wother, buf.n_vc_share, buf.n_vc_ctrl,
-                dim_J, batch);
+                dim_J, batch, buf.d_slot_snap);
         // controllers held by value: every group's rows rewritten (outer loops)
         if (buf.vc_may_hold)
             vc_hold_rows_kernel<<<nr_grid_size((long long)batch * buf.n_vc_grp, BS), BS, 0, cs>>>(
@@ -375,7 +386,7 @@ inline void nr_feature_mismatch(const NrIterBuffers& buf,
                 buf.d_vc_vset, buf.vc_vset_stride, buf.d_vc_slope, buf.d_vc_weight,
                 buf.d_vc_reg_bus, buf.d_vc_vrow, buf.d_vch_sh_row,
                 buf.d_vc_grp_start, buf.d_vc_grp_count,
-                buf.n_vc_ctrl, buf.n_vc_grp, n_bus, dim_J, batch);
+                buf.n_vc_ctrl, buf.n_vc_grp, n_bus, dim_J, batch, buf.d_slot_snap);
     }
     // BranchControl: the shift rows, the ratio groups' rows
     if (buf.bc.n_bc > 0)
@@ -416,17 +427,17 @@ inline void nr_feature_fill_J(const NrIterBuffers& buf,
             buf.d_J_values, buf.d_V, buf.d_hvdc_bus1, buf.d_hvdc_bus2, buf.d_hvdc_status,
             buf.hvdc_status_stride, buf.d_hvdc_p0, buf.d_hvdc_k, buf.d_hvdc_lf1, buf.d_hvdc_lf2, buf.d_hvdc_r,
             buf.d_hvdc_h11, buf.d_hvdc_h12, buf.d_hvdc_h21, buf.d_hvdc_h22,
-            buf.n_hvdc, n_bus, nnz_J, batch);
+            buf.n_hvdc, n_bus, nnz_J, batch, buf.d_slot_snap);
     if (buf.n_vc_feat > 0)
         fill_slack_feature_kernel<<<nr_grid_size((long long)batch * buf.n_vc_feat, BS), BS, 0, cs>>>(
             buf.d_J_values, buf.d_vc_feat_pos, buf.d_vc_feat_val, /*w_stride=*/0,
-            buf.n_vc_feat, nnz_J, batch);
+            buf.n_vc_feat, nnz_J, batch, buf.d_slot_snap);
     if (buf.vc_may_hold && buf.n_vc_grp > 0)
         vc_hold_fill_J_kernel<<<nr_grid_size((long long)batch * buf.n_vc_grp, BS), BS, 0, cs>>>(
             buf.d_J_values, buf.d_oc_held_q, buf.d_oc_plan_held, buf.d_vc_slope, buf.d_vc_weight,
             buf.d_vch_slope_pos, buf.d_vch_vm_pos, buf.d_vch_rowpos_off, buf.d_vch_rowpos,
             buf.d_vc_grp_start, buf.d_vc_grp_count,
-            buf.n_vc_ctrl, buf.n_vc_grp, nnz_J, batch);
+            buf.n_vc_ctrl, buf.n_vc_grp, nnz_J, batch, buf.d_slot_snap);
     // BranchControl: dS/da, dS/drho on the two buses, the shift rows, the ratio groups' rows
     if (buf.bc.n_bc > 0)
         bc_fill_J_kernel<<<nr_grid_size((long long)batch * buf.bc.n_bc, BS), BS, 0, cs>>>(
@@ -450,7 +461,7 @@ inline void nr_feature_update(const NrIterBuffers& buf, int dim_J, int batch, cu
             buf.d_slack_absorbed, buf.d_dx, buf.slack_col, dim_J, batch);
     if (buf.n_vc_ctrl > 0)
         vc_apply_step_kernel<<<nr_grid_size((long long)batch * buf.n_vc_ctrl, BS), BS, 0, cs>>>(
-            buf.d_vc_q, buf.d_dx, buf.d_vc_qcol, buf.n_vc_ctrl, dim_J, batch);
+            buf.d_vc_q, buf.d_dx, buf.d_vc_qcol, buf.n_vc_ctrl, dim_J, batch, buf.d_slot_snap);
     // BranchControl: the shift steps, its block patched into the slot's Ybus (the next
     // SpMV reads it)
     if (buf.bc.n_bc > 0)
@@ -516,7 +527,7 @@ inline void nr_apply_stranded_vrow(const NrIterBuffers& buf, int dim_J, cudaStre
     if (buf.n_str > 0)
         vc_stranded_vrow_kernel<<<(buf.n_str + BS - 1) / BS, BS, 0, cs>>>(
             buf.d_F, buf.d_vc_q, buf.d_vc_vrow, buf.d_vc_grp_start,
-            buf.d_str_slot, buf.d_str_grp, buf.n_vc_ctrl, dim_J, buf.n_str);
+            buf.d_str_slot, buf.d_str_grp, buf.n_vc_ctrl, dim_J, buf.n_str, buf.n_vc_grp, buf.d_slot_snap);
     if (buf.n_vcp > 0)
         vc_pinned_ctrl_rows_kernel<<<(buf.n_vcp + BS - 1) / BS, BS, 0, cs>>>(
             buf.d_F, buf.d_vc_q, buf.d_vcp_slot, buf.d_vcp_row, buf.d_vcp_ctrl,
@@ -532,6 +543,10 @@ inline void nr_apply_F_masks(const NrIterBuffers& buf,
         oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_oc_pin, BS), BS, 0, cs>>>(
             nullptr, buf.d_F, buf.d_oc_pin, buf.d_oc_pin_row, buf.d_oc_pin_diag,
             buf.d_J_outer_mask, buf.n_oc_pin, nnz_J, dim_J, batch);
+    if (buf.n_sn_pin > 0)
+        oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_sn_pin, BS), BS, 0, cs>>>(
+            nullptr, buf.d_F, buf.d_sn_pin, buf.d_sn_pin_row, buf.d_sn_pin_diag,
+            buf.d_J_outer_mask, buf.n_sn_pin, nnz_J, dim_J, batch);
     nr_apply_bus_mask(buf, nnz_J, dim_J, batch, cs);
 }
 
@@ -544,6 +559,10 @@ inline void nr_apply_J_masks(const NrIterBuffers& buf,
         oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_oc_pin, BS), BS, 0, cs>>>(
             buf.d_J_values, nullptr, buf.d_oc_pin, buf.d_oc_pin_row, buf.d_oc_pin_diag,
             buf.d_J_outer_mask, buf.n_oc_pin, nnz_J, dim_J, batch);
+    if (buf.n_sn_pin > 0)
+        oc_pin_rows_kernel<<<nr_grid_size((long long)batch * buf.n_sn_pin, BS), BS, 0, cs>>>(
+            buf.d_J_values, nullptr, buf.d_sn_pin, buf.d_sn_pin_row, buf.d_sn_pin_diag,
+            buf.d_J_outer_mask, buf.n_sn_pin, nnz_J, dim_J, batch);
     nr_apply_bus_mask(buf, nnz_J, dim_J, batch, cs);
 }
 

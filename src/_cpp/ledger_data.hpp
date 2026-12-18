@@ -164,6 +164,14 @@ struct LedgerData {
     // Spare buses appended by extend_ledger_union (topology actions, bus moves): the last
     // n_spare_buses of the n_bus, each a PQ bus no element of the base case uses.
     int                 n_spare_buses = 0;
+    // The spare buses by id when they are not the last n_spare_buses: a grid's own spare buses on
+    // a multi-grid union (merge_ledgers translates them; n_spare_buses is then 0). Empty: the last
+    // n_spare_buses.
+    std::vector<int>    spare_buses;
+    // A grid on a multi-grid union pattern (multi_grid/union_ledger.hpp): the union rows and
+    // columns this grid does not have, in pairs (absent_rows[k], absent_cols[k]), each row an
+    // identity on its column and a zero residual -- its slots solve J_p (+) I. Empty otherwise.
+    std::vector<int>    absent_rows, absent_cols;
 
     // ---- lightsim2grid's outer loops (the ledger of an NROuter_* solve) -------
     // The Jacobian is the union pattern every loop reserved: the switchable buses

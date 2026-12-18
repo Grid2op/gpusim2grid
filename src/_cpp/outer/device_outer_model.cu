@@ -2038,7 +2038,7 @@ public:
     // correction bus, and the driver then launches no Sbus correction
     int sbus_block() const override { return nc_; }
     int vm_reset_block() const override { return vcap_; }
-    void write_controls(int n, const int* d_slots, const ControlTargets& t, void* stream) override {
+    void write_controls(int n, const int* d_slots, const int*, const ControlTargets& t, void* stream) override {
         if (n == 0) return;
         write_controls_kernel<<<n, 128, 0, static_cast<cudaStream_t>(stream)>>>(dev_, d_slots, n, t);
         check_cuda(cudaGetLastError(), "write_controls");

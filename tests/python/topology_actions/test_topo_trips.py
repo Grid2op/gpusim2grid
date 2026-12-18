@@ -83,13 +83,13 @@ def test_strategy_rows_equal_the_union_of_trips(settings: dict[str, Any]):
     ca.set_actions(actions)
     ca.add_strategies(strategies)
     assert ca.n_strategies == len(strategies)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     V = batch_V(ca, len(ctgs) + len(strategies))
 
     ref = make_ca(grid, settings, batch_size=BATCH)
     for c, (a,) in strategies:
         ref.add_contingency(**_equivalent_trips(grid, ctgs[c], actions[a]))
-    ref.compute(batch_size=BATCH)
+    ref.compute()
     V_ref = batch_V(ref, len(strategies))
     np.testing.assert_allclose(V[len(ctgs) :], V_ref, atol=1e-12, rtol=0)
 
@@ -104,7 +104,7 @@ def test_strategy_rows_match_lightsim2grid(settings: dict[str, Any], solver_atol
     ca.add_contingencies_by_branch_id(ctgs)
     ca.set_actions(actions)
     ca.add_strategies(strategies)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     V = batch_V_global(ca, len(ctgs) + len(strategies), grid.total_bus())
     for r, (c, (a,)) in enumerate(strategies):
         V_ref, _ = oracle(grid, branches=ctgs[c], action=actions[a])
@@ -123,7 +123,7 @@ def test_element_tripped_twice_counts_once(settings: dict[str, Any], solver_atol
     ca.add_contingencies_by_branch_id([[0]])
     ca.set_actions([Action(line_bus1={0: -1})])
     ca.add_strategies([(0, [0])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     V = batch_V(ca, 2)
     np.testing.assert_allclose(V[1], V[0], atol=1e-12, rtol=0)
 
@@ -143,7 +143,7 @@ def test_an_element_its_contingency_trips_stays_out(solver_atol: float):
     ca.add_contingencies_by_branch_id([[0]])
     ca.set_actions([put_back, moved])
     ca.add_strategies([(0, [0]), (0, [1])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     assert not any(ca.get_batch_unsupported_reasons())
     V = batch_V_global(ca, 3, grid.total_bus())
     np.testing.assert_allclose(V[1], V[0], atol=1e-12, rtol=0)  # nothing else in that action
@@ -158,7 +158,7 @@ def test_two_actions_in_one_strategy(solver_atol: float):
     ca.add_contingencies_by_branch_id([[7]])
     ca.set_actions(actions)
     ca.add_strategies([(0, [0, 3])])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     from gpusim2grid.actions import Action
 
     V = batch_V_global(ca, 2, grid.total_bus())
@@ -181,5 +181,5 @@ def test_add_strategies_takes_arrays():
     c_idx, a_idx = np.meshgrid(np.arange(len(ctgs)), np.arange(len(actions)), indexing="ij")
     ca.add_strategies(c_idx.ravel(), a_idx.ravel())
     assert ca.n_strategies == len(ctgs) * len(actions)
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca.last_residuals().shape == (len(ctgs) + ca.n_strategies,)

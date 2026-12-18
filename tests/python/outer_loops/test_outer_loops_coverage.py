@@ -35,6 +35,7 @@ from tests.python.helpers.outer_loops_batch import (
     _outer_results,
     _rows,
     _v_batch,
+    assert_outer_failure_records,
 )
 
 if TYPE_CHECKING:
@@ -142,9 +143,9 @@ def _n1_both(grid: LSGrid, init_from_n: bool) -> tuple[ComplexArray, NDArray[Any
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
                                 handle_disconnected_grid=True, init_from_n_powerflow=init_from_n,
-                                tol=TOL_MVA / grid.get_sn_mva())
+                                tol=TOL_MVA / grid.get_sn_mva(), batch_size=4)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_br)])
-    ca.compute(batch_size=4)
+    ca.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     buses = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     V = ca.V_results.to_numpy().reshape(n_br, n_bus)
@@ -210,18 +211,18 @@ def test_robust_mode_driver_band_ignored_when_the_loop_sets_its_own():
 # --------------------------------------------------------------------------------------
 # 2. A scenario-sweep row the outer loops reject: one GRID/DIVERGENCE violation
 # --------------------------------------------------------------------------------------
-def test_scenario_sweep_outer_failure_is_divergence():
+def test_scenario_sweep_outer_failure_is_divergence(solver_atol: float):
     """ScenarioSweepGPU rows the outer loops reject (UNREALISTIC: the realistic band just under
     the base case's lowest voltage, loads raised by 5 % per row) with every bus limit biting
-    (vmax at half its nominal voltage): each such row's get_violations is exactly one
-    GRID/DIVERGENCE entry with value = limit = NaN (as lightsim2grid's ScenarioSweepCPP gives
-    them), its get_violation_counts are all 0, get_violations_truncated is False and
+    (vmax at half its nominal voltage): each such row's get_violations is what lightsim2grid's
+    ScenarioSweepCPP gives (1.3.2): a GRID UNREALISTIC_STATE entry, value = limit = NaN, then
+    the buses it was rejected on; its get_violation_counts are all 0, get_violations_truncated is False and
     converged() is False; every converged row (convergence matches lightsim2grid's) reports
     high-voltage violations and converged() True"""
     from lightsim2grid.lightsim2grid_cpp import ScenarioSweepCPP
 
     from gpusim2grid import ScenarioSweepGPU
-    from gpusim2grid.contingency_analysis import LimitViolationType, ViolationElementType
+    from gpusim2grid.contingency_analysis import LimitViolationType
     grid = _case14()
     params = grid.get_outer_loop_driver_params()
     params.min_realistic_voltage = float(np.abs(grid.get_V()).min()) - 0.005
@@ -241,9 +242,9 @@ def test_scenario_sweep_outer_failure_is_divergence():
     batch.compute(_v_batch(grid, False), MAX_IT, TOL_MVA)
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
-                          compute_limit_violations=True, tol=TOL_MVA / grid.get_sn_mva())
+                          compute_limit_violations=True, tol=TOL_MVA / grid.get_sn_mva(), batch_size=3)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
-    sw.compute(batch_size=3)
+    sw.compute()
     status = np.asarray(sw.get_row_status())
     conv = np.asarray(batch.converged_mask(), dtype=bool)
     rejected = np.isin(status, (OUTER_FAILED, OUTER_UNSTABLE, UNREALISTIC))
@@ -257,13 +258,9 @@ def test_scenario_sweep_outer_failure_is_divergence():
             assert counts["high_voltage"][i] > 0, i
             assert converged[i], i
         if rejected[i]:
-            assert len(v_ls[i]) == 1 and f"{v_ls[i][0].violation_type}".endswith("DIVERGENCE"), i
-            assert np.isnan(v_ls[i][0].value) and np.isnan(v_ls[i][0].limit), i
-            assert len(v_gpu[i]) == 1, (i, v_gpu[i])
-            el = v_gpu[i][0]
-            assert el.violation_type == LimitViolationType.DIVERGENCE, i
-            assert el.element_type == ViolationElementType.GRID, i
-            assert np.isnan(el.value) and np.isnan(el.limit), i
+            assert_outer_failure_records(grid, v_ls[i], v_gpu[i], solver_atol)
+            if status[i] == UNREALISTIC:
+                assert v_gpu[i][0].violation_type == LimitViolationType.UNREALISTIC_STATE, i
             assert all(counts[k][i] == 0 for k in ("low_voltage", "high_voltage", "current")), (i, counts)
             assert not truncated[i], i
             assert not converged[i], i
@@ -345,7 +342,7 @@ def test_cached_load_state_rows_in_one_batch(init_from_n, injections):
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
                           keep_outer_trace=True, handle_disconnected_grid=True,
-                          tol=TOL_MVA / grid.get_sn_mva())
+                          tol=TOL_MVA / grid.get_sn_mva(), batch_size=3)
     if injections == "elements":
         sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     else:
@@ -356,7 +353,7 @@ def test_cached_load_state_rows_in_one_batch(init_from_n, injections):
     sw.set_topology([lines[r] + [n_line + t for t in trafos[r]] for r in range(n_rows)])
     sw.set_gen_v(gen_v)
     sw.set_contingency_gens(gen_off)
-    sw.compute(batch_size=3)
+    sw.compute()
 
     V = _V(sw, grid, n_rows)
     assert np.isnan(V[[0, 1, 2, 4, 5]]).any(axis=1).all()     # the islanding rows masked a bus
@@ -415,10 +412,10 @@ def test_distributed_slack_no_share_on_a_stranded_bus(init_from_n):
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=init_from_n,
                           keep_outer_trace=True, handle_disconnected_grid=True,
-                          tol=TOL_MVA / grid.get_sn_mva())
+                          tol=TOL_MVA / grid.get_sn_mva(), batch_size=2)
     sw.set_injections_from_elements(rows["load_p"], rows["load_q"], rows["gen_p"])
     sw.set_topology([[n_line + t for t in trafos[r]] for r in range(n_rows)])
-    sw.compute(batch_size=2)
+    sw.compute()
 
     V = _V(sw, grid, n_rows)
     assert np.isnan(V[list(STRANDING)]).any(axis=1).all()
@@ -486,9 +483,9 @@ def test_redistribute_slack_with_a_storage_participant(init_from_n, p_range):
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, keep_outer_trace=True,
                                 handle_disconnected_grid=True, init_from_n_powerflow=init_from_n,
-                                redistribute_slack=True, tol=TOL_MVA / grid.get_sn_mva())
+                                redistribute_slack=True, tol=TOL_MVA / grid.get_sn_mva(), batch_size=2)
     ca.add_contingencies(ctgs)
-    ca.compute(batch_size=2)
+    ca.compute()
     n_ctg, n_bus = len(ctgs), grid.get_Ybus_solver().shape[0]
     V = ca.V_results.to_numpy().reshape(n_ctg, n_bus)
     # lightsim2grid orders its contingencies (test_outer_loops_batch's redistribute_slack test)

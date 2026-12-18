@@ -88,9 +88,9 @@ def _scaled_injections(grid: LSGrid, n_rows: int, seed: int = 0,
 def _injection_sweep(grid: LSGrid, p: FloatArray, q: FloatArray, sn: float, batch_size: int,
                      **kwargs: Any) -> tuple[InjectionSweepGPU, ComplexArray]:
     from gpusim2grid import InjectionSweepGPU
-    sw = InjectionSweepGPU(grid, precision=PREC, **kwargs)
+    sw = InjectionSweepGPU(grid, precision=PREC, **kwargs, batch_size=batch_size)
     sw.set_injections(p, q, sn)
-    sw.compute(batch_size=batch_size)
+    sw.compute()
     n_bus = grid.get_Ybus_solver().shape[0]
     return sw, sw.V_results.to_numpy().reshape(p.shape[0], n_bus)
 
@@ -198,10 +198,11 @@ def test_gen_v_reload_hygiene(case14, solver_atol):
     configs: tuple[tuple[SchedulingName, int], ...] = (("chunked", 8), ("continuous", 1), ("continuous", 3))
     for sched, S in configs:
         from gpusim2grid import InjectionSweepGPU
-        sw = InjectionSweepGPU(grid, precision=PREC, nb_iter=10, scheduling=sched, nb_iter_per_round=1)
+        sw = InjectionSweepGPU(grid, precision=PREC, nb_iter=10, scheduling=sched, nb_iter_per_round=1,
+                               batch_size=S)
         sw.set_injections(p, q, sn)
         sw.set_gen_v(gen_v)
-        sw.compute(batch_size=S)
+        sw.compute()
         out[(sched, S)] = sw.V_results.to_numpy().reshape(8, -1)
         assert np.all(sw.get_row_status() == CONVERGED)
     for key, V in out.items():
@@ -250,10 +251,10 @@ def test_remote_gen_v_reload_hygiene(solver_atol):
     p, q = np.tile(S.real * sn, (n, 1)), np.tile(S.imag * sn, (n, 1))
     for cls in (ScenarioSweepGPU, InjectionSweepGPU):
         sw = cls(model, precision=PREC, nb_iter=20, tol_base=1e-11, scheduling="continuous",
-                 nb_iter_per_round=1)
+                 nb_iter_per_round=1, batch_size=1)
         sw.set_injections(p, q, sn)
         sw.set_gen_v(gen_v)
-        sw.compute(batch_size=1)
+        sw.compute()
         assert np.all(sw.get_row_status() == CONVERGED), cls.__name__
         V = sw.solver.V_results.to_numpy().reshape(n, -1)
         np.testing.assert_allclose(V, refs, atol=10 * solver_atol, err_msg=cls.__name__)
@@ -278,9 +279,9 @@ def test_edge_cases(case118, solver_atol):
 # =============================================================================
 def _ca(grid: LSGrid, ctgs: list[list[int]], batch_size: int, **kwargs: Any) -> ContingencyAnalysisGPU:
     from gpusim2grid import ContingencyAnalysisGPU
-    ca = ContingencyAnalysisGPU(grid, precision=PREC, **kwargs)
+    ca = ContingencyAnalysisGPU(grid, precision=PREC, **kwargs, batch_size=batch_size)
     ca.add_contingencies_by_branch_id(ctgs)
-    ca.compute(batch_size=batch_size)
+    ca.compute()
     return ca
 
 
@@ -341,7 +342,8 @@ def test_chunked_reports_row_outcome(case14):
                                   np.where(res[~dropped] < ca.tol, CONVERGED, MAX_ITER))
     assert np.any(st[~dropped] == MAX_ITER)           # one iteration is not enough for all
     ca.solver.nb_iter = 10
-    ca.compute(batch_size=8)
+    ca.batch_size = 8
+    ca.compute()
     st = ca.get_row_status()
     assert np.all(st[~dropped] == CONVERGED) and np.all(st[dropped] == NOT_SIMULATED)
 
@@ -423,12 +425,12 @@ def test_scenario_sweep_reload_hygiene(case14, solver_atol):
 
     def run(sched: SchedulingName, S: int) -> tuple[NDArray[Any], ComplexArray]:
         sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=10, handle_disconnected_grid=True,
-                              scheduling=sched, nb_iter_per_round=1)
+                              scheduling=sched, nb_iter_per_round=1, batch_size=S)
         sw.set_injections_from_elements(lp, lq, gp)
         sw.set_topology(topo)
         sw.set_contingency_gens(gen_off)
         sw.set_gen_v(gen_v)
-        sw.compute(batch_size=S)
+        sw.compute()
         return sw.get_row_status(), sw.V_results.to_numpy().reshape(n, -1)
 
     st_ref, V_ref = run("chunked", n)
@@ -463,11 +465,11 @@ def test_reactive_limits_outer_loop_continuous(solver_atol):
     def run(sched: SchedulingName, batch_size: int) -> ContingencyAnalysisGPU:
         ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=10, compute_physical_violations=True,
                                     reactive_limits_outer_loop=True, scheduling=sched,
-                                    nb_iter_per_round=1)
+                                    nb_iter_per_round=1, batch_size=batch_size)
         ca.physical_violation_tol_mva = TOL_MVA
         ca.physical_violation_tol_vm_pu = TOL_VM
         ca.add_contingencies_by_branch_id([[i] for i in range(len(LINES))])
-        ca.compute(batch_size=batch_size)
+        ca.compute()
         return ca
 
     ca_ref = run("chunked", 16)          # one chunk: nothing left out
@@ -520,16 +522,18 @@ def test_refusals(case14, monkeypatch):
         ca.add_contingencies_by_branch_id([[0], [1]])
         ca.strategy = strategy
         with pytest.raises(ValueError, match=strategy):
-            ca.compute(batch_size=2)
+            ca.batch_size = 2
+            ca.compute()
 
     ca = ContingencyAnalysisGPU(grid, precision=PREC, nb_iter=4, scheduling="continuous")
     ca.add_contingencies_by_branch_id([[0], [1]])
     monkeypatch.setenv("GPUSIM2GRID_USE_BLOCKDIAG", "1")
     with pytest.raises(ValueError, match="uniform"):
-        ca.compute(batch_size=2)
+        ca.batch_size = 2
+        ca.compute()
     monkeypatch.delenv("GPUSIM2GRID_USE_BLOCKDIAG")
 
-    sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=4, scheduling="continuous")
+    sw = ScenarioSweepGPU(grid, precision=PREC, nb_iter=4, scheduling="continuous", batch_size=2)
     n_bus = grid.get_Ybus_solver().shape[0]
     Sbus = grid.get_Sbus_solver()
     sn = grid.get_sn_mva()
@@ -537,6 +541,6 @@ def test_refusals(case14, monkeypatch):
     # keep_final_jacobian is accepted (and does nothing): the batched adjoint
     # rebuilds each row's Jacobian (tests/python/differentiable/test_batch_power_flow.py)
     sw.solver.keep_final_jacobian = True
-    sw.compute(batch_size=2)
+    sw.compute()
     assert sw.get_row_status().shape == (2,)
     assert n_bus > 0

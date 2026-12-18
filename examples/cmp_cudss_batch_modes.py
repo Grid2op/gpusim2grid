@@ -94,9 +94,9 @@ def child(args: argparse.Namespace, out: str) -> None:
     t0 = time.perf_counter()
     ca = ContingencyAnalysisGPU(grid, nb_iter=args.nb_iter, handle_disconnected_grid=True,
                                 reordering_alg=args.reordering_alg,
-                                compute_limit_violations=True)
+                                compute_limit_violations=True, batch_size=args.batch_size)
     ca.add_contingencies_by_branch_id([[b] for b in range(args.n_ctg)])
-    Vb = torch.from_dlpack(ca.compute(batch_size=args.batch_size)).cpu().numpy()
+    Vb = torch.from_dlpack(ca.compute()).cpu().numpy()
     wall = time.perf_counter() - t0
     np.savez(out, V=Vb, res=ca.last_residuals())
     t = ca.timings.to_dict()

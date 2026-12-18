@@ -107,7 +107,8 @@ def _gpu(grid: LSGrid, threshold: float, cls_name: str = "ContingencyAnalysisGPU
         )
         obj.set_topology([[b] for b in range(n_lines)])
     obj.set_limits_from_grid()
-    obj.compute(batch_size=n_lines)
+    obj.batch_size = n_lines
+    obj.compute()
     return obj
 
 
@@ -207,7 +208,8 @@ def test_array_mode(threshold: float):
     ca.set_limits(*limits)
     n_lines: int = len(grid.get_lines())
     ca.add_contingencies_by_branch_id([[b] for b in range(n_lines)])
-    ca.compute(batch_size=n_lines)
+    ca.batch_size = n_lines
+    ca.compute()
     assert [_keys(r) for r in ca.get_violations()] == [_keys(r) for r in ref.get_violations()]
     for got, want in zip(ca.get_violations(), ref.get_violations(), strict=False):
         np.testing.assert_allclose(sorted(v.limit for v in got), sorted(v.limit for v in want), rtol=1e-12)

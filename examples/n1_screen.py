@@ -158,14 +158,14 @@ def main() -> None:
         ca = ContingencyAnalysisGPU(
             grid, nb_iter=args.nb_iter, handle_disconnected_grid=True, compute_limit_violations=True,
             violation_threshold=args.threshold, **kw
-        )
+        , batch_size=args.batch)
         # perf: the own LU's continuous tail is on by default (own_lu_tail: the batch shrinks
         # from the first free slot, one slot at a time)
         ca.add_contingencies_by_branch_id([[b] for b in branches])
     t_setup = time.perf_counter() - t0
     t0 = time.perf_counter()
     with step("N-1 screening"):
-        ca.compute(batch_size=args.batch)
+        ca.compute()
         res: np.ndarray = ca.last_residuals()
     t_solve = time.perf_counter() - t0
     with step("results: max loading, violations"):
