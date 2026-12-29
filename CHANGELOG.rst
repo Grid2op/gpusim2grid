@@ -3,6 +3,19 @@ Change Log
 
 [0.4.1] (unreleased)
 --------------------
+- [BREAKING] lightsim2grid >= 1.4.0, < 1.5 is required, at build time and at run time: its slack API changed. The upper
+  bound keeps an isolated build from taking a later minor release whose headers the bridge does not know.
+- [BREAKING] ``reference_slack="auto"`` picks the angle reference among every bus, not the slack participants only
+  (lightsim2grid 1.4.0's rule; the grid's own when it ties): fewer rows skipped, angles may shift by a constant.
+- [BREAKING] The pre-pass overshoot (``overshoot_mw`` of ``SlackRedistributionData``) is gone, as in lightsim2grid:
+  a unit held at a limit (``slack_status``) only moves away from it.
+- [ADDED] ``ACTIVE_POWER_UNBALANCED``, ``LOAD`` and ``SGEN`` violation codes (lightsim2grid 1.4.0; no check reports them).
+- [ADDED] A load or static generator sharing the slack: taken by ``AcPfGPU`` and ``InjectionSweepGPU``, refused with an
+  error by the contingency analysis, the scenario sweep, the outer loops and the active-power check.
+- [FIXED] A row cutting off every unit that shares the slack is solved, its reference bus taking the whole balance.
+- [FIXED] ``DistributedSlack`` follows lightsim2grid 1.4.0 on both backends: no failure below
+  ``slack_bus_p_max_mismatch_mw``, sharing on the slack bus' own units (#336), a parked unit stays at its bound.
+- [FIXED] ``optimize_reference_slack`` counted no stranding contingency with lightsim2grid 1.4.0, so it kept the reference.
 - [ADDED] ``UNREALISTIC_STATE`` / ``OUTER_LOOP_FAILED`` / ``SOLVER_FAILED`` violation types (lightsim2grid 1.3.2, #314): a row
   the outer loops reject now reports why, and an unrealistic one the buses it was rejected on
   (``OuterRowResult.unrealistic_voltages``), not a lone ``DIVERGENCE``.

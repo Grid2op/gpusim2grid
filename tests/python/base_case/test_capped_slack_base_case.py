@@ -4,7 +4,7 @@
 
 """A grid whose base case lightsim2grid capped (``LSGrid.cap_slack_at_active_limits``:
 OpenLoadFlow's distributed-slack rule, a unit the base solve pushes beyond an
-active limit leaves the slack at that limit, flagged ``can_participate_slack``,
+active limit is held there (``slack_status``), still able to join the slack,
 and the grid is re-solved). gpusim2grid reads the capped units through the
 bridge as pre-pass-only units: out of the Newton slack, still moved by the
 ``redistribute_slack`` pre-pass within their range.
@@ -28,6 +28,7 @@ from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from tests.python.helpers.bus_q_violations import MAX_IT, TOL, _all_n1, _solve
 from tests.python.helpers.common import requires_gpu
 from tests.python.helpers.gen_p_violations import _ac_pf_res_p, _assert_same, _mw_atol, _p_records
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU
@@ -49,8 +50,8 @@ def _case14_over_max_p(below_mw: float = 5.) -> tuple[LSGrid, NDArray[np.complex
         grid = init_from_pandapower(pn.case14())
     if not hasattr(grid, "cap_slack_at_active_limits"):
         pytest.skip("this lightsim2grid has no LSGrid.cap_slack_at_active_limits")
-    grid.add_gen_slackbus(1, 2.)
-    grid.add_gen_slackbus(2, 1.)
+    join_slack(grid, 1, 2.)
+    join_slack(grid, 2, 1.)
     grid.tell_solver_need_reset()
     gens_p, _ = _ac_pf_res_p(grid)
     n_gen = len(grid.get_generators())
@@ -67,7 +68,7 @@ def _ls_ca(grid: LSGrid, v0: NDArray[np.complex128], ctgs: list[list[int]]) -> t
     ca = ContingencyAnalysisCPP(grid)
     for c in ctgs:
         ca.add_n1(int(c[0]))
-    ca.redistribute_slack = True
+    ca.prebalance_active_power = True
     ca.compute_physical_violations = True
     ca.physical_violation_tol_mva = 0.
     ca.compute(v0.copy(), MAX_IT, TOL)
@@ -124,7 +125,7 @@ def test_capped_unit_is_a_pre_pass_unit():
     grid, _, _ = _case14_over_max_p()
     grid.cap_slack_at_active_limits(MAX_IT, TOL)
     g1 = grid.get_generators()[1]
-    assert not g1.is_slack and g1.can_participate_slack
+    assert not g1.is_slack and g1.can_join_slack
     from gpusim2grid import _gpusim2grid as _cpp
     rd = _cpp._extract_slack_redistribution_data_from_lsgrid(grid, int(grid.get_V_solver().shape[0]))
     units = {(int(k), int(e)): int(s) for k, e, s in zip(rd.kind, rd.el_id, rd.in_slack, strict=False)}

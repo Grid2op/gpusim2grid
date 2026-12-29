@@ -54,6 +54,7 @@ from tests.python.helpers.gen_p_violations import (
     _p_records,
 )
 from tests.python.helpers.nonnull import nn
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU
@@ -81,8 +82,8 @@ def _feeder_grid(w0: float = 1., w1: float = 1.) -> LSGrid:
     grid.init_loads(np.array([80.]), np.array([60.]), np.array([3]))
     grid.init_generators(np.array([0., 10.]), np.array([1.02, 1.05]),
                          np.full(2, -1e3), np.full(2, 1e3), np.array([0, 1]))
-    grid.add_gen_slackbus(0, w0)
-    grid.add_gen_slackbus(1, w1)
+    join_slack(grid, 0, w0)
+    join_slack(grid, 1, w1)
     grid.tell_solver_need_reset()
     return grid
 
@@ -104,8 +105,8 @@ def _feeder_one_slack_bus(w0: float = 1., w1: float = 3.) -> LSGrid:
     grid.init_loads(np.array([80.]), np.array([60.]), np.array([3]))
     grid.init_generators(np.array([0., 10.]), np.array([1.02, 1.02]),
                          np.full(2, -1e3), np.full(2, 1e3), np.array([0, 0]))
-    grid.add_gen_slackbus(0, w0)
-    grid.add_gen_slackbus(1, w1)
+    join_slack(grid, 0, w0)
+    join_slack(grid, 1, w1)
     grid.tell_solver_need_reset()
     return grid
 
@@ -127,8 +128,8 @@ def _feeder_storage_grid(w_gen: float = 1., w_sto: float = 1., target_p_mw: floa
     grid.init_storages_full(np.array([target_p_mw]), np.array([0.]), [True],
                             np.array([1.05]), np.array([-1e3]), np.array([1e3]),
                             np.array([1], dtype=np.int32))
-    grid.add_gen_slackbus(0, w_gen)
-    grid.add_storage_slackbus(0, w_sto)
+    join_slack(grid, 0, w_gen)
+    join_slack(grid, 0, w_sto, storage=True)
     grid.tell_solver_need_reset()
     return grid
 
@@ -148,12 +149,12 @@ def _ieee14_storage_slack(margin_mw: float = 0.05) -> tuple[LSGrid, ComplexArray
         warnings.simplefilter("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id={"B1-G": 1., "B2-G": 1.},
                                    sort_index=False, buses_for_sub=False)
-    if not hasattr(grid, "add_storage_slackbus") or not hasattr(grid, "set_storage_p_limits"):
+    if not hasattr(grid, "set_storage_can_join_slack") or not hasattr(grid, "set_storage_p_limits"):
         pytest.skip("this lightsim2grid build has no storage slack / storage active limits")
     # the loader read the IIDM battery's own range
     sto = grid.get_storages()[0]
     assert sto.min_p_mw == -300. and sto.max_p_mw == 300.
-    grid.add_storage_slackbus(0, 0.25)
+    join_slack(grid, 0, 0.25, storage=True)
     grid.tell_solver_need_reset()
     gens_p, stos_p = _ac_pf_res_p(grid)
     gens = grid.get_generators()
@@ -310,7 +311,7 @@ def test_a_non_participant_is_never_reported():
     """a machine outside the distribution keeps its target exactly: a limit
     below it would be an input error, not something the solve produced"""
     grid = _feeder_grid(1., 1.)
-    grid.remove_gen_slackbus(1)
+    grid.set_gen_can_join_slack(1, False)
     grid.set_gen_p_limits(np.full(2, np.nan), np.array([np.nan, 1.]))   # target 10 > 1
     grid.tell_solver_need_reset()
     _solve(grid)
@@ -369,7 +370,7 @@ def test_storage_load_convention_is_not_used():
     assert _p_records([sw.get_physical_violations_n()]) == [[]]
     # ... and the two families share ONE slack: the generator's share is a
     # fraction of the raw participation of the whole grid, battery included
-    grid.remove_storage_slackbus(0)
+    grid.set_storage_can_join_slack(0, False)
     grid.set_storage_p_limits(np.array([np.nan]), np.array([1.]))
     grid.tell_solver_need_reset()
     _solve(grid)

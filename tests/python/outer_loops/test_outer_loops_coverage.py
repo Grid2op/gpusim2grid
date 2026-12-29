@@ -37,6 +37,7 @@ from tests.python.helpers.outer_loops_batch import (
     _v_batch,
     assert_outer_failure_records,
 )
+from tests.python.helpers.slack import set_gens_can_join_slack, set_storages_can_join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -106,7 +107,7 @@ def _remote_controller_grid(driver_robust: bool = True, driver_vmax: float | Non
         grid = init_from_pandapower(net)
     nb_gen = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(nb_gen), np.full(nb_gen, 300.))
-    grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.))
+    set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.))
     gen_id = next(g.id for g in grid.get_generators() if g.bus_id == 7)
     grid.set_gen_regulated_bus(gen_id, 6)
     params = grid.get_outer_loop_driver_params()
@@ -441,14 +442,14 @@ def test_distributed_slack_no_share_on_a_stranded_bus(init_from_n):
 def _case14_with_storage(sto_bus: int = 3, weight: float = 300.,
                          p_range: tuple[float, float] = (-50., 50.)) -> LSGrid:
     """_case14 plus one storage unit on a load bus (not regulating, at 0 MW), flagged as a
-    DistributedSlack participant (set_storage_can_participate_slack, weight 300, the
+    DistributedSlack participant (set_storage_can_join_slack, weight 300, the
     generators' weight) with active limits [-50, 50] MW (generator convention), solved again
     with the grid's outer loops"""
     grid = _case14()
     grid.init_storages_full(np.array([0.]), np.array([0.]), [False], np.array([1.]),
                             np.array([-50.]), np.array([50.]), np.array([sto_bus], dtype=np.int32))
     grid.set_storage_p_limits(np.array([p_range[0]]), np.array([p_range[1]]))
-    grid.set_storage_can_participate_slack([True], np.array([weight]))
+    set_storages_can_join_slack(grid, [True], np.array([weight]))
     grid.tell_solver_need_reset()
     grid.change_algorithm(OUTER)
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
@@ -471,13 +472,13 @@ def test_redistribute_slack_with_a_storage_participant(init_from_n, p_range):
     from gpusim2grid import ContingencyAnalysisGPU
     _skip_without_resume(init_from_n)
     grid = _case14_with_storage(p_range=p_range)
-    gen_40mw = [el.id for el in grid.get_generators() if el.target_p_mw > 0. and not el.is_slack]
+    gen_40mw = [el.id for el in grid.get_generators() if el.target_p_mw > 0. and el.bus_id != 0]
     ctgs = [([], [], [], gen_40mw), ([], [], [3], []), ([3], [], [], [])]
     batch = ContingencyAnalysisCPP(grid)
     batch.change_algorithm(OUTER)
     batch.init_from_n_powerflow = init_from_n
     batch.handle_disconnected_grid = True
-    batch.redistribute_slack = True
+    batch.prebalance_active_power = True
     for branches, shunts, loads, gens in ctgs:
         batch.add_contingency(branches, shunts, loads, gens)
     batch.compute(_v_batch(grid, init_from_n), MAX_IT, TOL_MVA)

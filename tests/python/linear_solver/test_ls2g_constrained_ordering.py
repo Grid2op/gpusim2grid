@@ -28,6 +28,7 @@ import gpusim2grid._gpusim2grid as _cpp
 from tests.python.helpers.common import requires_gpu
 from tests.python.helpers.ls2g_constrained_ordering import MAX_IT, TOL_MVA, _case14_remote_group
 from tests.python.helpers.nonnull import nn
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -85,7 +86,7 @@ def test_renumbered_ledger_is_refused(alg):
         warnings.filterwarnings("ignore")
         grid = init_from_pandapower(net)
     nb_gen = len(grid.get_generators())
-    grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.))
+    set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.))
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     with pytest.raises(RuntimeError, match="ordering constraints"):
         ContingencyAnalysisGPU(grid, use_distributed_slack=False, reordering_alg=alg)

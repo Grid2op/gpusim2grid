@@ -17,6 +17,7 @@ import pytest
 
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.outer_device import needs_fp64, needs_outer_loops
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -51,7 +52,7 @@ def _grad_grid(
     nb_gen = len(grid.get_generators())
     p_max = np.full(nb_gen, 300.0)
     if distributed:
-        grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.0))
+        set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.0))
         p_max[0] = float(grid.get_gen_target_p()[0]) + 1.0
     grid.set_gen_p_limits(np.zeros(nb_gen), p_max)
     grid.clear_outer_loops()

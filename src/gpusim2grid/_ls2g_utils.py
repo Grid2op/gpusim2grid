@@ -152,6 +152,20 @@ def extract_grid_arrays(grid: LSGrid, v_init: NDArray[np.complex128] | None = No
     slack = grid.get_slack_ids_solver().copy()
 
     n_bus: int = Ybus.shape[0]
+    # the array system fixes the phasor of every slack bus: one without a share -- the angle
+    # reference may be any bus, and a unit held at a bound takes none -- is an ordinary bus
+    # there, PQ when the solved system has its Q equation. The angles are then those of the
+    # first bus with a share, a constant away from the grid's.
+    shares = np.asarray(grid.get_slack_weights_solver())[slack] > 0.
+    q_row = np.asarray(grid.get_q_row_of_bus())
+    if shares.any() and not shares.all() and q_row.shape[0] == n_bus:
+        freed, slack = slack[~shares], slack[shares]
+        is_pq = np.zeros(n_bus, dtype=bool)
+        is_pq[pq] = True
+        is_pq[freed] = q_row[freed] >= 0
+        is_pv = ~is_pq
+        is_pv[slack] = False
+        pv, pq = np.flatnonzero(is_pv).astype(np.int32), np.flatnonzero(is_pq).astype(np.int32)
     slack_weights = np.zeros(n_bus, dtype=float)
     slack_weights[slack] = 1.0 / slack.shape[0]
 
@@ -378,8 +392,8 @@ def extract_injection_elements(grid: LSGrid, n_bus: int) -> InjectionElements:
     gen_target_q = np.array([float(g.target_q_mvar) for g in gens], dtype=np.float64)
     gen_vreg_on = np.array([bool(g.voltage_regulator_on) for g in gens], dtype=bool)
     # GeneratorContainer::_treated_as_off: (!turnedoff_gen_pv) && is_pseudo_off
-    pseudo_off = np.array([(not g.is_slack) and abs(g.slack_weight) < _TOL_EQUAL_FLOAT
-                           and abs(g.target_p_mw) < _TOL_EQUAL_FLOAT for g in gens], dtype=bool)
+    # (whatever its part in the slack, lightsim2grid 1.4.0)
+    pseudo_off = np.array([abs(g.target_p_mw) < _TOL_EQUAL_FLOAT for g in gens], dtype=bool)
     treated_off = pseudo_off & (not bool(grid.get_turnedoff_gen_pv()))
     # the bus a set-point regulates is the generator's REGULATED bus, not its
     # own (lightsim2grid's _for_each_vm_writer: a remote regulator writes the

@@ -340,15 +340,11 @@ static void bind_physical_checks_types(pybind11::module_& m)
         "max_p] (NaN = unbounded) and set-point (MW, GENERATOR convention); every "
         "generator's solver bus (-1 = not in the solved system) and set-point; the shunts' "
         "active power at 1 pu per solver bus (MW); sn_mva. Optional in_slack (one per unit, "
-        "empty = all 1): 0 for a unit of the pre-pass only -- lightsim2grid's \"can "
-        "participate in the slack\" flag (LSGrid.set_gen_can_participate_slack), a unit left "
-        "out of the slack only because it sat at an active limit -- which never enters the "
-        "solve's slack weights. Optional base_p_mw: the active injection of the grid's own "
+        "empty = all 1): 0 for a unit of the pre-pass only -- one lightsim2grid holds "
+        "at a bound of its active range (LSGrid.set_gen_slack_status): it can join the slack "
+        "but takes no share while held -- which never enters the solve's slack weights. Optional base_p_mw: the active injection of the grid's own "
         "set-points summed over the solved system (MW), what a scenario row's injection "
-        "change is pre-shared against (NaN = unknown: no such term). Optional overshoot_mw (one "
-        "per unit, empty = all 0): for a pre-pass-only unit, how far beyond the limit it sits at "
-        "it was in the reference solve (LSGrid.set_gen_can_participate_slack_overshoot): it only "
-        "leaves that limit once the common shift of the distribution has used that up.")
+        "change is pre-shared against (NaN = unknown: no such term).")
         .def(pybind11::init<>())
         .def(pybind11::init([](Eigen::Ref<const Eigen::VectorXi> kind,
                                Eigen::Ref<const Eigen::VectorXi> el_id,
@@ -363,8 +359,7 @@ static void bind_physical_checks_types(pybind11::module_& m)
                                Eigen::Ref<const RealVect> shunt_p_mw,
                                double sn_mva,
                                Eigen::Ref<const Eigen::VectorXi> in_slack,
-                               double base_p_mw,
-                               Eigen::Ref<const RealVect> overshoot_mw) {
+                               double base_p_mw) {
                  SlackRedistributionData d;
                  d.n_units = static_cast<int>(kind.size());
                  d.kind = kind; d.el_id = el_id; d.bus_solver = bus_solver;
@@ -375,7 +370,6 @@ static void bind_physical_checks_types(pybind11::module_& m)
                  d.n_sto = n_sto; d.shunt_p_mw = shunt_p_mw; d.sn_mva = sn_mva;
                  d.in_slack = in_slack;
                  d.base_p_mw = base_p_mw;
-                 d.overshoot_mw = overshoot_mw;
                  return d;
              }),
              pybind11::arg("kind"), pybind11::arg("el_id"), pybind11::arg("bus_solver"),
@@ -384,10 +378,8 @@ static void bind_physical_checks_types(pybind11::module_& m)
              pybind11::arg("gens_target_p_mw"), pybind11::arg("n_sto"),
              pybind11::arg("shunt_p_mw"), pybind11::arg("sn_mva"),
              pybind11::arg("in_slack") = Eigen::VectorXi(),
-             pybind11::arg("base_p_mw") = std::numeric_limits<double>::quiet_NaN(),
-             pybind11::arg("overshoot_mw") = RealVect())
+             pybind11::arg("base_p_mw") = std::numeric_limits<double>::quiet_NaN())
         .def_readonly("n_units",         &SlackRedistributionData::n_units)
-        .def_readonly("overshoot_mw",    &SlackRedistributionData::overshoot_mw)
         .def_readonly("kind",            &SlackRedistributionData::kind)
         .def_readonly("el_id",           &SlackRedistributionData::el_id)
         .def_readonly("bus_solver",      &SlackRedistributionData::bus_solver)
@@ -2254,15 +2246,19 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_property("auto_reference_slack",
                   &ContingencyAnalysisSession::get_auto_reference_slack, &ContingencyAnalysisSession::set_auto_reference_slack,
                   "With handle_disconnected_grid and the distributed slack, make the angle "
-                  "reference the slack participant stranded by the fewest rows (ties: higher "
-                  "weight, then lower bus) -- lightsim2grid PR #216's batch rule, fewer rows "
+                  "reference the bus the fewest rows strand (the grid's own reference when it is "
+                  "one of them, else the grid's rule among them) -- lightsim2grid's batch rule, fewer rows "
                   "skipped for stranding it. A change moves the reference in the ledger and "
                   "rebuilds the base state; the solution is the same up to a constant angle "
                   "shift. Off by default at this level (the *GPU facades default to on).")
     .def_property("forced_reference_bus",
                   &ContingencyAnalysisSession::get_forced_reference_bus, &ContingencyAnalysisSession::set_forced_reference_bus,
                   "Solver bus kept as reference whatever the counts (-1: none); the bridge "
-                  "sets it from LSGrid.set_reference_slack_bus.")
+                  "sets it from LSGrid.set_angle_ref_bus.")
+    .def("set_reference_rank", &ContingencyAnalysisSession::set_reference_rank, pybind11::arg("rank"),
+                  "Per solver bus, its place in the grid's rule for an angle reference "
+                  "(LSGrid.angle_ref_rule_among): the lowest wins among the buses the fewest rows "
+                  "strand. The bridge sets it; empty: the lower bus id.")
     .def_property_readonly("reference_bus", &ContingencyAnalysisSession::reference_bus,
                   "The solver bus the current base state uses as angle reference (-1: none, "
                   "e.g. without the distributed slack).")
@@ -3206,15 +3202,19 @@ PYBIND11_MODULE(_gpusim2grid, m)
     .def_property("auto_reference_slack",
                   &ScenarioSweepSession::get_auto_reference_slack, &ScenarioSweepSession::set_auto_reference_slack,
                   "With handle_disconnected_grid and the distributed slack, make the angle "
-                  "reference the slack participant stranded by the fewest rows (ties: higher "
-                  "weight, then lower bus) -- lightsim2grid PR #216's batch rule, fewer rows "
+                  "reference the bus the fewest rows strand (the grid's own reference when it is "
+                  "one of them, else the grid's rule among them) -- lightsim2grid's batch rule, fewer rows "
                   "skipped for stranding it. A change moves the reference in the ledger and "
                   "rebuilds the base state; the solution is the same up to a constant angle "
                   "shift. Off by default at this level (the *GPU facades default to on).")
     .def_property("forced_reference_bus",
                   &ScenarioSweepSession::get_forced_reference_bus, &ScenarioSweepSession::set_forced_reference_bus,
                   "Solver bus kept as reference whatever the counts (-1: none); the bridge "
-                  "sets it from LSGrid.set_reference_slack_bus.")
+                  "sets it from LSGrid.set_angle_ref_bus.")
+    .def("set_reference_rank", &ScenarioSweepSession::set_reference_rank, pybind11::arg("rank"),
+                  "Per solver bus, its place in the grid's rule for an angle reference "
+                  "(LSGrid.angle_ref_rule_among): the lowest wins among the buses the fewest rows "
+                  "strand. The bridge sets it; empty: the lower bus id.")
     .def_property_readonly("reference_bus", &ScenarioSweepSession::reference_bus,
                   "The solver bus the current base state uses as angle reference (-1: none, "
                   "e.g. without the distributed slack).")
@@ -4168,7 +4168,7 @@ PYBIND11_MODULE(_gpusim2grid, m)
     // the outer loops need lightsim2grid's NROuter_* (branch dev_outer_batch_perf)
     m.attr("have_ls2g_outer_loops") = bridge_has_outer_loops();
     // ... and resuming its rows from the grid's own solve needs its loops' state
-    m.attr("have_ls2g_outer_resume") = outer::ls2g_outer_resume_available();
+    m.attr("have_ls2g_outer_resume") = bridge_has_outer_loops();
     // the PQ -> PV release plan needs lightsim2grid PR #216 (can_be_pv)
     m.attr("have_ls2g_gen_pv_release") = bridge_has_gen_pv_release();
     // the held controllers need lightsim2grid PR #220 (set_hold_frozen_regulators)

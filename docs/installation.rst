@@ -66,10 +66,16 @@ Requirements
 * Python >= 3.10 and a C++17 compiler.
 * From PyPI:
 
-  * `lightsim2grid <https://github.com/Grid2op/lightsim2grid>`_ >= 1.3.1 — CPU
+  * `lightsim2grid <https://github.com/Grid2op/lightsim2grid>`_ >= 1.4.0, < 1.5 — CPU
     preprocessing and reference oracle (hard dependency). Its wheel ships
     ``lightsim2grid_core``, its headers and the KLU headers the bridge compiles
     against: no lightsim2grid or SuiteSparse checkout is needed.
+    Both bounds hold for the build too: an isolated build takes the newest
+    release they allow, so a project depending on gpusim2grid needs no build
+    constraint of its own to keep an incompatible one out. The build and the
+    run must use the *same* version (checked at import): with an older one
+    pinned in the project, pin it for the build as well, e.g. with uv
+    ``[tool.uv] build-constraint-dependencies = ["lightsim2grid==1.4.0"]``.
   * `cuDSS <https://developer.nvidia.com/cudss>`_ 1.x (sparse direct solve):
     ``nvidia-cudss-cu12`` or ``nvidia-cudss-cu13``, ``>=1.0.0.35,<2``.
   * the CUDA libraries (cudart, cuBLAS, cuSOLVER, cuSPARSE), and for CUDA 13 the
@@ -91,7 +97,7 @@ From source, CUDA 13
 
    git clone https://github.com/Grid2Op/gpusim2grid.git
    cd gpusim2grid
-   pip install "lightsim2grid>=1.3.1" "nvidia-cudss-cu13>=1.0.0.35,<2" \
+   pip install "lightsim2grid>=1.4.0,<1.5" "nvidia-cudss-cu13>=1.0.0.35,<2" \
        "cuda-toolkit[nvcc,crt,cudart,cccl,cublas,cusolver,cusparse,nvjitlink,nvvm]>=13,<14" \
        scikit-build-core pybind11 cmake
    CUDA_ROOT=$(python -c "import nvidia.cu13 as m; print(list(m.__path__)[0])")
@@ -114,7 +120,7 @@ From source, CUDA 12
 
 .. code-block:: bash
 
-   pip install "lightsim2grid>=1.3.1" "nvidia-cudss-cu12>=1.0.0.35,<2" \
+   pip install "lightsim2grid>=1.4.0,<1.5" "nvidia-cudss-cu12>=1.0.0.35,<2" \
        scikit-build-core pybind11 cmake
    # nvcc from the CUDA 12.4+ toolkit on PATH (or CUDACXX=/path/to/nvcc)
    cudss_DIR=$PWD/ci/cmake/cudss pip install --no-build-isolation .

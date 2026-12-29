@@ -194,7 +194,7 @@ struct DeviceSlotImage {
     // slack_absorbed and whether the units took it, the target Q that share moved unseen
     unsigned char ds_in_newton = 0, sa_shared = 0;
     std::vector<unsigned char> ds_parked, ds_parked_high;   // [n units0]
-    double sa = 0., unsolved_q_mvar = 0.;
+    double sa = 0., unsolved_q_mvar = 0., ds_lost_shared_mw = 0.;
     // ShuntControl / ShuntVoltageControl: the section counts [n_sc_sh], the pending sets, their B,
     // the controls on (1) / off (0) / untouched (-1) [n_sc]; the grid's groups this row hides [n_svg]
     std::vector<int> sc_counts, sc_ctl;

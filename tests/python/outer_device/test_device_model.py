@@ -25,6 +25,7 @@ import gpusim2grid._gpusim2grid as _cpp
 from tests.python.helpers import outer_model_cpu as cpu
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.outer_device import needs_fp64, needs_outer_loops
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -209,7 +210,7 @@ def _case14_two_regulated_busbars(
         gen.id == 0 or gen.is_slack or (merged_participates and gen.id == merged)
         for gen in g.get_generators()
     ]
-    g.set_gen_can_participate_slack(participates, np.full(n_gen, 300.0))
+    set_gens_can_join_slack(g, participates, np.full(n_gen, 300.0))
     if move:
         g.change_bus_gen(merged, sub)
     g.change_algorithm(cpu.OUTER)

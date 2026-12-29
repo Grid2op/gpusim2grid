@@ -140,7 +140,7 @@ struct Dev {
     int *hvdc_regime;
     double *gen_tp, *sto_tp, *lost_mw, *row_gp, *row_sp;
     unsigned char *ds_inn, *ds_park, *ds_parkh, *sa_sh;
-    double *sa, *unsq, *c_slack_w;
+    double *sa, *unsq, *ds_lsh, *c_slack_w;
     unsigned char *ds_spark, *slp_set;
     double *ds_smw, *slp;
     int *tr_n, *tr_li, *tr_loop, *tr_act, *tr_el, *tr_outer;
@@ -488,7 +488,7 @@ __device__ void ds_fold(const Dev& d, int s, double sa)
     }
 }
 
-// ---- lightsim2grid's slack_redistribution::distribute (no overshoot), over the slot's units ------
+// ---- lightsim2grid's slack_redistribution::prebalance_active_power, over the slot's units ------
 // The threads running it together: the slot's block (on_solved_kernel, after a check paused with DS_PAUSED)
 // or the row's warp (share_lost_kernel). sync() is the group's barrier, which also orders its threads'
 // memory; sh is what thread 0 hands the others, in the caller's shared memory, one per group.
@@ -616,6 +616,19 @@ __device__ void ds_mark_solved(const Dev& d, int s)
     }
 }
 
+// DistributedSlackLoop::_bound: unit k's upper / lower bound, 0 MW on the side of 0 its initial
+// target is not on, NaN without one
+__device__ double ds_bound(const Dev& d, int s, int k, bool high)
+{
+    const double inj = SLOT(ds_inj, d.n_units)[k];
+    if (high) {
+        const double hi = d.ds_max[k];
+        return inj < 0. ? (isnan(hi) ? 0. : fmin(hi, 0.)) : hi;
+    }
+    const double lo = d.ds_min[k];
+    return inj < 0. ? lo : (isnan(lo) ? 0. : fmax(lo, 0.));
+}
+
 // ---- DistributedSlackLoop::_check_in_newton ---------------------------------------------------------
 __device__ int check_ds_in_newton(const Dev& d, int s, const Row& rv)
 {
@@ -658,8 +671,19 @@ __device__ int check_ds_in_newton(const Dev& d, int s, const Row& rv)
     }
     unsigned char* sat = SLOT(s_sat, d.n_units);
     if (all_sat) for (int k = 0; k < d.n_units; ++k) if (present[k]) sat[k] = 1;
+    // nothing to share (distribute's nb_rounds is 0): a unit still at the bound it was parked at
+    // stays parked there, on the side it was
+    const bool nothing_shared = fabs(remaining) <= d.ds_eps_mw;
+    if (nothing_shared)
+        for (int k = 0; k < d.n_units; ++k) {
+            if (!present[k] || !SLOT(ds_park, d.n_units)[k]) continue;
+            const double bound = ds_bound(d, s, k, SLOT(ds_parkh, d.n_units)[k] != 0);
+            if (!isnan(bound) && SLOT(s_new, d.n_units)[k] == bound) sat[k] = 1;
+        }
     const double residue = n_units == 0 ? remaining : not_distributed;
-    if (d.ds_fail && fabs(residue) > d.ds_eps_mw) {
+    // a failure only where the mismatch at the first check (less what the row's lost power moved
+    // before) is above the threshold: below, what the units cannot take stays on the reference bus
+    if (d.ds_fail && fabs(remaining - S1(ds_lsh)) > d.ds_mismatch_mw && fabs(residue) > d.ds_eps_mw) {
         rec(d, s, TA_FAIL_RESIDUE, true, -1, residue, d.ds_eps_mw);
         return FAILED;
     }
@@ -676,7 +700,7 @@ __device__ int check_ds_in_newton(const Dev& d, int s, const Row& rv)
                                         : move_storage(d, s, d.ds_el[k], ub, -nmw[k]));
         cur[k] = nmw[k];
         parked[k] = sat[k] ? 1 : 0;
-        parked_high[k] = remaining > 0. ? 1 : 0;
+        if (!(nothing_shared && sat[k])) parked_high[k] = remaining > 0. ? 1 : 0;   // else the side it was kept at
     }
     const double threshold = d.ds_moved_fraction * d.ds_eps_mw;
     bool unstable = moved > threshold;
@@ -2387,7 +2411,7 @@ void DeviceOuterModel::init_tables()
     X(gen_tp, 2, t_.n_gen) X(sto_tp, 2, t_.n_sto) X(lost_mw, 2, 1)                                       \
     X(row_gp, 2, t_.n_gen) X(row_sp, 2, t_.n_sto)                                                        \
     X(ds_inn, 1, 1) X(ds_park, 1, n_units_) X(ds_parkh, 1, n_units_) X(sa_sh, 1, 1) X(sa, 2, 1)            \
-    X(unsq, 2, 1) X(c_slack_w, 2, t_.n_slack)                                                            \
+    X(unsq, 2, 1) X(ds_lsh, 2, 1) X(c_slack_w, 2, t_.n_slack)                                                            \
     X(ds_spark, 1, n_units_) X(ds_smw, 2, n_units_) X(slp_set, 1, t_.n_gen) X(slp, 2, t_.n_gen)          \
     X(tr_n, 0, 1) X(tr_li, 0, 1) X(tr_loop, 0, tcap_) X(tr_act, 0, tcap_) X(tr_el, 0, tcap_)            \
     X(tr_outer, 0, tcap_) X(tr_taken, 1, tcap_) X(tr_val, 2, tcap_) X(tr_lim, 2, tcap_)                 \
@@ -2842,6 +2866,7 @@ void DeviceOuterModel::fill_row(const DeviceSlotImage& img, HostRow& hr)
     hr.u[I("sa_sh")] = img.sa_shared;
     hr.f[I("sa")] = img.sa;
     hr.f[I("unsq")] = img.unsolved_q_mvar;
+    hr.f[I("ds_lsh")] = img.ds_lost_shared_mw;
     set_field(hr.u, I("ds_spark"), img.ds_solved_parked);
     set_field(hr.f, I("ds_smw"), img.ds_solved_mw);
     set_field(hr.u, I("slp_set"), img.slope_set);
@@ -3051,6 +3076,7 @@ __global__ void share_lost_kernel(Dev d, const int* slots, const double* lost_p,
         if (d.ds_kind[k] == 0) move_gen(d, s, d.ds_el[k], ub, nmw[k]);
         else move_storage(d, s, d.ds_el[k], ub, -nmw[k]);
         // the base (ds_inj) stays the targets the row started from
+        S1(ds_lsh) += nmw[k] - SLOT(ds_inj, d.n_units)[k];
         cur[k] = nmw[k];
     }
     S1(tr_li) = active[pos_ds];

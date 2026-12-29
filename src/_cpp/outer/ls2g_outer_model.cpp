@@ -259,6 +259,9 @@ struct RlPlan {
 // with its loops stable (OuterHook::keep_row_points / set_row_resume) -- a strategy row resumes
 // from its contingency's N-1 state, as a second solve on the grid with the contingency applied.
 struct ResumePoint {
+    // the grid's own point: its loops' end state, which names the held units one by one
+    // (nullptr: a row's point, `frozen` says it per bus)
+    std::shared_ptr<const ls2g::OuterResumePoint> source;
     std::vector<double> gen_p, sto_p;                    // moved targets, MW, NaN untouched
     ls2g::CplxVect V;                                    // the solve's voltages (the grid's point) ...
     std::vector<std::pair<int, cplx>> v_at;              // ... or at the buses a resuming loop reads, sorted
@@ -321,6 +324,7 @@ struct SlotState {
     // and on which side, those the row's lost-power share put at a bound
     bool ds_in_newton = false;
     std::vector<char> ds_parked, ds_parked_high, ds_lost_sat;
+    double ds_lost_shared_mw = 0.;   // what the row's lost-power share moved the units by, MW
     bool ds_lost_high = false;
     // ds_parked and ds_current_mw as the last Newton solve had them, which its Jacobian (and so
     // the adjoint, adjoint_info) holds: a check that parks a unit with too small a move to
@@ -729,6 +733,9 @@ private:
     void init_loops(SlotState& st) const;
     // OuterLoopAlgo::_take_targets and the loops' initialize with ctx.resume
     void resume_loops(SlotState& st) const;
+    // ReactiveLimitsLoop::_resumed_state: where the solve resumed from left the units of `bus`
+    // (0 regulating, -1 at min Q, +1 at max Q), and whether by the robust mode
+    int resumed_state(const ls2g::OuterEndState& from, const RlPlan& rl, const RlBus& bus, bool& realistic) const;
     int check(SlotState& st, const LoopDecl& L, const RowView& rv, int iteration) const;
     int check_ds(SlotState& st, const LoopDecl& L, const RowView& rv) const;
     int check_ds_in_newton(SlotState& st, const LoopDecl& L, const RowView& rv) const;
@@ -878,37 +885,45 @@ Ls2gOuterModel::Ls2gOuterModel(const ls2g::LSGrid& grid, const LedgerData& ledge
     // where the grid's last solve left its loops
     resume_ = opt.resume_from_n;
     if (resume_) {
-#ifndef LS2G_HAS_OUTER_LOOP_STATE_ACCESSORS
-        throw std::runtime_error("resuming the rows from the grid's own solve needs a lightsim2grid "
-                                 "exposing its loops' state (LS2G_HAS_OUTER_LOOP_STATE_ACCESSORS); "
-                                 "use init_from_n_powerflow=False");
-#else
         const std::shared_ptr<const ls2g::OuterResumePoint> point = g.get_algo().get_outer_resume_point();
         if (!point)
             throw std::runtime_error("resuming the rows from the grid's own solve: the grid's last solve "
                                      "did not end with its loops stable (solve it with its NROuter_* "
                                      "algorithm first)");
         ResumePoint& pn = point_n_;
-        pn.gen_p.assign(point->gen_target_p.begin(), point->gen_target_p.end());
-        pn.sto_p.assign(point->storage_target_p.begin(), point->storage_target_p.end());
+        const ls2g::OuterEndState& end = point->state;
+        pn.source = point;
+        pn.gen_p.assign(end.gen_target_p.begin(), end.gen_target_p.end());
+        pn.sto_p.assign(end.storage_target_p.begin(), end.storage_target_p.end());
         pn.V = point->V;
-        for (const auto& lp : point->loops) {
-            if (auto* h = dynamic_cast<const ls2g::HvdcAcEmulationLimitsLoop*>(lp.get())) {
-                for (const auto& line : h->regimes().lines) pn.hvdc[line.hvdc_id] = line.frozen_dir;
-            } else if (auto* m = dynamic_cast<const ls2g::VoltageMonitoringLoop*>(lp.get())) {
-                for (const auto& on : m->switched_on()) pn.svc_on.emplace_back(on.first, on.second);
-            } else if (auto* r = dynamic_cast<const ls2g::ReactiveLimitsLoop*>(lp.get())) {
-                for (const auto& fb : r->frozen_buses())
-                    pn.frozen.emplace(fb.bus_solver, std::make_pair(fb.state, fb.realistic));  // the first per bus
-            } else if (auto* ds = dynamic_cast<const ls2g::DistributedSlackLoop*>(lp.get())) {
-                pn.parked = ds->parked_units();   // around a distributed-slack Newton only
-            }
+        // HvdcAcEmulationLimitsLoop::_initialize: the saturated lines
+        for (size_t h = 0; h < end.hvdc_status.size(); ++h)
+            if (end.hvdc_status[h] == 1 || end.hvdc_status[h] == -1) pn.hvdc[static_cast<int>(h)] = end.hvdc_status[h];
+        // VoltageMonitoringLoop::_initialize: the SVCs on, at the set-point of the threshold they crossed
+        const auto& svcs = g.get_svcs();
+        for (size_t k = 0; k < end.svc_standby.size() && static_cast<int>(k) < svcs.nb(); ++k) {
+            const bool low = end.svc_standby[k] == static_cast<int>(ls2g::StandbyStatus::ON_AT_LOW_SETPOINT);
+            const bool high = end.svc_standby[k] == static_cast<int>(ls2g::StandbyStatus::ON_AT_HIGH_SETPOINT);
+            if (!low && !high) continue;
+            const int id = static_cast<int>(k);
+            const double target = high ? svcs.get_standby_high_target_vm_pu(id) : svcs.get_standby_low_target_vm_pu(id);
+            if (std::isfinite(target)) pn.svc_on.emplace_back(id, target);
         }
-        // the tap positions the solve settled on (OuterLoopAlgo::_apply_carried_positions)
-        pn.phase_tap.assign(point->phase_tap.begin(), point->phase_tap.end());
-        pn.ratio_tap.assign(point->ratio_tap.begin(), point->ratio_tap.end());
-        pn.sections.assign(point->sections.begin(), point->sections.end());
-#endif
+        // DistributedSlackLoop::_parked_in, which only a distributed-slack Newton parks again
+        if (ledger.has_multislack())
+            for (const auto kind : {ls2g::slack_redistribution::UnitKind::GENERATOR,
+                                    ls2g::slack_redistribution::UnitKind::STORAGE}) {
+                const std::vector<int>& status = end.unit_slack(kind);
+                for (size_t k = 0; k < status.size(); ++k) {
+                    const bool high = status[k] == static_cast<int>(ls2g::SlackStatus::AT_UPPER_BOUND);
+                    if (high || status[k] == static_cast<int>(ls2g::SlackStatus::AT_LOWER_BOUND))
+                        pn.parked.push_back({kind, static_cast<int>(k), high});
+                }
+            }
+        // the tap positions the solve settled on (OuterLoopAlgo::_apply_positions)
+        pn.phase_tap.assign(end.phase_tap.begin(), end.phase_tap.end());
+        pn.ratio_tap.assign(end.ratio_tap.begin(), end.ratio_tap.end());
+        pn.sections.assign(end.shunt_sections.begin(), end.shunt_sections.end());
         // what a row starting from scratch resets: the rows are loaded with the grid's V as it
         // is (extract_outer_inputs), the from-scratch seed moves these buses
         const ls2g::CplxVect V_n = g.get_V_solver();
@@ -982,6 +997,12 @@ Ls2gOuterModel::Ls2gOuterModel(const ls2g::LSGrid& grid, const LedgerData& ledge
     for (size_t k = 0; k < layout_.pin_bus.size(); ++k) pin_of_bus_[static_cast<size_t>(layout_.pin_bus[k])] = static_cast<int>(k);
     // ReactiveLimits: bus_q_check's plan, plus one entry per voltage monitor
     rl0_ = build_rl_plan(v);
+    if (resume_)
+        for (const RlBus& bus : rl0_->buses) {
+            bool realistic = false;
+            const int state = resumed_state(point_n_.source->state, *rl0_, bus, realistic);
+            if (state != 0) point_n_.frozen.emplace(bus.bus_solver, std::make_pair(state, realistic));
+        }
     // HvdcAcEmulationLimits: the lines in AC emulation
     {
         ls2g::hvdc_p_check::HvdcPPlan plan;
@@ -1389,7 +1410,7 @@ void Ls2gOuterModel::load(int slot, int row)
         bool units_filterable = st.gen_slack_w.empty() && st.sto_slack_w.empty();
         if (gen_moves != nullptr)
             for (const auto& gb : *gen_moves) {
-                if (!(grid_->get_generators().get_can_participate_slack_weight(gb.first) > 0.)) continue;
+                if (!(grid_->get_generators().get_join_slack_weight(gb.first) > 0.)) continue;
                 bool listed = false;
                 for (const auto& u : units0_)
                     listed = listed || (u.kind == ls2g::slack_redistribution::UnitKind::GENERATOR && u.el_id == gb.first);
@@ -1586,16 +1607,17 @@ void Ls2gOuterModel::check_row_slack_weights(const RowOverrides& ov) const
                 std::string(setter) + ": row " + std::to_string(k / static_cast<size_t>(n)) + " gives " + what + " " +
                 std::to_string(el) + " a slack weight, but it takes no part in the grid's distributed slack, with "
                 "the outer loops: the units sharing the slack are reserved once for the batch. Make that unit a "
-                "participant of the grid's slack (add_gen_slackbus / add_storage_slackbus) and give it 0 in the "
+                "participant of the grid's slack (set_gen_can_join_slack / set_gen_slack_weight, or their storage "
+                "siblings) and give it 0 in the "
                 "rows where it should take no share.");
         }
     };
     const auto& gens = grid_->get_generators();
     const auto& stos = grid_->get_storages();
     check(ov.gen_slack_w, n_gen_, "generator", "set_gen_slack_weights",
-          [&gens](int g) { return static_cast<double>(gens.get_can_participate_slack_weight(g)); });
+          [&gens](int g) { return static_cast<double>(gens.get_join_slack_weight(g)); });
     check(ov.storage_slack_w, n_sto_, "storage unit", "set_storage_slack_weights",
-          [&stos](int s) { return static_cast<double>(stos.get_can_participate_slack_weight(s)); });
+          [&stos](int s) { return static_cast<double>(stos.get_join_slack_weight(s)); });
 }
 
 void Ls2gOuterModel::collect_units(const ls2g::OuterGridView& v,
@@ -1627,11 +1649,11 @@ void Ls2gOuterModel::collect_units(const ls2g::OuterGridView& v,
     };
     for (int el = 0; el < gens.nb(); ++el)
         add(ls2g::slack_redistribution::UnitKind::GENERATOR, el, v.gen_bus_solver(el),
-            row_w(gen_w, el, gens.get_can_participate_slack_weight(el)), v.gen_target_p(el), gens.get_min_p(el),
+            row_w(gen_w, el, gens.get_join_slack_weight(el)), v.gen_target_p(el), gens.get_min_p(el),
             gens.get_max_p(el));
     for (int el = 0; el < stos.nb(); ++el)
         add(ls2g::slack_redistribution::UnitKind::STORAGE, el, v.storage_bus_solver(el),
-            row_w(sto_w, el, stos.get_can_participate_slack_weight(el)), -v.storage_target_p(el), stos.get_min_p(el),
+            row_w(sto_w, el, stos.get_join_slack_weight(el)), -v.storage_target_p(el), stos.get_min_p(el),
             stos.get_max_p(el));
 }
 
@@ -1949,9 +1971,6 @@ void Ls2gOuterModel::init_loops(SlotState& st) const
             case Kind::DistributedSlack: {
                 ProfScope p_ds(prof_, P_LOAD_INIT_DS);
                 if (prof_.on) prof_.n[P_LOAD_DS_NUNITS] += static_cast<long long>(st.ds_units.size());
-                // run without a unit off the slack bus: no participant, its own units would
-                // only take what it already absorbs (DistributedSlackLoop::_initialize)
-                if (!ds_off_slack_bus(st)) { st.ds_units.clear(); st.ds_unit_bus.clear(); }
                 // DistributedSlackLoop::_initialize: each unit (collected by load) from its
                 // target in force
                 for (auto& u : st.ds_units)
@@ -1961,6 +1980,7 @@ void Ls2gOuterModel::init_loops(SlotState& st) const
                 for (size_t k = 0; k < st.ds_units.size(); ++k) st.ds_current_mw[k] = st.ds_units[k].injection_mw;
                 st.ds_initial_mw = st.ds_current_mw;
                 st.ds_lost_sat.clear();
+                st.ds_lost_shared_mw = 0.;
                 share_lost_p(st, d);
                 // every unit takes its share in the Newton to start with, but those a resumed
                 // solve kept out, and those the row's lost power put at a bound
@@ -2062,7 +2082,7 @@ void Ls2gOuterModel::share_lost_p(SlotState& st, const LoopDecl& L) const
     std::vector<ls2g::real_type> new_mw;
     std::vector<char> saturated;
     const ls2g::slack_redistribution::Report report =
-        ls2g::slack_redistribution::distribute(st.ds_units, lost, L.ds_eps_mw, new_mw, saturated);
+        ls2g::slack_redistribution::prebalance_active_power(st.ds_units, lost, L.ds_eps_mw, new_mw, saturated);
     // every unit at a bound: distribute clears the flags, all are
     st.ds_lost_sat = report.all_saturated ? std::vector<char>(st.ds_units.size(), 1) : saturated;
     st.ds_lost_high = lost > 0.;
@@ -2072,6 +2092,7 @@ void Ls2gOuterModel::share_lost_p(SlotState& st, const LoopDecl& L) const
         else move_storage(st, u.el_id, st.ds_unit_bus[k], -new_mw[k]);
         // the base (u.injection_mw) stays the targets the row started from: the checks share
         // the cumulative mismatch from there, as OpenLoadFlow resets to initialTargetP
+        st.ds_lost_shared_mw += new_mw[k] - u.injection_mw;
         st.ds_current_mw[k] = new_mw[k];
     }
     record(st, L.name, "SHARE_LOST_P", true, -1, lost, L.ds_eps_mw);
@@ -2158,6 +2179,51 @@ void Ls2gOuterModel::ds_fold(SlotState& st, double sa) const
     }
 }
 
+int Ls2gOuterModel::resumed_state(const ls2g::OuterEndState& from, const RlPlan& rl, const RlBus& bus, bool& realistic) const
+{
+    using VC = ls2g::VoltageControlSolverData;
+    using End = ls2g::OuterEndState;
+    realistic = false;
+    const auto side = [](int status) {
+        if (status == static_cast<int>(ls2g::VoltageControlStatus::AT_MIN_Q)) return -1;
+        if (status == static_cast<int>(ls2g::VoltageControlStatus::AT_MAX_Q)) return 1;
+        return 0;
+    };
+    const auto& entry = rl.plan->buses[static_cast<size_t>(bus.entry)];
+    if (!bus.local) {
+        // a group's bus: each of its controllers, the robust mode's first (the statuses do not
+        // say a generator's side, nor that an SVC or a station is held by it)
+        for (int c : entry.ctrl_pos)
+            for (const End::RobustHold& hold : from.robust_holds) {
+                if (hold.kind != vc_kind_[static_cast<size_t>(c)] || hold.el_id != vc_elem_[static_cast<size_t>(c)]) continue;
+                realistic = true;
+                return hold.side < 0 ? -1 : 1;
+            }
+        for (int c : entry.ctrl_pos) {
+            const int el = vc_elem_[static_cast<size_t>(c)];
+            int status = End::KEEP;
+            switch (vc_kind_[static_cast<size_t>(c)]) {
+                case VC::GEN: status = End::status_of(from.gen_voltage_control, el); break;
+                case VC::SVC: status = End::status_of(from.svc_voltage_control, el); break;
+                case VC::HVDC_SIDE_1: status = End::status_of(from.station_1_voltage_control, el); break;
+                case VC::HVDC_SIDE_2: status = End::status_of(from.station_2_voltage_control, el); break;
+                default: break;
+            }
+            if (side(status) != 0) return side(status);
+        }
+        return 0;
+    }
+    // a local bus: its units, which the loop froze together
+    for (int g : entry.gen_ids)
+        if (const int s = side(End::status_of(from.gen_voltage_control, g))) return s;
+    for (int s_id : entry.storage_ids)
+        if (const int s = side(End::status_of(from.storage_voltage_control, s_id))) return s;
+    for (const auto& station : entry.station_ids)
+        if (const int s = side(End::status_of(station.second == 1 ? from.station_1_voltage_control
+                                                                  : from.station_2_voltage_control, station.first))) return s;
+    return 0;
+}
+
 void Ls2gOuterModel::resume_loops(SlotState& st) const
 {
     const ResumePoint& rp = *st.rp;
@@ -2198,14 +2264,25 @@ void Ls2gOuterModel::resume_loops(SlotState& st) const
                 // limit it holds in THIS solve (or its target Q for the robust mode's)
                 for (size_t k = 0; k < st.rl_state.size(); ++k) {
                     const RlBus& bus = st.rl->buses[k];
-                    auto it = rp.frozen.find(bus.bus_solver);
-                    if (it == rp.frozen.end() || it->second.first == 0) continue;
+                    int state = 0;
+                    bool realistic = false;
+                    if (rp.source != nullptr) {
+                        // read off the units, not the buses: a row may have moved them to another bus.
+                        // A monitor only once switched on: an idle one is held at Q = 0
+                        if (bus.monitor_svc >= 0 &&
+                            std::none_of(st.vm_switched_on.begin(), st.vm_switched_on.end(),
+                                         [&](const auto& on) { return on.first == bus.monitor_svc; })) continue;
+                        state = resumed_state(rp.source->state, *st.rl, bus, realistic);
+                    } else if (const auto it = rp.frozen.find(bus.bus_solver); it != rp.frozen.end()) {
+                        state = it->second.first;
+                        realistic = it->second.second;
+                    }
+                    if (state == 0) continue;
                     if (prof_.on) ++prof_.n[P_RL_RESUME_FROZEN];
-                    st.rl_state[k].realistic = it->second.second;
+                    st.rl_state[k].realistic = realistic;
                     double q_min, q_max;
                     rl_limits(st, &rv, bus, q_min, q_max);
-                    rl_freeze(st, rv, k, st.rl_state[k].realistic ? bus.target_q : (it->second.first < 0 ? q_min : q_max),
-                              it->second.first);
+                    rl_freeze(st, rv, k, realistic ? bus.target_q : (state < 0 ? q_min : q_max), state);
                 }
                 break;
         }
@@ -2474,7 +2551,7 @@ int Ls2gOuterModel::check_ds(SlotState& st, const LoopDecl& L, const RowView& rv
     std::vector<ls2g::real_type> new_mw;
     std::vector<char> saturated;
     const ls2g::slack_redistribution::Report report =
-        ls2g::slack_redistribution::distribute(st.ds_units, remaining, L.ds_eps_mw, new_mw, saturated);
+        ls2g::slack_redistribution::prebalance_active_power(st.ds_units, remaining, L.ds_eps_mw, new_mw, saturated);
     const double residue = st.ds_units.empty() ? remaining : static_cast<double>(report.not_distributed_mw);
     if (L.ds_fail && std::abs(residue) > L.ds_eps_mw) {
         record(st, L.name, "FAIL_RESIDUE", true, -1, residue, L.ds_eps_mw);
@@ -2515,11 +2592,27 @@ int Ls2gOuterModel::check_ds_in_newton(SlotState& st, const LoopDecl& L, const R
     std::vector<ls2g::real_type> new_mw;
     std::vector<char> saturated;
     const ls2g::slack_redistribution::Report report =
-        ls2g::slack_redistribution::distribute(st.ds_units, remaining, L.ds_eps_mw, new_mw, saturated);
+        ls2g::slack_redistribution::prebalance_active_power(st.ds_units, remaining, L.ds_eps_mw, new_mw, saturated);
     // every unit at a bound: none of them shares any more, the reference bus takes the rest
     if (report.all_saturated) saturated.assign(st.ds_units.size(), 1);
+    // the side each parked unit is at: the one the remainder pushed it to ...
+    std::vector<char> high(st.ds_units.size(), remaining > 0. ? 1 : 0);
+    // ... but nothing to share does not mean a parked unit came back inside its bounds: one still
+    // at the bound it was parked at stays out of the Newton's share (it would otherwise cross it
+    // by that share, be parked again, and so on)
+    if (report.nb_rounds == 0 && !report.all_saturated)
+        for (size_t k = 0; k < st.ds_units.size() && k < st.ds_parked.size(); ++k) {
+            if (!st.ds_parked[k]) continue;
+            const double bound = ds_bound(st, k, st.ds_parked_high[k] != 0);
+            if (std::isnan(bound) || new_mw[k] != bound) continue;
+            saturated[k] = 1;
+            high[k] = st.ds_parked_high[k];
+        }
     const double residue = st.ds_units.empty() ? remaining : static_cast<double>(report.not_distributed_mw);
-    if (L.ds_fail && std::abs(residue) > L.ds_eps_mw) {
+    // a failure only where OpenLoadFlow shares at all: the mismatch its slack bus would hold at its
+    // first check (less what the row's lost power moved before) above the threshold. Below it, what
+    // the units cannot take stays on the reference bus
+    if (L.ds_fail && std::abs(remaining - st.ds_lost_shared_mw) > L.ds_mismatch_mw && std::abs(residue) > L.ds_eps_mw) {
         record(st, L.name, "FAIL_RESIDUE", true, -1, residue, L.ds_eps_mw);
         return FAILED;
     }
@@ -2535,7 +2628,7 @@ int Ls2gOuterModel::check_ds_in_newton(SlotState& st, const LoopDecl& L, const R
         st.ds_current_mw[k] = new_mw[k];
     }
     st.ds_parked.assign(saturated.begin(), saturated.end());
-    st.ds_parked_high.assign(st.ds_units.size(), remaining > 0. ? 1 : 0);
+    st.ds_parked_high = high;
     // the units moved only when some unit was pushed past a bound, or came back
     const double threshold = L.ds_moved_fraction * L.ds_eps_mw;
     bool unstable = moved > threshold;
@@ -3841,15 +3934,6 @@ void Ls2gOuterModel::row_trafo_blocks(int row, std::vector<int>& trafo, std::vec
 
 }  // namespace
 
-bool ls2g_outer_resume_available()
-{
-#ifdef LS2G_HAS_OUTER_LOOP_STATE_ACCESSORS
-    return true;
-#else
-    return false;
-#endif
-}
-
 std::shared_ptr<OuterHook> make_ls2g_outer_model(const ls2g::LSGrid& grid, const LedgerData& ledger,
                                                  const Ls2gModelOptions& options)
 {
@@ -4488,7 +4572,6 @@ DeviceTables Ls2gOuterModel::device_tables() const
         t.ds_weight.push_back(static_cast<double>(u.weight));
         t.ds_min_mw.push_back(static_cast<double>(u.min_p_mw));
         t.ds_max_mw.push_back(static_cast<double>(u.max_p_mw));
-        if (u.overshoot_mw != 0.) throw std::domain_error("a DistributedSlack unit with an overshoot");
     }
     // what a row's loss reads of the n point (share_lost_p: DistributedSlackLoop::lost_p_to_share_mw
     // on a row that sets no target, the same moves in the same order; resume_loops' V)
@@ -4869,6 +4952,7 @@ void Ls2gOuterModel::device_slot_image(int slot, DeviceSlotImage& img) const
             img.slope[static_cast<size_t>(g)] = sl.second;
         }
     img.ds_in_newton = st.ds_in_newton ? 1 : 0;
+    img.ds_lost_shared_mw = st.ds_lost_shared_mw;
     img.sa = st.sa;
     img.sa_shared = st.sa_shared ? 1 : 0;
     img.unsolved_q_mvar = st.unsolved_q_mvar;

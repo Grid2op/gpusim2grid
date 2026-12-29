@@ -13,7 +13,7 @@ clamped to its ``[min_p, max_p]`` and never crossing 0 MW, a clamped unit
 leaving the pool and that row's distributed slack. The batch must land where
 lightsim2grid's own batch lands with the same option, and where its one-off
 path does (a copy of the grid with the elements really removed,
-``consider_only_main_component(True)`` / ``redistribute_active_power``,
+``consider_only_main_component(True)`` / ``prebalance_active_power``,
 ``ac_pf``).
 
 Grids: lightsim2grid's own test grid (case14, distributed slack on every
@@ -37,6 +37,7 @@ import pytest
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     import torch
@@ -63,8 +64,8 @@ MAX_IT, TOL = 30, 1e-10
 
 def _needs_upstream() -> None:
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
-    if not hasattr(ContingencyAnalysisCPP, "redistribute_slack"):
-        pytest.skip("this lightsim2grid build has no redistribute_slack (PR #216)")
+    if not hasattr(ContingencyAnalysisCPP, "prebalance_active_power"):
+        pytest.skip("this lightsim2grid build has no prebalance_active_power (1.4.0)")
 
 
 def _solve(grid: LSGrid) -> C128:
@@ -93,7 +94,7 @@ class Case14:
         assert len(branch) == 1
         self.leaf_branch = branch[0]
         for g in gens:
-            self.grid.add_gen_slackbus(g.id, 1.)
+            join_slack(self.grid, g.id, 1.)
         self.grid.change_p_gen(self.leaf_gen, LEAF_P_MW)
         self.targets = np.array([g.target_p_mw for g in self.grid.get_generators()])
         if limits is not None:
@@ -151,7 +152,7 @@ def _ls_ca(case: Case14, branches: Sequence[int], redistribute: bool = True,
     for b in branches:
         ca.add_n1(int(b))
     ca.handle_disconnected_grid = True
-    ca.redistribute_slack = redistribute
+    ca.prebalance_active_power = redistribute
     if physical:
         ca.compute_physical_violations = True
         ca.physical_violation_tol_mva = 0.
@@ -325,7 +326,7 @@ def test_ca_hvdc_island(solver_atol):
     branch += [case.n_line + t.id for t in grid.get_trafos() if LEAF_BUS in (t.bus1_id, t.bus2_id)]
     case.leaf_branch = branch[0]
     for g in gens:
-        grid.add_gen_slackbus(g.id, 1.)
+        join_slack(grid, g.id, 1.)
     targets = np.array([g.target_p_mw for g in gens])
     min_p = np.full(case.n_gen, -np.inf)
     producing = [g.id for g in gens if g.target_p_mw > 0. and g.bus_id != LEAF_BUS]
@@ -413,7 +414,7 @@ class SweepCase(Case14):
         def setup(case: SweepCase) -> tuple[F64, F64]:
             gens = case.grid.get_generators()
             case.non_slack = [g.id for g in gens if g.bus_id == 2][0]
-            case.grid.remove_gen_slackbus(case.non_slack)
+            case.grid.set_gen_can_join_slack(case.non_slack, False)
             case.grid.change_p_gen(case.non_slack, 20.)
             case.targets = np.array([g.target_p_mw for g in case.grid.get_generators()])
             case.slack_gen = [g.id for g in gens if g.bus_id == 1][0]
@@ -470,7 +471,7 @@ def _ls_ss(case: SweepCase, gen_mask: BoolArray, gen_p_rows: F64 | None = None,
         sw.set_contingency_lines(branches_off[:, :case.n_line])
         sw.set_contingency_trafos(branches_off[:, case.n_line:])
         sw.handle_disconnected_grid = True
-    sw.redistribute_slack = redistribute
+    sw.prebalance_active_power = redistribute
     sw.compute(1. * case.V0, MAX_IT, TOL)
     assert all(sw.converged_mask())
     return np.asarray(sw.get_voltages())
@@ -487,7 +488,7 @@ def _one_off_gen_off(case: SweepCase, gen_off: int,
         lost += float(np.sum(case.targets - row_p))
     lost += float(row_p[gen_off]) if row_p is not None else float(case.targets[gen_off])
     ref.deactivate_gen(gen_off)
-    report = ref.redistribute_active_power(lost)
+    report = ref.prebalance_active_power(lost)
     return _solve(ref), report
 
 
@@ -767,9 +768,9 @@ def _ieee14_battery(sto_margin_mw: float = 1.) -> LSGrid:
         warnings.simplefilter("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id={"B1-G": 1., "B2-G": 1.},
                                    sort_index=False, buses_for_sub=False)
-    if not hasattr(grid, "add_storage_slackbus") or not hasattr(grid, "set_storage_p_limits"):
+    if not hasattr(grid, "set_storage_can_join_slack") or not hasattr(grid, "set_storage_p_limits"):
         pytest.skip("this lightsim2grid build has no storage slack / storage active limits")
-    grid.add_storage_slackbus(0, 1.)
+    join_slack(grid, 0, 1., storage=True)
     sto_p = -float(grid.get_storages()[0].target_p_mw)   # generator convention
     grid.set_storage_p_limits(np.array([sto_p - sto_margin_mw]), np.array([sto_p + sto_margin_mw]))
     grid.tell_solver_need_reset()

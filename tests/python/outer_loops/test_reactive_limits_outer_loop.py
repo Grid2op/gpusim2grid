@@ -41,6 +41,7 @@ from tests.python.helpers.reactive_limits_outer_loop import (
     VN_KV,
     _build,
 )
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU, ScenarioSweepGPU
@@ -245,7 +246,7 @@ def _remote_feeder(remote_on: bool = False) -> LSGrid:
                               np.array([0, 4]))
     grid.set_gen_regulated_bus(1, 1)
     grid.set_gen_can_be_pv(np.array([False, not remote_on]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
-    grid.add_gen_slackbus(0, 1.)
+    join_slack(grid, 0, 1.)
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.full(5, 1.0 + 0j), 30, 1e-11).shape[0] > 0
     return grid

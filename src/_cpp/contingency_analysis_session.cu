@@ -175,7 +175,7 @@ int ContingencyAnalysisSession::_wanted_reference_bus()
     if (union_active_) return grid_ref_bus_;
     if (!auto_ref_valid_) {
         auto_ref_choice_ = choose_reference_bus_from_ledger(contingencies_, Ybus_rm_, *base_ledger_,
-                                                            forced_ref_bus_, grid_ref_bus_);
+                                                            forced_ref_bus_, grid_ref_bus_, ref_rank_);
         auto_ref_valid_ = true;
     }
     return auto_ref_choice_;

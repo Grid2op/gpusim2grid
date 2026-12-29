@@ -96,7 +96,7 @@ int ledger_find_J_pos(const LedgerData& ld, int row, int col);
 // every hard slack bus has neither).
 int ledger_reference_bus(const LedgerData& ld);
 
-// Move the angle reference of a MultiSlack ledger to `new_ref`, a participant
+// Move the angle reference of a MultiSlack ledger to `new_ref`, any bus
 // that owns a theta unknown (lightsim2grid's batch picks its reference per
 // compute(), see choose_reference_bus): the theta column of `new_ref` is
 // handed to the old reference -- same index, so nothing else moves -- and its
@@ -104,11 +104,12 @@ int ledger_reference_bus(const LedgerData& ld);
 // (Ybus_rm's structure, itself included) and, when it is an angle-droop hvdc
 // end, the P equations of both ends of that line; the two P equations trade
 // row indices, so each bus' P row stays on its theta column's index and the
-// reference's on the slack_absorbed one (lightsim2grid's own layout for that
-// reference, which keeps the factorisation bit-reproducible). Every participant keeps its
+// reference's on the slack_absorbed one (lightsim2grid's own system for that
+// reference, up to the numbering), and the new reference gets its slack_absorbed entry if it
+// had none. Every bus keeps its
 // P equation, so the solution is unchanged (only which angle is pinned);
 // a no-op when `new_ref` already is the reference. Throws when the ledger has
-// no single reference or `new_ref` is not a participant with a theta unknown.
+// no single reference or `new_ref` has no theta unknown.
 void move_reference(
     LedgerData&                                                     ld,
     int                                                             new_ref,

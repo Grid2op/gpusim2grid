@@ -728,7 +728,7 @@ What "single slack" means changed with lightsim2grid commit `148e2e52`
 - only the reference bus, `slack_ids(0)`, is P-free, with its angle as the datum;
 - every **other** slack bus is moved into `pv` and **keeps its P equation**. It also gets a Vm
   unknown and a Q equation when no local regulator pins its voltage
-  (`VoltageControlPlan::free_vm_slack_buses`). Left as slack buses, they would take whatever P
+  (`VoltageControlPlan::pq_slack_buses`). Left as slack buses, they would take whatever P
   closes the balance, and a target the loop moves onto one of their units would change
   nothing.
 

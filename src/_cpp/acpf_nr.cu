@@ -892,14 +892,16 @@ AcPfNrState::AcPfNrState(
             auto it = std::lower_bound(in + s, in + e, col);
             return (it == in + e || *it != col) ? -1 : static_cast<int>(it - in);
         };
-        // the participants: every reserved bus, whatever its weight (an NROuterDist_*
-        // ledger, the weights then per slot), else the buses with a weight
+        // the participants: every bus with an entry in the slack_absorbed column, whatever its
+        // weight -- the reference, the buses of the units that can join the slack (0 for one
+        // held at a bound), an NROuterDist_* ledger's reserved ones (the weights then per slot)
         std::vector<int> buses;
         if (!ledger->slack_participant_buses.empty()) {
             buses = ledger->slack_participant_buses;
         } else {
             for (int bus = 0; bus < n_bus; ++bus)
-                if (ledger->slack_weights[bus] != 0.0 && ledger->p_row_of_bus[bus] >= 0) buses.push_back(bus);
+                if (ledger->p_row_of_bus[bus] >= 0 && find_J_pos(ledger->p_row_of_bus[bus], slack_col) >= 0)
+                    buses.push_back(bus);
         }
         h_slack_bus.clear();
         for (int bus : buses) {

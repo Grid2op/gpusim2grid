@@ -21,6 +21,7 @@ import pytest
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -239,8 +240,8 @@ def test_matches_a_one_off_powerflow(solver_atol, runner, kind, make, trips):
 def test_a_storage_unit_of_the_slack_leaves_it(solver_atol, runner):
     grid = _grid_storage()
     for gen in grid.get_generators():
-        grid.add_gen_slackbus(gen.id, 1.)
-    grid.add_storage_slackbus(PQ, 1.)
+        join_slack(grid, gen.id, 1.)
+    join_slack(grid, PQ, 1., storage=True)
     _finish(grid)
     trips = [([PQ], [])]
     session, V = runner(grid, trips, STORAGE)
@@ -647,7 +648,7 @@ def test_redistribute_slack_counts_what_the_element_loses(solver_atol, kind, mak
     grid = make()
     nb_gen = len(grid.get_generators())
     for g in grid.get_generators():
-        grid.add_gen_slackbus(g.id, 1.)
+        join_slack(grid, g.id, 1.)
     grid.set_gen_p_limits(np.zeros(nb_gen), np.full(nb_gen, 1e3))
     _finish(grid)
     ca, V = _analysis(grid, [(ids, [])], kind, redistribute_slack=True)
@@ -676,8 +677,8 @@ def test_redistribute_slack_a_storage_unit_of_the_slack_leaves_it_on_a_sweep(sol
     """the pre-pass' weights too: a tripped storage unit keeps no share of the row's slack"""
     grid = _grid_storage()
     for gen in grid.get_generators():
-        grid.add_gen_slackbus(gen.id, 1.)
-    grid.add_storage_slackbus(PQ, 1.)
+        join_slack(grid, gen.id, 1.)
+    join_slack(grid, PQ, 1., storage=True)
     nb_gen = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(nb_gen), np.full(nb_gen, 1e3))
     _finish(grid)

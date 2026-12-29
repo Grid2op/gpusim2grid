@@ -1162,7 +1162,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
         gen_ids:
             The generators whose weight varies (ids, or names), one column each in ``weights``.
         weights: ``np.ndarray`` of float, shape ``(n_scenarios, len(gen_ids))``
-            Raw (un-normalised) weights, what ``LSGrid.add_gen_slackbus`` takes. ``0`` takes the
+            Raw (un-normalised) weights, what ``LSGrid.set_gen_slack_weight`` takes. ``0`` takes the
             generator out of that row's slack, ``NaN`` keeps the grid's weight.
 
         Notes
@@ -1175,7 +1175,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
 
         The buses that share the slack are the grid's, fixed for the batch: :meth:`compute`
         raises for a positive weight to a generator on a bus where no unit takes part in the
-        grid's slack -- make it a participant of the grid's slack (``add_gen_slackbus``) and give
+        grid's slack -- make it a participant of the grid's slack (``set_gen_can_join_slack``) and give
         it ``0`` in the rows where it should take no share. Needs the distributed slack
         (``use_distributed_slack=True``). With ``redistribute_slack`` the bounded pre-pass shares
         with the row's weights too. With ``outer_loops=True`` the DistributedSlack loop shares
@@ -1194,7 +1194,7 @@ class ScenarioSweepGPU(PhysicalChecksFacadeMixin[_ScenarioSweepSolver],
 
     def set_storage_slack_weights(self, storage_ids: Iterable[int | str], weights: ArrayLike) -> None:
         """Per-scenario distributed-slack weights of some storage units: :meth:`set_gen_slack_weights`
-        for the storage units (``LSGrid.add_storage_slackbus``). Mirrors lightsim2grid's
+        for the storage units (``LSGrid.set_storage_slack_weight``). Mirrors lightsim2grid's
         ``ScenarioSweep.set_storage_slack_weights`` (PR #303).
 
         Parameters

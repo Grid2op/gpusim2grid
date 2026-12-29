@@ -157,7 +157,7 @@ def optimize_reference_slack(grid: LSGrid, contingency_branch_ids: Iterable[Iter
     Note that the reference it forces on the grid is then kept by the facades.
 
     Requires a lightsim2grid whose ``ContingencyAnalysisCPP`` exposes
-    ``pick_reference_slack`` and whose grid exposes ``set_reference_slack_bus``.
+    ``pick_angle_ref_bus`` and whose grid exposes ``set_angle_ref_bus`` (1.4.0).
 
     Parameters
     ----------
@@ -181,11 +181,13 @@ def optimize_reference_slack(grid: LSGrid, contingency_branch_ids: Iterable[Iter
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP
 
     ca = ContingencyAnalysisCPP(grid)
+    # without it no row stranding a bus is solved, so none counts in the choice
+    ca.handle_disconnected_grid = True
     for ids in contingency_branch_ids:
         ca.add_nk([int(i) for i in ids])
-    ref: int = ca.pick_reference_slack()   # an int, never None (the binding's return type)
+    ref: int = ca.pick_angle_ref_bus()   # an int, never None (the binding's return type)
     if ref >= 0:
-        grid.set_reference_slack_bus(int(ref))
+        grid.set_angle_ref_bus(int(ref))
         n_bus = grid.get_bus_vn_kv().shape[0]
         v = Vinit if Vinit is not None else np.ones(n_bus, dtype=complex)
         grid.ac_pf(v, int(max_iter), float(tol))

@@ -20,6 +20,7 @@ from tests.python.helpers.bus_q_violations import (
     TOL,
     _solve,
 )
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid._typing import ComplexArray, LSGrid, NDArray
@@ -57,8 +58,8 @@ def _case14_shared_slack(margin_mw: float = 0.05) -> tuple[LSGrid, ComplexArray]
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
         grid = init_from_pandapower(pn.case14())
-    grid.add_gen_slackbus(1, 2.)
-    grid.add_gen_slackbus(2, 1.)
+    join_slack(grid, 1, 2.)
+    join_slack(grid, 2, 1.)
     grid.tell_solver_need_reset()
     gens_p, _ = _ac_pf_res_p(grid)
     gens = grid.get_generators()

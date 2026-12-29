@@ -37,13 +37,9 @@ struct Ls2gModelOptions {
     // every row resumes from where the grid's own (last) solve left its loops --
     // lightsim2grid's batch with init_from_n_powerflow: the targets they moved (but
     // where the row sets its own), the buses they froze (frozen again at the row's own
-    // limit), the SVCs switched on, the hvdc regimes. Needs a lightsim2grid exposing
-    // the loops' state (LS2G_HAS_OUTER_LOOP_STATE_ACCESSORS).
+    // limit), the SVCs switched on, the hvdc regimes.
     bool resume_from_n = false;
 };
-
-// whether the lightsim2grid built against exposes the loops' state (resume_from_n)
-bool ls2g_outer_resume_available();
 
 // The features of `grid`'s outer loops (the model built on `ledger` with `options`), every
 // one listed, those the grid lacks with count 0. Read off the model's own plans, so the

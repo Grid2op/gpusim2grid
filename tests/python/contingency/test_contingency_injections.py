@@ -176,7 +176,7 @@ def test_ca_redistribute_slack_matches_lightsim2grid(solver_atol):
     assert v_ref.shape[0] > 0
 
     ls = ContingencyAnalysisCPP(grid)
-    ls.redistribute_slack = True
+    ls.prebalance_active_power = True
     for t in trips:
         ls.add_contingency(*[list(el) for el in t])
     ls.compute(1.0 * v_ref, MAX_IT, TOL)
@@ -410,7 +410,7 @@ def test_sweep_redistribute_slack_counts_a_tripped_shunt(outer_loops, solver_ato
     V = sw.solver.V_results.to_numpy().reshape(n_rows, -1)
 
     ls = ScenarioSweepCPP(grid)
-    ls.redistribute_slack = True
+    ls.prebalance_active_power = True
     ls.init_from_n_powerflow = False
     ls.modify_gen_p(rep(gen_p))
     ls.modify_load_p(rep(load_p))

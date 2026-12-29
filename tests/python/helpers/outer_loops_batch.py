@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 import numpy as np
 
+from tests.python.helpers.slack import set_gens_can_join_slack
+
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import ContingencyAnalysisCPP, InjectionSweepCPP, ScenarioSweepCPP
     from pandapower.auxiliary import pandapowerNet
@@ -75,7 +77,7 @@ def _case14(q_limit: float = 15., distributed: bool = True) -> LSGrid:
     nb_gen = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(nb_gen), np.full(nb_gen, 300.))
     if distributed:
-        grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.))
+        set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.))
     grid.change_algorithm(OUTER)
     V = grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA)
     assert V.size > 0

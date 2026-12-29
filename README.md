@@ -110,7 +110,7 @@ to other open-source tools that cover them.
 - A **CUDA-capable NVIDIA GPU** and its driver.
 - Python 3.10+ and a C++17 compiler.
 - Everything else comes from PyPI:
-  - **[`lightsim2grid`](https://github.com/Grid2op/lightsim2grid) >= 1.3.1 (hard
+  - **[`lightsim2grid`](https://github.com/Grid2op/lightsim2grid) >= 1.4.0, < 1.5 (hard
     dependency)** — CPU preprocessing and reference oracle. Its wheel ships the C++
     core and headers (KLU's included) that gpusim2grid's bridge compiles against.
     Integration with `lightsim2grid` is expected to deepen in future releases.
@@ -175,8 +175,8 @@ timings = ca.timings             # BatchTimings, per-phase breakdown
 
 When an N-k contingency splits the grid, opt into solving the largest connected
 component (islanded buses reported as ``NaN``) instead of skipping it. The angle
-reference then moves, by default, to the slack participant stranded by the fewest
-contingencies (`reference_slack="auto"`):
+reference then moves, by default, to the bus the fewest contingencies strand
+(`reference_slack="auto"`):
 
 ```python
 ca = g2g.ContingencyAnalysisGPU(grid, handle_disconnected_grid=True, nb_iter=4)

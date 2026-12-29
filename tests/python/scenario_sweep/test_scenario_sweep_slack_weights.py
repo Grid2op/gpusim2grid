@@ -5,8 +5,8 @@
 """ScenarioSweepGPU.set_gen_slack_weights / set_storage_slack_weights: each row gives some units
 distributed-slack weights of their own (lightsim2grid PR #303).
 
-Oracles: the grid itself holding the row's weights (``add_gen_slackbus`` /
-``remove_gen_slackbus``, then a one-off ``ac_pf``; voltages compared up to a common rotation,
+Oracles: the grid itself holding the row's weights (``set_gen_slack_weight`` /
+``set_gen_can_join_slack``, then a one-off ``ac_pf``; voltages compared up to a common rotation,
 since the batch keeps the angle reference it picked while a grid taking its reference unit out
 of the slack moves it), and lightsim2grid's own ``ScenarioSweepCPP`` given the same weights --
 alone, with ``redistribute_slack``, with ``compute_physical_violations`` (the generator
@@ -25,6 +25,7 @@ import pytest
 import gpusim2grid._gpusim2grid as _cpp
 from tests.python.helpers.bus_q_violations import _ls_enable
 from tests.python.helpers.common import parity_tol, requires_gpu
+from tests.python.helpers.slack import join_slack, set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ScenarioSweepGPU
@@ -72,7 +73,7 @@ def _case14_all_slack() -> LSGrid:
         warnings.simplefilter("ignore")
         grid = init_from_pandapower(pn.case14())
     for g in range(len(grid.get_generators())):
-        grid.add_gen_slackbus(g, 1. + g)
+        join_slack(grid, g, 1. + g)
     grid.change_algorithm(AlgorithmType.NR_KLU)
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, TOL).shape[0] > 0
@@ -97,8 +98,8 @@ def _feeder_colocated(max_p: tuple[float, float,
     grid.init_loads(np.array([80.]), np.array([60.]), np.array([3]))
     grid.init_generators(np.array([0., 10., 5.]), np.array([1.02, 1.05, 1.02]),
                          np.full(3, -1e3), np.full(3, 1e3), np.array([0, 1, 0]))
-    grid.add_gen_slackbus(0, 1.)
-    grid.add_gen_slackbus(1, 1.)
+    join_slack(grid, 0, 1.)
+    join_slack(grid, 1, 1.)
     grid.set_gen_p_limits(np.zeros(3), np.asarray(max_p, dtype=float))
     grid.tell_solver_need_reset()
     v0 = grid.ac_pf(np.ones(4, dtype=complex), MAX_IT, TOL)
@@ -166,9 +167,9 @@ def _grid_of_row(grid: LSGrid, weights: FloatArray, row: int,
         if np.isnan(w):
             continue
         if w > 0.:
-            g.add_gen_slackbus(int(gen_id), float(w))
+            join_slack(g, int(gen_id), float(w))
         else:
-            g.remove_gen_slackbus(int(gen_id))
+            g.set_gen_can_join_slack(int(gen_id), False)
     g.tell_solver_need_reset()
     return g
 
@@ -217,7 +218,7 @@ def test_rows_match_lightsim2grid_scenario_sweep(solver_atol):
 
 
 def test_storage_weights(solver_atol):
-    """A storage unit's row weight: the grid holding it (add_storage_slackbus)."""
+    """A storage unit's row weight: the grid holding it (set_storage_slack_weight)."""
     pypo = pytest.importorskip("pypowsybl")
     from lightsim2grid.lightsim2grid_cpp import AlgorithmType
     from lightsim2grid.network import init_from_pypowsybl
@@ -229,7 +230,7 @@ def test_storage_weights(solver_atol):
         warnings.simplefilter("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id={"B1-G": 1., "B2-G": 1.}, sort_index=False,
                                    buses_for_sub=False)
-    if not hasattr(grid, "add_storage_slackbus"):
+    if not hasattr(grid, "set_storage_can_join_slack"):
         pytest.skip("this lightsim2grid build has no storage slack")
     grid.change_algorithm(AlgorithmType.NR_KLU)
     assert grid.ac_pf(np.ones(grid.total_bus(), dtype=complex), MAX_IT, TOL).shape[0] > 0
@@ -241,7 +242,7 @@ def test_storage_weights(solver_atol):
     for row in range(3):
         ref = grid.copy()
         if not np.isnan(w[row, 0]):
-            ref.add_storage_slackbus(0, float(w[row, 0]))
+            join_slack(ref, 0, float(w[row, 0]), storage=True)
         ref.tell_solver_need_reset()
         V_ref = ref.ac_pf(np.asarray(grid.get_V(), dtype=complex), MAX_IT, TOL)
         assert V_ref.shape[0] > 0
@@ -274,7 +275,7 @@ def test_redistribute_slack_shares_with_the_rows_weights(solver_atol):
     sw.set_contingency_gens(gen_off)
     V = _V(sw)
     ls = ScenarioSweepCPP(grid)
-    ls.redistribute_slack = True
+    ls.prebalance_active_power = True
     ls.set_gen_slack_weights(gen_ids, w)
     ls.set_contingency_gens(gen_off)
     ls.compute(v0.copy(), MAX_IT, TOL)
@@ -525,7 +526,7 @@ def test_outer_loops_ignore_a_weight_to_a_unit_the_row_disconnects():
     n_gen = len(grid.get_generators())
     out = 3   # cannot take part in the grid's slack
     flags = [g != out for g in range(n_gen)]
-    grid.set_gen_can_participate_slack(flags, np.full(n_gen, 300.))
+    set_gens_can_join_slack(grid, flags, np.full(n_gen, 300.))
     assert grid.ac_pf(np.asarray(grid.get_V(), dtype=complex), olb.MAX_IT, olb.TOL_MVA).size > 0
     n_rows = 2
     load_p, load_q = grid.get_loads_res_full()[:2]

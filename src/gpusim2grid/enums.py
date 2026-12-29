@@ -124,9 +124,9 @@ class PivotEpsilonAlgorithm(StrEnum):
 
 
 class ReferenceSlack(StrEnum):
-    """``reference_slack``: which slack bus is the batch's angle reference."""
+    """``reference_slack``: which bus is the batch's angle reference."""
 
-    AUTO = "auto"  #: the participant stranded by the fewest rows (default)
+    AUTO = "auto"  #: the bus stranded by the fewest rows (default)
     GRID = "grid"  #: the grid's own, fixed
 
 
