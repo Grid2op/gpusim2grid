@@ -29,6 +29,7 @@ import pytest
 
 from gpusim2grid import _gpusim2grid as _cpp
 from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU
@@ -86,7 +87,7 @@ def _feeder(svc_bus: int = SVC_BUS, svc_reg_bus: int | None = None, svc_mode: in
     else:
         grid.init_generators_full(np.array([0.]), np.array([1.02]), np.array([0.]), [True],
                                   np.array([-1e3]), np.array([1e3]), np.array([0]))
-    grid.add_gen_slackbus(0, 1.)
+    join_slack(grid, 0, 1.)
     reg = svc_bus if svc_reg_bus is None else svc_reg_bus
     grid.init_svcs([svc_mode], np.array([1.0]), np.array([0.]), np.array([0.]),
                    np.array([-1.]), np.array([1.]), np.array([reg], dtype=np.int32),

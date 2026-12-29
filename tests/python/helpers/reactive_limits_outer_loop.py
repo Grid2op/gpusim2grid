@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from tests.python.helpers.slack import join_slack
+
 if TYPE_CHECKING:
     from gpusim2grid._typing import LSGrid, NDArray
 
@@ -65,7 +67,7 @@ def _build(gens: Sequence[Sequence[Any]] = GENS,
                               np.array([g[5] for g in gens]), np.array([g[6] for g in gens]),
                               np.array([g[0] for g in gens]))
     grid.set_gen_can_be_pv(np.array(can_be_pv))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
-    grid.add_gen_slackbus(0, 1.)
+    join_slack(grid, 0, 1.)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(n_bus, 1.0 + 0j), 30, 1e-12)
     assert V.shape[0] > 0

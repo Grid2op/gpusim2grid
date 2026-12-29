@@ -647,7 +647,7 @@ int ScenarioSweepSession::_wanted_reference_bus()
         return grid_ref_bus_;
     if (!auto_ref_valid_) {
         auto_ref_choice_ = choose_reference_bus_from_ledger(contingencies_, Ybus_rm_, *base_ledger_,
-                                                            forced_ref_bus_, grid_ref_bus_);
+                                                            forced_ref_bus_, grid_ref_bus_, ref_rank_);
         auto_ref_valid_ = true;
     }
     return auto_ref_choice_;
@@ -778,7 +778,7 @@ void ScenarioSweepSession::_check_slack_weight_rows() const
                     throw std::invalid_argument(
                         unit() + ", but it stands on solver bus " + std::to_string(b) + ", where no unit takes "
                         "part in the grid's distributed slack. The buses sharing the slack are fixed for the batch: "
-                        "make that unit a participant of the grid's slack (add_gen_slackbus / add_storage_slackbus) "
+                        "make that unit a participant of the grid's slack (set_gen_can_join_slack / set_storage_can_join_slack) "
                         "and give it 0 in the rows where it should take no share.");
                 if (rd_needs && !rd_units.count({kind, el}))
                     throw std::invalid_argument(
@@ -2066,6 +2066,10 @@ void ScenarioSweepSession::run()
         } else {
             w_rows = _row_slack_weights(row_slack_off);
         }
+        if (!outer_)
+            gen_contingency::balance_islanded_slack(
+                w_rows, n_scenarios_, base_state_->h_slack_bus, base_state_->h_slack_w, _reference_bus(),
+                [this](int r) -> const std::vector<int>& { return contingencies_[static_cast<size_t>(r)].masked_buses; });
         solver_->source_.set_slack_redistribution(w_rows, base_state_->n_slack, dp_rows,
                                                   base_state_->n_slack, solver_->batch_size_, scs);
         rd_applied_ = rd_active;

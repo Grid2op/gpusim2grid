@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from gpusim2grid.actions import Action
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LSGrid
@@ -52,7 +53,7 @@ def _case14_gen_moves() -> LSGrid:
     n_gen: int = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(n_gen), np.full(n_gen, 300.0))
     participates: list[bool] = [g.id == 0 or g.is_slack for g in grid.get_generators()]
-    grid.set_gen_can_participate_slack(participates, np.full(n_gen, 300.0))
+    set_gens_can_join_slack(grid, participates, np.full(n_gen, 300.0))
     grid.change_algorithm(OUTER)
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0

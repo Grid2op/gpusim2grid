@@ -28,6 +28,7 @@ import pytest
 
 import gpusim2grid._gpusim2grid as _cpp
 from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU, InjectionSweepGPU, ScenarioSweepGPU
@@ -51,7 +52,7 @@ def _grid(case: str, distributed: bool = False) -> LSGrid:
         grid = init_from_pandapower(getattr(pn, case)())
     if distributed:
         for g in grid.get_generators():
-            grid.add_gen_slackbus(g.id, 1.)
+            join_slack(grid, g.id, 1.)
     grid.change_algorithm(AlgorithmType.NR_KLU)
     n = grid.get_bus_vn_kv().shape[0]
     V = grid.ac_pf(np.ones(n, dtype=complex), 30, 1e-10)

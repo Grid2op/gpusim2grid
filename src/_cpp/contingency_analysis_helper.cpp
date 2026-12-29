@@ -1110,18 +1110,12 @@ int choose_reference_bus(
     const int*                                                    Ybus_rm_inner,
     const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm,
     const std::vector<int>&                                       cand_bus,
-    const std::vector<double>&                                    cand_w,
-    int                                                           forced)
+    const std::vector<int>&                                       rank,
+    int                                                           forced,
+    int                                                           current)
 {
-    std::vector<int> cands;
-    for (size_t k = 0; k < cand_bus.size(); ++k)
-        if (k < cand_w.size() && cand_w[k] > 0.) cands.push_back(static_cast<int>(k));
-    if (cands.empty())
-        for (size_t k = 0; k < cand_bus.size(); ++k) cands.push_back(static_cast<int>(k));
-    if (cands.empty()) return -1;
-    if (forced >= 0)
-        for (int k : cands)
-            if (cand_bus[static_cast<size_t>(k)] == forced) return forced;
+    if (cand_bus.empty()) return -1;
+    if (forced >= 0 && std::find(cand_bus.begin(), cand_bus.end(), forced) != cand_bus.end()) return forced;
 
     // the plain split of every row: no reference / controller / skip rule
     std::vector<Contingency> ctgs;
@@ -1141,16 +1135,15 @@ int choose_reference_bus(
         for (int b : c.masked_buses)
             if (b >= 0 && b < n_bus) ++strand[static_cast<size_t>(b)];
 
-    int best = -1, best_strand = -1;
-    double best_w = -1.;
-    for (int k : cands) {
-        const int b = cand_bus[static_cast<size_t>(k)];
-        const int s = (b >= 0 && b < n_bus) ? strand[static_cast<size_t>(b)] : 0;
-        const double w = cand_w[static_cast<size_t>(k)];
-        const bool better = best < 0 || s < best_strand ||
-                            (s == best_strand && w > best_w) ||
-                            (s == best_strand && w == best_w && b < best);
-        if (better) { best = b; best_strand = s; best_w = w; }
+    const auto stranded = [&](int b) { return (b >= 0 && b < n_bus) ? strand[static_cast<size_t>(b)] : 0; };
+    const auto rank_of  = [&](int b) { return static_cast<size_t>(b) < rank.size() ? rank[static_cast<size_t>(b)] : b; };
+    int best = -1;
+    for (int b : cand_bus) {
+        // the grid's own reference first among the least stranded, then its rule's order
+        const bool better = best < 0 || stranded(b) < stranded(best) ||
+                            (stranded(b) == stranded(best) && best != current &&
+                             (b == current || rank_of(b) < rank_of(best)));
+        if (better) best = b;
     }
     return best;
 }
@@ -1355,17 +1348,14 @@ int choose_reference_bus_from_ledger(
     const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm,
     const LedgerData&                                             ld,
     int                                                           forced,
-    int                                                           fallback)
+    int                                                           fallback,
+    const std::vector<int>&                                       rank)
 {
-    std::vector<int>    cand_bus;
-    std::vector<double> cand_w;
-    for (int b = 0; b < ld.n_bus && b < static_cast<int>(ld.slack_weights.size()); ++b)
-        if (ld.p_row_of_bus[static_cast<size_t>(b)] >= 0 && ld.slack_weights[static_cast<size_t>(b)] != 0.) {
-            cand_bus.push_back(b);
-            cand_w.push_back(ld.slack_weights[static_cast<size_t>(b)]);
-        }
-    const int choice = choose_reference_bus(contingencies, Ybus_rm.outerIndexPtr(),
-                                            Ybus_rm.innerIndexPtr(), Ybus_rm,
-                                            cand_bus, cand_w, forced);
+    // any bus of the solved system: the balance needs no unit at the reference
+    std::vector<int> cand_bus;
+    for (int b = 0; b < ld.n_bus; ++b)
+        if (ld.p_row_of_bus[static_cast<size_t>(b)] >= 0) cand_bus.push_back(b);
+    const int choice = choose_reference_bus(contingencies, Ybus_rm.outerIndexPtr(), Ybus_rm.innerIndexPtr(), Ybus_rm,
+                                            cand_bus, rank, forced, fallback);
     return choice < 0 ? fallback : choice;
 }

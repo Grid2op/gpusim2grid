@@ -75,6 +75,10 @@ class ViolationElementType(IntEnum):
     #: fixed-Q SVC flagged as frozen at a reactive limit that would regulate
     #: again (LOW_VOLTAGE_AT_MIN_Q / HIGH_VOLTAGE_AT_MAX_Q).
     SVC = 7
+    #: A load / a static generator (lightsim2grid 1.4.0: they may share the slack). Mirrors
+    #: lightsim2grid; no gpusim2grid check reports one.
+    LOAD = 8
+    SGEN = 9
 
 
 class LimitViolationType(IntEnum):
@@ -164,6 +168,20 @@ class LimitViolationType(IntEnum):
     #: A bus shunt sections regulate, off its target (BUS, kV).
     SHUNT_VOLTAGE_CONTROL = 20
     BATCH_UNSUPPORTED = 21
+    #: The outer loops rejected the converged state on its voltages (lightsim2grid
+    #: 1.3.2, OpenLoadFlow's UNREALISTIC_STATE): one GRID entry (value / limit NaN),
+    #: then one BUS entry per bus outside the realistic band -- element_id its
+    #: solver bus, value its voltage and limit the bound it crossed, kV. SOLVER.
+    UNREALISTIC_STATE = 22
+    #: An outer loop declared the solve failed (GRID). SOLVER.
+    OUTER_LOOP_FAILED = 23
+    #: The linear solver failed (GRID). Mirrors lightsim2grid; gpusim2grid never
+    #: reports it. SOLVER.
+    SOLVER_FAILED = 24
+    #: The active power no unit able to share it took (GRID, MW), lightsim2grid 1.4.0.
+    #: PHYSICAL. Mirrors lightsim2grid; gpusim2grid does not report it: such a row is
+    #: solved, its reference bus taking the whole balance.
+    ACTIVE_POWER_UNBALANCED = 25
 
 
 class ViolationCategory(IntEnum):
@@ -177,8 +195,10 @@ class ViolationCategory(IntEnum):
     PHYSICAL : a limit of the equipment itself, which nothing can leave: the
         converged solution is NOT physically realizable, the control it assumes
         cannot happen. LOW_Q, HIGH_Q, HIGH_P (= HVDC_P_SATURATION), LOW_P,
-        LOW_VOLTAGE_REMOTE_CONTROL, HIGH_VOLTAGE_REMOTE_CONTROL.
-    SOLVER : not a limit at all, what the solver did. NOT_SIMULATED, DIVERGENCE.
+        LOW_VOLTAGE_REMOTE_CONTROL, HIGH_VOLTAGE_REMOTE_CONTROL,
+        ACTIVE_POWER_UNBALANCED.
+    SOLVER : not a limit at all, what the solver did. NOT_SIMULATED, DIVERGENCE,
+        BATCH_UNSUPPORTED, UNREALISTIC_STATE, OUTER_LOOP_FAILED, SOLVER_FAILED.
     CONTROL : a control or automaton the solution did not apply: the state is
         reachable, just not the one an outer loop would settle in.
         LOW_VOLTAGE_AT_MIN_Q, HIGH_VOLTAGE_AT_MAX_Q, LOW_VOLTAGE_SVC_STANDBY,
@@ -201,7 +221,8 @@ def violation_category(violation_type: int) -> ViolationCategory:
     if t in (LimitViolationType.LOW_Q, LimitViolationType.HIGH_Q,
              LimitViolationType.HVDC_P_SATURATION, LimitViolationType.LOW_P,
              LimitViolationType.LOW_VOLTAGE_REMOTE_CONTROL,
-             LimitViolationType.HIGH_VOLTAGE_REMOTE_CONTROL):
+             LimitViolationType.HIGH_VOLTAGE_REMOTE_CONTROL,
+             LimitViolationType.ACTIVE_POWER_UNBALANCED):
         return ViolationCategory.PHYSICAL
     if t in (LimitViolationType.LOW_VOLTAGE_AT_MIN_Q,
              LimitViolationType.HIGH_VOLTAGE_AT_MAX_Q,

@@ -19,6 +19,7 @@ import pytest
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.device_facades import _same_decisions
 from tests.python.helpers.outer_device import MAX_IT, TOL_MVA, case14_outer, needs_fp64, needs_outer_loops
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid.enums import OuterLoopsBackendLike
@@ -380,7 +381,7 @@ def _regulator_on_a_leaf() -> Any:
         np.array([g[6] for g in gens]),
         np.array([g[0] for g in gens]),
     )
-    grid.add_gen_slackbus(0, 1.0)
+    join_slack(grid, 0, 1.0)
     grid.change_algorithm("NROuter_KLU")
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.full(n_bus, 1.0 + 0j), MAX_IT, TOL_MVA).size > 0

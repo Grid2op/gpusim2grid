@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from tests.python.helpers.nonnull import nn  # noqa: E402
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -49,7 +50,7 @@ def _grid(distributed: bool = False, init_from_n: bool = False, reactive_limits:
     nb_gen = len(grid.get_generators())
     p_max = np.full(nb_gen, 300.)
     if distributed:
-        grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.))
+        set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.))
         p_max[0] = float(grid.get_gen_target_p()[0]) + 1.
     grid.set_gen_p_limits(np.zeros(nb_gen), p_max)
     grid.clear_outer_loops()

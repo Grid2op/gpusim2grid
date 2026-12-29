@@ -24,6 +24,7 @@ from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from gpusim2grid.actions import Action
 from tests.python.helpers.common import requires_gpu
 from tests.python.helpers.nonnull import nn
+from tests.python.helpers.slack import set_gens_can_join_slack
 from tests.python.helpers.topo import batch_V_global, make_ca
 from tests.python.helpers.topo_outer_warm_start import (
     MAX_IT,
@@ -71,7 +72,7 @@ def _case14() -> LSGrid:
         grid: LSGrid = init_from_pandapower(net)
     n_gen: int = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(n_gen), np.full(n_gen, 300.0))
-    grid.set_gen_can_participate_slack([True] * n_gen, np.full(n_gen, 300.0))
+    set_gens_can_join_slack(grid, [True] * n_gen, np.full(n_gen, 300.0))
     grid.change_algorithm(OUTER)
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
     return grid
@@ -96,7 +97,7 @@ def _resumed_reference(grid: LSGrid, line: int, action: int, redistribute_slack:
     batch = ContingencyAnalysisCPP(ref)
     batch.change_algorithm(OUTER)
     batch.init_from_n_powerflow = True
-    batch.redistribute_slack = redistribute_slack
+    batch.prebalance_active_power = redistribute_slack
     batch.add_contingency(**ACTION_ROWS[action])
     batch.compute(V1, MAX_IT, TOL_MVA)
     V: np.ndarray = np.asarray(batch.get_voltages())[0]
@@ -248,7 +249,7 @@ def case14_two_busbars() -> LSGrid:
     grid: LSGrid = _two_busbars(net)
     n_gen: int = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(n_gen), np.full(n_gen, 300.0))
-    grid.set_gen_can_participate_slack([True] * n_gen, np.full(n_gen, 300.0))
+    set_gens_can_join_slack(grid, [True] * n_gen, np.full(n_gen, 300.0))
     grid.change_algorithm(OUTER)
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0

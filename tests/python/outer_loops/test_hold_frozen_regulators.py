@@ -37,6 +37,7 @@ from gpusim2grid import _gpusim2grid as _cpp
 from tests.python.helpers.common import requires_gpu
 from tests.python.helpers.hold_frozen_regulators import CAN_BE_PV, GENS, LINES, STEP_UP, GenRow
 from tests.python.helpers.nonnull import nn
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid._gpusim2grid import ScenarioSweepSession
@@ -79,7 +80,7 @@ def _grid(hold: bool = False, released: Iterable[int] = (),
         if g[7] != g[0]:
             grid.set_gen_regulated_bus(k, g[7])
     grid.set_gen_can_be_pv(np.array(can_be_pv))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
-    grid.add_gen_slackbus(0, 1.)
+    join_slack(grid, 0, 1.)
     grid.set_hold_frozen_regulators(hold)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(8, 1.0 + 0j), 30, 1e-12)

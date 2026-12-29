@@ -17,6 +17,7 @@ import pytest
 
 from tests.python.helpers.common import parity_tol, requires_gpu
 from tests.python.helpers.outer_device import MAX_IT, OUTER, TOL_MVA, needs_fp64, needs_outer_loops
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -48,7 +49,7 @@ def grid() -> Any:
         g = _two_busbars(net)
     n_gen = len(g.get_generators())
     g.set_gen_p_limits(np.zeros(n_gen), np.full(n_gen, 300.0))
-    g.set_gen_can_participate_slack([True] * n_gen, np.full(n_gen, 300.0))
+    set_gens_can_join_slack(g, [True] * n_gen, np.full(n_gen, 300.0))
     g.change_algorithm("NROuter_KLU")
     g.tell_solver_need_reset()
     assert g.ac_pf(np.full(g.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0
@@ -160,7 +161,7 @@ def _case14_gen_on_busbar2() -> Any:
     n_gen = len(g.get_generators())
     g.set_gen_p_limits(np.zeros(n_gen), np.full(n_gen, 300.0))
     participates = [gen.id == 0 or gen.is_slack for gen in g.get_generators()]
-    g.set_gen_can_participate_slack(participates, np.full(n_gen, 300.0))
+    set_gens_can_join_slack(g, participates, np.full(n_gen, 300.0))
     g.change_algorithm(OUTER)
     g.tell_solver_need_reset()
     assert g.ac_pf(np.full(g.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size > 0

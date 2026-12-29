@@ -25,6 +25,7 @@ import pytest
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from tests.python.helpers.common import requires_gpu
 from tests.python.helpers.handle_disconnected_grid import _ls2g_masked_reference, _solved_spur_grid
+from tests.python.helpers.slack import assert_same_system
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -218,39 +219,34 @@ def test_automatic_reference_slack(solver_atol, path):
 @requires_gpu
 @needs_bridge
 def test_moved_reference_is_lightsim2grids_own_ledger():
-    """move_reference (what the automatic reference slack builds) gives exactly
-    the augmented-J skeleton, maps and registrations lightsim2grid itself poses
-    once the reference is forced there and the grid re-solved."""
+    """move_reference (what the automatic reference slack builds) gives the
+    augmented-J skeleton, maps and registrations lightsim2grid itself poses (up to the
+    numbering of its theta columns and P rows) once the reference is forced there and the grid re-solved."""
     from gpusim2grid._gpusim2grid import _ledger_skeleton
     grid, n_bus, n_ctg, spur_line = _solved_spur_primary_slack_grid()
     # the grid's reference is the spur slack; the other participant is bus 4
     target = int(np.asarray(grid.id_me_to_ac_solver())[4])
     assert _ledger_skeleton(grid)["reference_bus"] != target
     ref_grid = grid.copy()
-    ref_grid.set_reference_slack_bus(4)
+    ref_grid.set_angle_ref_bus(4)
     ref_grid.ac_pf(np.ones(grid.get_bus_vn_kv().shape[0], dtype=complex), 30, 1e-10)
     native = _ledger_skeleton(ref_grid)
     moved = _ledger_skeleton(grid, target)
     assert native["reference_bus"] == moved["reference_bus"] == target
-    for key in native:
-        a, b = moved[key], native[key]
-        if isinstance(a, int):
-            assert a == b, key
-        else:
-            assert list(a) == list(b), key
+    assert_same_system(moved, native, _ledger_skeleton(grid)["reference_bus"])
 
 
 @requires_gpu
 @needs_bridge
 def test_forced_reference_slack_is_kept():
-    """A reference forced on the grid (LSGrid.set_reference_slack_bus) is kept
+    """A reference forced on the grid (LSGrid.set_angle_ref_bus) is kept
     by the automatic choice, like lightsim2grid's batch keeps it."""
     grid, n_bus, n_ctg, spur_line = _solved_spur_primary_slack_grid()
     cont = [[c] for c in range(n_ctg)]
     g_auto, _ = _gpu_ca_spur(grid, cont)
     g_grid, _ = _gpu_ca_spur(grid, cont, reference_slack="grid")
     s2me = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
-    grid.set_reference_slack_bus(int(s2me[g_grid.reference_bus]))
+    grid.set_angle_ref_bus(int(s2me[g_grid.reference_bus]))
     grid.ac_pf(np.ones(grid.get_bus_vn_kv().shape[0], dtype=complex), 30, 1e-10)
     g_forced, _ = _gpu_ca_spur(grid, cont)
     assert g_forced.reference_bus == g_grid.reference_bus != g_auto.reference_bus

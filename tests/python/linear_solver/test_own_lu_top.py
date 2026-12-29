@@ -95,12 +95,21 @@ def test_clear_solver_cache_gives_the_device_memory_back():
         return torch.cuda.mem_get_info()[0] / 1e6
 
     solve(100, 0)
-    gpusim2grid.clear_solver_cache()
-    before = free_mb()
-    solve(700, 1)
-    assert before - free_mb() > 10.           # kept for the next session on this pattern
-    gpusim2grid.clear_solver_cache()
-    assert abs(before - free_mb()) < 5.       # given back
+    # the free memory is the whole device's: another process allocating meanwhile moves it, so
+    # one undisturbed attempt is enough
+    seen: list[tuple[float, float]] = []
+    for _ in range(10):
+        gpusim2grid.clear_solver_cache()
+        before = free_mb()
+        solve(700, 1)
+        kept = before - free_mb()             # for the next session on this pattern
+        gpusim2grid.clear_solver_cache()
+        left = before - free_mb()
+        seen.append((kept, left))
+        if kept > 10. and abs(left) < 5.:     # kept, then given back
+            break
+    else:
+        pytest.fail(f"never kept then given back (MB kept, MB left): {seen}")
     solve(700, 1)                             # and built again when needed
     gpusim2grid.clear_solver_cache()
 

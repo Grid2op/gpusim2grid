@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
+from tests.python.helpers.slack import set_gens_can_join_slack
+
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
 
@@ -40,7 +42,7 @@ def _case14_remote_group() -> LSGrid:
         grid = init_from_pandapower(net)
     nb_gen = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(nb_gen), np.full(nb_gen, 300.))
-    grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.))
+    set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.))
     gen_id = next(g.id for g in grid.get_generators() if g.bus_id == 7)
     grid.set_gen_regulated_bus(gen_id, 6)
     grid.change_algorithm("NROuter_KLU")

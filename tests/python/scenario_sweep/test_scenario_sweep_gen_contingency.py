@@ -29,6 +29,7 @@ import pytest
 
 from gpusim2grid._gpusim2grid import have_ls2g_bridge
 from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -459,9 +460,9 @@ def _solved_storage_slack_grid() -> tuple[LSGrid, NDArray[np.complex128]]:
         warnings.simplefilter("ignore")
         grid = init_from_pypowsybl(net, gen_slack_id={"B1-G": 1., "B2-G": 1.},
                                    sort_index=False, buses_for_sub=False)
-    if not hasattr(grid, "add_storage_slackbus"):
+    if not hasattr(grid, "set_storage_can_join_slack"):
         pytest.skip("this lightsim2grid build has no storage slack participants")
-    grid.add_storage_slackbus(0, 0.25)
+    join_slack(grid, 0, 0.25, storage=True)
     grid.change_algorithm(AlgorithmType.NR_KLU)
     n_bus = grid.get_bus_vn_kv().shape[0]
     v0 = grid.dc_pf(np.ones(n_bus, dtype=complex), 1, 1e-6)

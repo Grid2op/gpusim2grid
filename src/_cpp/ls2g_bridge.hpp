@@ -83,11 +83,12 @@ LedgerData extract_ledger_data(const ls2g::LSGrid& grid,
 // pattern is a strict SUPERSET of the bare one — every physical coupling the
 // single-slack J needs is already present, so no entry ever has to be added.
 //
-// pv/pq are the solver-numbering PV and PQ bus lists the same session is built
-// with; they define the bare layout and hence which rows/cols are surplus.
-LedgerData drop_multislack_augmentation(const LedgerData& in,
-                                        const Eigen::VectorXi& pv,
-                                        const Eigen::VectorXi& pq);
+// The bare system fixes the phasor of every bus sharing the slack (lightsim2grid's NRSing_*
+// with LSGrid::set_fixed_phasor_slack), so that the converged V of the distributed-slack
+// solve is still a solution. A reference sharing nothing hands its role to the bus with the
+// largest share first.
+LedgerData drop_multislack_augmentation(LedgerData in,
+                                        const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm);
 
 // Per-generator metadata for ScenarioSweepSession::set_contingency_gens
 // (bus in AC-solver numbering, local/remote voltage control, control-group
@@ -113,9 +114,13 @@ SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& gr
 // ScenarioSweepSession::set_contingency_shunts). See element_trip_data.hpp.
 ElementTripData extract_element_trip_data(const ls2g::LSGrid& grid, int n_bus_solver);
 
-// The reference slack bus the caller forced on the grid
-// (LSGrid::set_reference_slack_bus), in solver numbering; -1 when none.
+// The angle reference the caller forced on the grid
+// (LSGrid::set_angle_ref_bus), in solver numbering; -1 when none.
 int forced_reference_bus_solver(const ls2g::LSGrid& grid, int n_bus_solver);
+
+// Per solver bus, its place in the grid's own rule for an angle reference
+// (LSGrid::angle_ref_rule_among: the lowest among the candidates is its choice).
+std::vector<int> reference_rank_solver(const ls2g::LSGrid& grid, int n_bus_solver);
 
 // Build a single-system AcPfNrSession from a solved LSGrid, solving the same
 // augmented system lightsim2grid does (distributed slack / future extensions).

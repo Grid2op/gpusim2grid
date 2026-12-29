@@ -69,7 +69,7 @@ struct LedgerData {
     // set for the ledger of an NROuterDist_* solve (outer loops around a distributed-slack
     // Newton), where the reference and every bus a unit may share the slack from are
     // reserved and a unit at a bound has weight 0 (MultiSlack::set_slack_participant_buses).
-    // Empty: the participants are the buses with a nonzero weight.
+    // Empty: the participants are the buses with an entry in slack_col.
     std::vector<int>    slack_participant_buses;
 
     bool has_multislack() const { return slack_col >= 0; }

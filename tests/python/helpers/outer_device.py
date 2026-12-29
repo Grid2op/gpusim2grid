@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import gpusim2grid._gpusim2grid as _cpp
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from pandapower.auxiliary import pandapowerNet
@@ -52,7 +53,7 @@ def case14_outer(q_limit: float = 15.0, distributed: bool = True) -> Any:
     nb_gen: int = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(nb_gen), np.full(nb_gen, 300.0))
     if distributed:
-        grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.0))
+        set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.0))
     grid.change_algorithm(OUTER)
     v = grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA)
     assert v.size > 0

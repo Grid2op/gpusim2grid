@@ -103,23 +103,19 @@ class SlackRedistributionEngineMixin(Generic[_SlackSession]):
         redistribution_data_from_lsgrid``; the facades do it from the grid) or,
         in array mode, the tuple of its constructor arguments ``(kind, el_id,
         bus_solver, weight, min_p_mw, max_p_mw, target_p_mw, gen_bus_solver,
-        gens_target_p_mw, n_sto, shunt_p_mw, sn_mva[, in_slack[, base_p_mw[, overshoot_mw]]])``: one entry per
+        gens_target_p_mw, n_sto, shunt_p_mw, sn_mva[, in_slack[, base_p_mw]])``: one entry per
         unit of the distributed slack (generators then storage units, by id;
         kind 5 / 6, container id, solver bus, raw weight, limits with NaN =
         none, set-point in the GENERATOR convention), then every generator's
         solver bus (-1: not in the solved system) and set-point, the storage
         count, the shunts' active power at 1 pu per solver bus (MW) and sn_mva;
         the optional ``in_slack`` (one per unit, all 1 when absent) is 0 for a
-        unit of the pre-pass only (lightsim2grid's "can participate in the
-        slack", left out of the slack only because it sat at an active
-        limit); the optional ``base_p_mw`` (NaN when absent) is the active
+        unit of the pre-pass only (one lightsim2grid holds at a bound of its
+        active range, ``slack_status``: it can join the slack but takes no
+        share); the optional ``base_p_mw`` (NaN when absent) is the active
         injection of the grid's own set-points summed over the solved system
         (MW): a scenario sweep pre-shares what each row's injections take out
-        of it, and shares no such term without it; the optional ``overshoot_mw`` (one per
-        unit, all 0 when absent) is, for a pre-pass-only unit, how far beyond the limit it sits
-        at it was in the reference solve (lightsim2grid's
-        ``set_gen_can_participate_slack_overshoot``): it only leaves that limit once the common
-        shift of the distribution has used that up."""
+        of it, and shares no such term without it."""
         from .._gpusim2grid import SlackRedistributionData
         if not isinstance(data, SlackRedistributionData):
             (kind, el_id, bus_solver, weight, min_p, max_p, target_p,
@@ -129,19 +125,19 @@ class SlackRedistributionEngineMixin(Generic[_SlackSession]):
                                            f64(min_p), f64(max_p), f64(target_p), i32(gen_bus),
                                            f64(gen_target_p), int(n_sto), f64(shunt_p),
                                            float(sn_mva), i32(optional[0] if optional else []),
-                                           float(optional[1]) if len(optional) > 1 else float("nan"),
-                                           f64(optional[2] if len(optional) > 2 else []))
+                                           float(optional[1]) if len(optional) > 1 else float("nan"))
         self._s.set_slack_redistribution_data(data)
 
     @property
     def auto_reference_slack(self) -> bool:
         """bool: with ``handle_disconnected_grid`` and the distributed slack,
-        make the angle reference the slack participant stranded by the fewest
-        rows (lightsim2grid PR #216's batch rule; ties: higher weight, then
-        lower bus), so fewer rows are skipped for stranding it. A change moves
-        the reference and rebuilds the base state; the solution is the same up
+        make the angle reference the bus stranded by the fewest rows
+        (lightsim2grid's batch rule; ties: the grid's own reference, then the
+        grid's rule, ``LSGrid.choose_angle_ref_bus``), so fewer rows are
+        skipped for stranding it. A change moves the reference and rebuilds the base state; the
+        solution is the same up
         to a constant angle shift. A reference forced on the grid
-        (``LSGrid.set_reference_slack_bus``) is kept."""
+        (``LSGrid.set_angle_ref_bus``) is kept."""
         return self._s.auto_reference_slack
 
     @auto_reference_slack.setter
@@ -273,10 +269,10 @@ class SlackRedistributionFacadeMixin(Generic[_SlackEngine]):
     @property
     def reference_slack(self) -> ReferenceSlackName:
         """str: how the angle reference of a ``handle_disconnected_grid``
-        batch is chosen -- ``"auto"`` (default): the distributed-slack
-        participant stranded by the fewest rows, as lightsim2grid's own batch
-        does since PR #216 (a reference forced on the grid with
-        ``set_reference_slack_bus`` is kept); ``"grid"``: the grid's own, fixed
+        batch is chosen -- ``"auto"`` (default): the bus stranded
+        by the fewest rows, whether or not it shares the slack, as
+        lightsim2grid's own batch does (a reference forced on the grid with
+        ``set_angle_ref_bus`` is kept); ``"grid"``: the grid's own, fixed
         (a row stranding it is skipped). Only matters with the distributed
         slack and ``handle_disconnected_grid``; a change of reference moves the
         angles by a constant and costs one base-case rebuild."""

@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 import gpusim2grid._gpusim2grid as _cpp
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid._typing import ComplexArray, FloatArray, IntArray, LSGrid, NDArray
@@ -55,7 +56,7 @@ def _case14(q_limit: float = 15., distributed: bool = True, load_scale: float = 
     nb_gen = len(grid.get_generators())
     grid.set_gen_p_limits(np.zeros(nb_gen), np.full(nb_gen, 300.))
     if distributed:
-        grid.set_gen_can_participate_slack([True] * nb_gen, np.full(nb_gen, 300.))
+        set_gens_can_join_slack(grid, [True] * nb_gen, np.full(nb_gen, 300.))
     grid.change_algorithm(algo)
     if load_scale != 1.:
         for load_id, p in enumerate(np.asarray(grid.get_load_target_p())):

@@ -2,9 +2,9 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""redistribute_slack with lightsim2grid's "can participate in the slack" flag
-(``LSGrid.set_gen_can_participate_slack``): a unit left out of the distributed
-slack only because it sat at an active limit takes part in the bounded
+"""redistribute_slack with a unit lightsim2grid holds at a bound of its active range
+(``LSGrid.set_gen_slack_status``): it can join the slack, takes no share while held, and
+takes part in the bounded
 redistribution pre-pass -- away from that limit, never across it -- and never in
 the Newton solve's slack weights. The reference is lightsim2grid itself
 (``consider_only_main_component(True)``) on a 5-bus grid whose leaf bus a
@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU
@@ -27,30 +28,18 @@ if TYPE_CHECKING:
 pytestmark = [requires_gpu]
 
 
-def _has_flag() -> bool:
-    try:
-        from lightsim2grid.lightsim2grid_cpp import LSGrid
-    except ImportError:
-        return False
-    return hasattr(LSGrid, "set_gen_can_participate_slack")
-
-
-pytestmark.append(pytest.mark.skipif(not _has_flag(),
-                                     reason="needs a lightsim2grid with "
-                                            "LSGrid.set_gen_can_participate_slack"))
-
 VN_KV = 138.
 CAPPED = 1          # gen 1: at its max_p, out of the slack
 LEAF_LINE = 3       # line 1-4: taking it out islands bus 4
 MAX_IT, TOL = 30, 1e-11
 
 
-def _grid(flagged: bool = True, leaf_gen_mw: float = 0., overshoot_mw: float = 0.) -> LSGrid:
-    """lightsim2grid's own test_can_participate_slack grid: buses 0-1-2-3 in a row plus
+def _grid(flagged: bool = True, leaf_gen_mw: float = 0.) -> LSGrid:
+    """lightsim2grid's own held-unit grid: buses 0-1-2-3 in a row plus
     a leaf bus 4 off bus 1; 60 MW of load on bus 3, 20 MW on bus 4 (and a `leaf_gen_mw`
-    generator there). Gen 0 is the slack; gen 1 sits at its max_p, out of the slack,
-    flagged (or not) with the same weight as gen 0."""
-    from lightsim2grid.lightsim2grid_cpp import LSGrid
+    generator there). Gen 0 is the slack; gen 1 sits at its max_p, held there
+    (`flagged`, with the same weight as gen 0) or unable to join the slack."""
+    from lightsim2grid.lightsim2grid_cpp import LSGrid, SlackStatus
     grid = LSGrid()
     grid.set_sn_mva(100.)
     grid.set_init_vm_pu(1.0)
@@ -64,21 +53,18 @@ def _grid(flagged: bool = True, leaf_gen_mw: float = 0., overshoot_mw: float = 0
     grid.init_generators_full(np.array(p), np.full(n, 1.02), np.zeros(n), [True] * n,
                               np.full(n, -1e3), np.full(n, 1e3), np.array(bus))
     grid.set_gen_p_limits(np.zeros(n), np.array([500., 40.] + ([100.] if leaf_gen_mw else [])))
-    grid.add_gen_slackbus(0, 0.5)
+    join_slack(grid, 0, 0.5)
     if flagged:
-        grid.set_gen_can_participate_slack(np.array([False, True] + [False] * (n - 2)),  # pyright: ignore[reportArgumentType]  # pybind: an ndarray for a std::vector
-                                           np.array([0., 0.5] + [0.] * (n - 2)))
-        if overshoot_mw:
-            grid.set_gen_can_participate_slack_overshoot(np.array([0., overshoot_mw] + [0.] * (n - 2)))
+        join_slack(grid, CAPPED, 0.5)
+        grid.set_gen_slack_status(CAPPED, SlackStatus.AT_UPPER_BOUND)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
     assert V.shape[0] > 0
     return grid
 
 
-def _one_off(flagged: bool, leaf_gen_mw: float = 0.,
-             overshoot_mw: float = 0.) -> tuple[NDArray[np.complex128], Any]:
-    grid = _grid(flagged, leaf_gen_mw, overshoot_mw)
+def _one_off(flagged: bool, leaf_gen_mw: float = 0.) -> tuple[NDArray[np.complex128], Any]:
+    grid = _grid(flagged, leaf_gen_mw)
     grid.deactivate_powerline(LEAF_LINE)
     report = grid.consider_only_main_component(True)
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
@@ -123,35 +109,3 @@ def test_island_matches_lightsim2grid(solver_atol, flagged, leaf_gen_mw):
     assert rep["mismatch_mw"][0] == pytest.approx(report.mismatch_mw, abs=1e-9)
     assert rep["nb_participants"][0] == report.nb_participants
     assert rep["nb_participants"][0] == (2 if flagged else 1)
-
-
-def _has_overshoot() -> bool:
-    try:
-        from lightsim2grid.lightsim2grid_cpp import LSGrid
-    except ImportError:
-        return False
-    return hasattr(LSGrid, "set_gen_can_participate_slack_overshoot")
-
-
-@pytest.mark.skipif(not _has_overshoot(),
-                    reason="needs a lightsim2grid with LSGrid.set_gen_can_participate_slack_overshoot")
-@pytest.mark.parametrize("overshoot_mw", [15., 25.])
-def test_overshoot_matches_lightsim2grid(solver_atol, overshoot_mw):
-    """The capped unit sat beyond its max_p in the reference solve: it only leaves it once
-    the common shift has used that up (meant: 15 MW, it gives 2.5 of the 20 MW; 25 MW,
-    nothing) -- asserted here: the data carries the overshoot and the GPU pre-pass gives
-    lightsim2grid's voltages (the shares themselves are not checked)."""
-    from gpusim2grid import _gpusim2grid as _cpp
-    grid = _grid(True, 0., overshoot_mw)
-    d = _cpp._extract_slack_redistribution_data_from_lsgrid(grid, grid.get_Ybus_solver().shape[0])
-    np.testing.assert_allclose(d.overshoot_mw, [0., overshoot_mw])
-    V_ref, report = _one_off(True, 0., overshoot_mw)
-    ca, V = _gpu(_grid(True, 0., overshoot_mw))
-    live = np.arange(4)
-    atol = 10 * solver_atol
-    np.testing.assert_allclose(np.abs(V[live]), np.abs(V_ref[live]), rtol=0., atol=atol)
-    ang = lambda x: np.angle(x[live]) - np.angle(x[0])    # noqa: E731
-    np.testing.assert_allclose(ang(V), ang(V_ref), rtol=0., atol=atol)
-    assert (ca.get_slack_redistribution_report()["mismatch_mw"][0]
-            == pytest.approx(report.mismatch_mw, abs=1e-9))
-

@@ -175,7 +175,7 @@ int ContingencyAnalysisSession::_wanted_reference_bus()
     if (union_active_) return grid_ref_bus_;
     if (!auto_ref_valid_) {
         auto_ref_choice_ = choose_reference_bus_from_ledger(contingencies_, Ybus_rm_, *base_ledger_,
-                                                            forced_ref_bus_, grid_ref_bus_);
+                                                            forced_ref_bus_, grid_ref_bus_, ref_rank_);
         auto_ref_valid_ = true;
     }
     return auto_ref_choice_;
@@ -765,6 +765,10 @@ void ContingencyAnalysisSession::run()
                                                             base_state_->h_slack_bus, base_state_->h_slack_w,
                                                             ref_bus, "ContingencyAnalysisSession", ctg_sto_off);
         }
+        if (!outer_)
+            gen_contingency::balance_islanded_slack(
+                w_rows, n_ctg_all, base_state_->h_slack_bus, base_state_->h_slack_w, ref_bus,
+                [this](int r) -> const std::vector<int>& { return contingencies_[static_cast<size_t>(r)].masked_buses; });
         bool any_ds = false;
         for (const auto& ds : ds_rows) if (!ds.empty()) { any_ds = true; break; }
         // the lines in AC emulation each contingency trips (the outer loops own the slots' regimes)

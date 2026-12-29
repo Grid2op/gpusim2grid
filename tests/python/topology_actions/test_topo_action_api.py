@@ -61,12 +61,17 @@ def test_apply_to_makes_the_change_bus_calls():
 
 def test_minus_one_disconnects():
     """-1 on one end opens that end only (the line stays energized from the other one, as
-    lightsim2grid's deactivate_powerline_side1); on both ends the line trips."""
+    lightsim2grid's deactivate_powerline_side1 with the ends not synchronised -- since 1.3.2 they
+    are by default, and it opens both); on both ends the line trips."""
     from gpusim2grid.actions import Action
+
+    def one_end(g: LSGrid) -> None:
+        g.set_synch_status_both_side(False)
+        g.deactivate_powerline_side1(5)
 
     grid = case14()
     V_a, _ = oracle(grid, action=Action(line_bus1={5: -1}))
-    V_h, _ = oracle(grid, apply=lambda g: g.deactivate_powerline_side1(5))
+    V_h, _ = oracle(grid, apply=one_end)
     np.testing.assert_array_equal(V_a, V_h)
     V_both, _ = oracle(grid, action=Action(line_bus1={5: -1}, line_bus2={5: -1}))
     V_trip, _ = oracle(grid, apply=lambda g: g.deactivate_powerline(5))

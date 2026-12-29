@@ -434,12 +434,13 @@ struct ScenarioSweepSession {
 
     // Automatic reference slack (lightsim2grid's _select_ref_slack_and_masks,
     // see choose_reference_bus): with handle_disconnected_grid, the angle
-    // reference is the participant stranded by the fewest rows, moved into the
+    // reference is the bus the fewest rows strand, moved into the
     // ledger (move_reference) and the base state rebuilt when it changes.
     // grid_ref_bus_ is the grid's own, ref_bus_ the one base_state_ was built
     // with; the choice is cached until the topology changes.
     bool auto_reference_slack_ = false;
     int  forced_ref_bus_       = -1;   // solver bus a caller pinned (-1: none)
+    std::vector<int> ref_rank_;        // see set_reference_rank
     int  grid_ref_bus_         = -1;
     int  ref_bus_              = -1;
     int  auto_ref_choice_      = -1;
@@ -595,18 +596,20 @@ struct ScenarioSweepSession {
     // =========================================================================
     // Automatic reference slack (lightsim2grid PR #216's batch rule): with
     // handle_disconnected_grid and the distributed slack, the angle reference
-    // becomes the slack participant stranded by the fewest rows (ties: higher
-    // weight, then lower bus) -- fewer rows skipped for stranding it. A change
+    // becomes the bus the fewest rows strand (the grid's own reference when it is
+    // one, else the grid's rule among them) -- fewer rows skipped for stranding it. A change
     // moves the reference in the ledger and rebuilds the base state (the next
     // run is cold); the solution is the same, the angles shift by a constant.
     // forced_reference_bus (solver id, -1 none) is kept whatever the counts
-    // (lightsim2grid's LSGrid::set_reference_slack_bus; the bridge sets it).
+    // (lightsim2grid's LSGrid::set_angle_ref_bus; the bridge sets it).
     // reference_bus: the one the current base state uses.
     // =========================================================================
     void set_auto_reference_slack(bool v) { auto_reference_slack_ = v; auto_ref_valid_ = false; }
     bool get_auto_reference_slack() const { return auto_reference_slack_; }
     void set_forced_reference_bus(int b) { forced_ref_bus_ = b; auto_ref_valid_ = false; }
     int  get_forced_reference_bus() const { return forced_ref_bus_; }
+    // the grid's own rule among candidates, as a rank per solver bus (reference_rank_solver)
+    void set_reference_rank(std::vector<int> rank) { ref_rank_ = std::move(rank); auto_ref_valid_ = false; }
     int  reference_bus() const { return ref_bus_; }
     void set_slack_redistribution_data(const SlackRedistributionData& data);
     bool has_slack_redistribution_data() const { return has_slack_rd_; }

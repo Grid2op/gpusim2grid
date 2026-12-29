@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 
 from gpusim2grid import _gpusim2grid as _cpp
+from tests.python.helpers.slack import assert_same_system, join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid._typing import LSGrid
@@ -57,11 +58,11 @@ def _held_grid_two_slacks(reference: int | None = None) -> LSGrid:
         if g[7] != g[0]:
             grid.set_gen_regulated_bus(k, g[7])
     grid.set_gen_can_be_pv(np.array(list(CAN_BE_PV) + [False]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
-    grid.add_gen_slackbus(0, 0.6)
-    grid.add_gen_slackbus(len(gens) - 1, 0.4)
+    join_slack(grid, 0, 0.6)
+    join_slack(grid, len(gens) - 1, 0.4)
     grid.set_hold_frozen_regulators(True)
     if reference is not None:
-        grid.set_reference_slack_bus(reference)
+        grid.set_angle_ref_bus(reference)
     grid.tell_solver_need_reset()
     assert grid.ac_pf(np.full(8, 1.0 + 0j), 30, 1e-12).shape[0] > 0
     return grid
@@ -82,17 +83,12 @@ def test_moved_reference_keeps_lightsim2grids_ordering_constraints():
 
     s2me = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     me2s = np.asarray(grid.id_me_to_ac_solver(), dtype=int)
-    other = 3 if int(s2me[base["reference_bus"]]) == 0 else 0   # the other slack bus
+    other = 3 if int(s2me[base["reference_bus"]]) == 0 else 0   # a slack bus that is not it
     target = int(me2s[other])
     moved = _cpp._ledger_skeleton(grid, target)
     native = _cpp._ledger_skeleton(_held_grid_two_slacks(reference=other))
     assert native["reference_bus"] == moved["reference_bus"] == target != base["reference_bus"]
-    for key in native:
-        a, b = moved[key], native[key]
-        if isinstance(a, int):
-            assert a == b, key
-        else:
-            assert list(a) == list(b), key
+    assert_same_system(moved, native, base["reference_bus"])
     # what the move changes: the theta column handed over and the two P rows traded
     changed = {base["theta_col_of_bus"][target], base["p_row_of_bus"][target],
                base["p_row_of_bus"][base["reference_bus"]]}

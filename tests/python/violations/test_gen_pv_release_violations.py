@@ -31,6 +31,7 @@ import pytest
 
 from gpusim2grid import _gpusim2grid as _cpp
 from tests.python.helpers.common import requires_gpu
+from tests.python.helpers.slack import join_slack
 
 if TYPE_CHECKING:
     from gpusim2grid import ContingencyAnalysisGPU
@@ -70,7 +71,7 @@ def _pinned_grid(target_vm: float = 1.10, at_min: bool = True,
                               np.array([-1e3, min_q]), np.array([1e3, max_q]), np.array([0, 1]))
     if flagged:
         grid.set_gen_can_be_pv(np.array([False, True]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
-    grid.add_gen_slackbus(0, 1.)
+    join_slack(grid, 0, 1.)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
     assert V.shape[0] > 0
@@ -95,7 +96,7 @@ def _remote_pinned_grid() -> tuple[LSGrid, NDArray[np.complex128]]:
                               np.array([-1e3, min_q]), np.array([1e3, max_q]), np.array([0, 4]))
     grid.set_gen_regulated_bus(1, 1)
     grid.set_gen_can_be_pv(np.array([False, True]))  # pyright: ignore[reportArgumentType]  # pybind takes an ndarray for a std::vector
-    grid.add_gen_slackbus(0, 1.)
+    join_slack(grid, 0, 1.)
     grid.tell_solver_need_reset()
     V = grid.ac_pf(np.full(grid.total_bus(), 1.0 + 0j), MAX_IT, TOL)
     assert V.shape[0] > 0
@@ -327,7 +328,7 @@ def _frozen_svc_grid(target_vm: float = 1.0, flagged: bool = True) -> tuple[LSGr
     grid.init_loads(np.array([80.]), np.array([60.]), np.array([3]))
     grid.init_generators_full(np.array([0.]), np.array([1.02]), np.array([0.]), [True],
                               np.array([-1e3]), np.array([1e3]), np.array([0]))
-    grid.add_gen_slackbus(0, 1.)
+    join_slack(grid, 0, 1.)
     grid.init_svcs([2], np.array([target_vm]), np.array([b_min * target_vm ** 2 * 100.]),
                    np.array([0.]), np.array([b_min]), np.array([b_max]),
                    np.array([2], dtype=np.int32), np.array([2], dtype=np.int32))

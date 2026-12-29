@@ -68,8 +68,8 @@ void move_reference(
         ld.p_row_of_bus[static_cast<size_t>(new_ref)] < 0 ||
         ld.theta_col_of_bus[static_cast<size_t>(new_ref)] < 0)
         throw std::runtime_error(
-            "move_reference: bus " + std::to_string(new_ref) + " is not a slack participant "
-            "owning a theta unknown");
+            "move_reference: bus " + std::to_string(new_ref) + " owns no P equation "
+            "or no theta unknown");
     if (static_cast<int>(Ybus_rm.rows()) != ld.n_bus)
         throw std::runtime_error("move_reference: Ybus row count does not match the ledger's n_bus");
 
@@ -107,7 +107,9 @@ void move_reference(
     for (size_t i = 0; i < ld.theta_cols.size(); ++i)
         if (ld.theta_cols[i] == col) ld.theta_buses[i] = old_ref;
 
-    // ... and the two P equations trade rows, as lightsim2grid lays them out:
+    // ... and the two P equations trade rows, as lightsim2grid lays them out (up to the
+    // numbering: its theta columns and P rows follow the bus ids, those between the two
+    // buses would all shift by one):
     // a bus' P row on the index of its theta column (the diagonal), the
     // reference's P row on the one its slack_absorbed coupling sat on. Same
     // system either way (a row permutation), but without it the diagonal is an
@@ -116,6 +118,9 @@ void move_reference(
     const int r_old = ld.p_row_of_bus[static_cast<size_t>(old_ref)];
     const int r_new = ld.p_row_of_bus[static_cast<size_t>(new_ref)];
     std::swap(rows[static_cast<size_t>(r_old)], rows[static_cast<size_t>(r_new)]);
+    // every slack bus has its entry in the slack_absorbed column, the reference one of them
+    // whatever its weight: a row no unit of which shares gives it the whole balance
+    if (ld.slack_col >= 0) rows[static_cast<size_t>(r_old)].push_back(ld.slack_col);
     // lightsim2grid's ordering constraints name Vm columns (their leads), controller
     // unknowns and custom rows (their follows): never a theta column, a P row or the
     // slack_absorbed column, the only indices whose unknown / equation changes here, so

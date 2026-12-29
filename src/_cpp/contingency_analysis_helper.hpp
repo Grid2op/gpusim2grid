@@ -510,10 +510,10 @@ void compute_component_masks(
 // choose_reference_bus  (handle_disconnected_grid, automatic reference slack)
 //
 // lightsim2grid's BaseBatchSweep::_select_ref_slack_and_masks: among the
-// candidate buses (the distributed-slack participants with a positive weight
-// `cand_w`; all of them when none has one), the one stranded by the FEWEST
-// contingencies -- counted on the plain largest-component split of each row,
-// before any skip decision --, ties to the higher weight, then the lower bus.
+// candidate buses, the one stranded by the FEWEST contingencies -- counted on
+// the plain largest-component split of each row, before any skip decision --,
+// ties to `current` (the grid's own reference), then to the lowest `rank` (the
+// grid's own rule, LSGrid::angle_ref_rule_among, per bus; empty: the bus id).
 // `forced` (>= 0, a bus a caller pinned as reference) wins when it is a
 // candidate. `contingencies` is copied (its own flags / triplets untouched).
 // ---------------------------------------------------------------------------
@@ -523,16 +523,17 @@ int choose_reference_bus(
     const int*                                                    Ybus_rm_inner,
     const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm,
     const std::vector<int>&                                       cand_bus,
-    const std::vector<double>&                                    cand_w,
-    int                                                           forced);
+    const std::vector<int>&                                       rank,
+    int                                                           forced,
+    int                                                           current);
 
 // ---------------------------------------------------------------------------
 // choose_reference_bus_from_ledger
 //
-// The automatic reference slack of the CA / SS sessions: choose_reference_bus
-// over the ledger's distributed-slack participants (a non-zero weight and a P
-// row), `fallback` (the grid's own reference) when it picks none. The single
-// definition of the candidate rule, so both sessions always agree.
+// The automatic reference of the CA / SS sessions: choose_reference_bus over
+// every bus of the ledger (a P row), whether or not a unit there shares the
+// slack -- lightsim2grid 1.4.0's rule --, `fallback` being the grid's own
+// reference. The single definition of the candidates, so both sessions agree.
 // ---------------------------------------------------------------------------
 struct LedgerData;
 int choose_reference_bus_from_ledger(
@@ -540,7 +541,8 @@ int choose_reference_bus_from_ledger(
     const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm,
     const LedgerData&                                             ledger,
     int                                                           forced,
-    int                                                           fallback);
+    int                                                           fallback,
+    const std::vector<int>&                                       rank);
 
 // ---------------------------------------------------------------------------
 // build_mask_entries  (handle_disconnected_grid mode + PV pins)

@@ -48,6 +48,7 @@ from tests.python.helpers.outer_model_cpu import (
     _solved,
     _tvc_grid,
 )
+from tests.python.helpers.slack import set_gens_can_join_slack
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import OuterLoopStats
@@ -817,7 +818,7 @@ def test_distributed_slack_run_without_participant(run, fail, algo):
     def make() -> LSGrid:
         grid = _case14(distributed=False, load_scale=1.2, algo=algo)
         nb_gen = len(grid.get_generators())
-        grid.set_gen_can_participate_slack([False] * nb_gen, np.ones(nb_gen))
+        set_gens_can_join_slack(grid, [False] * nb_gen, np.ones(nb_gen))
         grid.clear_outer_loops()
         grid.add_outer_loop(DistributedSlack(slack_bus_p_max_mismatch_mw=1., fail_on_residue=fail,
                                              run_without_participant=run))
@@ -829,7 +830,7 @@ def test_distributed_slack_run_without_participant(run, fail, algo):
         base.add_outer_loop(DistributedSlack(slack_bus_p_max_mismatch_mw=1e6))
         assert base.ac_pf(np.full(base.total_bus(), 1. + 0j), MAX_IT, TOL_MVA).size > 0
         nb_gen = len(base.get_generators())
-        base.set_gen_can_participate_slack([False] * nb_gen, np.ones(nb_gen))
+        set_gens_can_join_slack(base, [False] * nb_gen, np.ones(nb_gen))
         base.clear_outer_loops()
         base.add_outer_loop(DistributedSlack(slack_bus_p_max_mismatch_mw=1., fail_on_residue=True,
                                              run_without_participant=True))

@@ -164,7 +164,6 @@ def load(network: str, params: Parameters,
     cfg.int_params, cfg.real_params = ip, rp
     grid.set_ac_algo_config(cfg)
     flat = np.full(grid.total_bus(), 1.0 + 0j)
-    grid.set_dc_distribute_slack_on_can_participate(True)
     v_dc = grid.dc_pf(flat, 50, 1e-8)
     v0 = np.exp(1j * np.angle(v_dc)) if v_dc.shape[0] > 0 else flat
     return grid, v0

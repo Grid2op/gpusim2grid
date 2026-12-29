@@ -542,19 +542,33 @@ bool bridge_has_branch_params()
     return has_pi_model_with<std::decay_t<decltype(std::declval<const ls2g::LSGrid&>().get_powerlines_as_data())>>::value;
 }
 
-LedgerData drop_multislack_augmentation(const LedgerData& in,
-                                        const Eigen::VectorXi& pv,
-                                        const Eigen::VectorXi& pq)
+LedgerData drop_multislack_augmentation(LedgerData in,
+                                        const Eigen::SparseMatrix<eigen_cplx_type, Eigen::RowMajor>& Ybus_rm)
 {
     if (!in.has_multislack()) return in;
+
+    // an angle reference no unit of which shares the slack would take the balance of a bus
+    // with nothing to give it: the bus with the largest share is the reference instead
+    int ref = ledger_reference_bus(in);
+    if (ref < 0)
+        throw std::runtime_error("drop_multislack_augmentation: the ledger has no single reference");
+    if (in.slack_weights[static_cast<size_t>(ref)] == 0.) {
+        const auto best = std::max_element(in.slack_weights.begin(), in.slack_weights.end());
+        if (best != in.slack_weights.end() && *best > 0.) {
+            ref = static_cast<int>(best - in.slack_weights.begin());
+            move_reference(in, ref, Ybus_rm);
+        }
+    }
 
     const int old_dim = in.dim_J;
     const int n_bus   = static_cast<int>(in.p_row_of_bus.size());
 
-    // Buses of the bare layout: those that own a P equation without MultiSlack.
-    std::vector<char> in_pvpq(n_bus, 0);
-    for (Eigen::Index i = 0; i < pv.size(); ++i) in_pvpq[pv[i]] = 1;
-    for (Eigen::Index i = 0; i < pq.size(); ++i) in_pvpq[pq[i]] = 1;
+    // The fixed phasors of the bare layout, which own no P equation without MultiSlack: the
+    // reference and every bus sharing the slack. A slack bus of weight 0 (its units held at a
+    // bound) is an ordinary one.
+    std::vector<char> in_pvpq(n_bus, 1);
+    for (int b = 0; b < n_bus; ++b)
+        if (b == ref || in.slack_weights[static_cast<size_t>(b)] != 0.) in_pvpq[b] = 0;
 
     // Surplus rows/cols = everything the bare layout would not have.
     std::vector<char> row_drop(old_dim, 0), col_drop(old_dim, 0);
@@ -652,7 +666,8 @@ LedgerData drop_multislack_augmentation(const LedgerData& in,
 
 int forced_reference_bus_solver(const ls2g::LSGrid& grid, int n_bus_solver)
 {
-    const int forced = grid.get_reference_slack_bus();   // grid bus id, -1 when none
+    // grid bus id, -1 when the reference is the grid's own choice
+    const int forced = grid.get_angle_ref_bus_by_user() ? grid.get_angle_ref_bus() : -1;
     if (forced < 0) return -1;
     const std::vector<int> me_to_solver = grid.id_me_to_ac_solver_numpy();
     int b = forced;
@@ -661,21 +676,60 @@ int forced_reference_bus_solver(const ls2g::LSGrid& grid, int n_bus_solver)
     return (b >= 0 && b < n_bus_solver) ? b : -1;
 }
 
-// the weight a unit flagged "can participate in the slack" takes in the pre-pass
-// (lightsim2grid's LSGrid::set_gen_can_participate_slack); 0 against a lightsim2grid
-// that predates the flag
-#ifdef LS2G_HAS_CAN_PARTICIPATE_SLACK
-#define GPUSIM2GRID_CAN_PARTICIPATE_WEIGHT(info) static_cast<double>((info).can_participate_slack_weight)
-#else
-#define GPUSIM2GRID_CAN_PARTICIPATE_WEIGHT(info) 0.
-#endif
-// ... and how far beyond its limit such a unit was in the reference solve
-// (LSGrid::set_gen_can_participate_slack_overshoot); 0 against a lightsim2grid that predates it
-#ifdef LS2G_HAS_CAN_PARTICIPATE_SLACK_OVERSHOOT
-#define GPUSIM2GRID_CAN_PARTICIPATE_OVERSHOOT(info) static_cast<double>((info).can_participate_slack_overshoot_mw)
-#else
-#define GPUSIM2GRID_CAN_PARTICIPATE_OVERSHOOT(info) 0.
-#endif
+std::vector<int> reference_rank_solver(const ls2g::LSGrid& grid, int n_bus_solver)
+{
+    // LSGrid::_angle_ref_rule as a rank: nominal voltage, branch ends, the generators'
+    // total max_p, then the lower grid id
+    const std::vector<int> me_to_solver = grid.id_me_to_ac_solver_numpy();
+    const auto vn_kv = grid.get_bus_vn_kv();
+    const int nb_me = static_cast<int>(vn_kv.size());
+    std::vector<int> ends(static_cast<size_t>(nb_me), 0);
+    grid.get_powerlines_as_data().nb_line_end(ends);
+    grid.get_trafos_as_data().nb_line_end(ends);
+    grid.get_dclines().nb_line_end(ends);
+    std::vector<double> max_p(static_cast<size_t>(nb_me), 0.);
+    const ls2g::GeneratorContainer& gens = grid.get_generators();
+    for (int g = 0; g < gens.nb(); ++g) {
+        if (!gens.get_status(g)) continue;
+        const int b = gens.get_bus(g).cast_int();
+        const double p = static_cast<double>(gens.get_max_p(g));
+        if (b >= 0 && b < nb_me && std::isfinite(p)) max_p[static_cast<size_t>(b)] += p;
+    }
+    std::vector<std::pair<int, int>> in_solver;   // (grid id, solver id)
+    for (int b = 0; b < nb_me; ++b) {
+        const int k = me_to_solver.empty() ? b
+            : (b < static_cast<int>(me_to_solver.size()) ? me_to_solver[static_cast<size_t>(b)] : -1);
+        if (k >= 0 && k < n_bus_solver) in_solver.emplace_back(b, k);
+    }
+    std::sort(in_solver.begin(), in_solver.end(), [&](const auto& x, const auto& y) {
+        const size_t a = static_cast<size_t>(x.first), b = static_cast<size_t>(y.first);
+        if (vn_kv(x.first) != vn_kv(y.first)) return vn_kv(x.first) > vn_kv(y.first);
+        if (ends[a] != ends[b]) return ends[a] > ends[b];
+        if (max_p[a] != max_p[b]) return max_p[a] > max_p[b];
+        return a < b;
+    });
+    std::vector<int> rank(static_cast<size_t>(std::max(n_bus_solver, 0)), n_bus_solver);
+    for (size_t k = 0; k < in_solver.size(); ++k) rank[static_cast<size_t>(in_solver[k].second)] = static_cast<int>(k);
+    return rank;
+}
+
+// lightsim2grid 1.4.0 lets loads and static generators join the slack too. The base solve
+// takes them (its weights are per bus); what works per unit here -- the rows' re-weighting,
+// the pre-pass, the active-power check, the DistributedSlack loop -- knows generators and
+// storage units only: refused rather than solved with their share left out.
+static void refuse_load_sgen_slack(const ls2g::LSGrid& grid, const char* who)
+{
+    const auto check = [&](const auto& container, const char* family, const char* setter) {
+        for (int k = 0; k < container.nb(); ++k) {
+            if (!container.get_status()[static_cast<size_t>(k)] || !(container.get_join_slack_weight(k) > 0.)) continue;
+            throw std::runtime_error(std::string(who) + ": " + family + " " + std::to_string(k) + " can join the slack, "
+                "which gpusim2grid does not support here (only generators and storage units; AcPfGPU and "
+                "InjectionSweepGPU without outer loops nor physical checks take it). Take it out with " + setter + ".");
+        }
+    };
+    check(grid.get_loads_as_data(), "load", "LSGrid.set_load_can_join_slack");
+    check(grid.get_static_generators(), "static generator", "LSGrid.set_sgen_can_join_slack");
+}
 
 SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& grid, int n_bus_solver,
                                                           const std::vector<int>& extra_gens,
@@ -693,11 +747,11 @@ SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& gr
         return (b >= 0 && b < n_bus_solver) ? b : -1;
     };
     std::vector<int>    kind, el_id, bus, in_slack;
-    std::vector<double> weight, min_p, max_p, target, overshoot;
+    std::vector<double> weight, min_p, max_p, target;
 
     // generators by id, then storage units by id (upstream's append_participants
-    // order): connected, flagged slack with a nonzero weight -- or flagged "can
-    // participate in the slack" (in the pre-pass only, in_slack 0) -- in the solved system
+    // order): connected, able to join the slack with a positive weight, in the solved
+    // system; one held at a bound (its slack_status) is in the pre-pass only, in_slack 0
     const ls2g::GeneratorContainer& gens = grid.get_generators();
     SlackRedistributionData d;
     d.n_gen = gens.nb();
@@ -709,9 +763,8 @@ SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& gr
         d.gen_bus_solver(g)  = b;
         d.gens_target_p_mw(g) = static_cast<eigen_real_type>(gi.target_p_mw);
         if (b < 0) continue;
-        const bool g_in_slack = gi.is_slack && std::abs(static_cast<double>(gi.slack_weight)) > 1e-12;
-        double g_w = g_in_slack ? static_cast<double>(gi.slack_weight)
-                                : GPUSIM2GRID_CAN_PARTICIPATE_WEIGHT(gi);
+        const bool g_in_slack = gens.is_slack(g);
+        double g_w = static_cast<double>(gens.get_join_slack_weight(g));
         if (!(g_w > 1e-12)) {
             if (!extra_gen.count(g)) continue;
             g_w = 0.;
@@ -720,7 +773,6 @@ SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& gr
         el_id.push_back(g);
         bus.push_back(b);
         in_slack.push_back(g_in_slack ? 1 : 0);
-        overshoot.push_back(g_in_slack ? 0. : GPUSIM2GRID_CAN_PARTICIPATE_OVERSHOOT(gi));
         weight.push_back(g_w);
         min_p.push_back(static_cast<double>(gi.min_p_mw));
         max_p.push_back(static_cast<double>(gi.max_p_mw));
@@ -732,9 +784,8 @@ SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& gr
         const ls2g::StorageInfo si(stos, s);
         const int b = si.connected ? to_solver(si.bus_id) : -1;
         if (b < 0) continue;
-        const bool s_in_slack = si.is_slack && std::abs(static_cast<double>(si.slack_weight)) > 1e-12;
-        double s_w = s_in_slack ? static_cast<double>(si.slack_weight)
-                                : GPUSIM2GRID_CAN_PARTICIPATE_WEIGHT(si);
+        const bool s_in_slack = stos.is_slack(s);
+        double s_w = static_cast<double>(stos.get_join_slack_weight(s));
         if (!(s_w > 1e-12)) {
             if (!extra_sto.count(s)) continue;
             s_w = 0.;
@@ -743,7 +794,6 @@ SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& gr
         el_id.push_back(s);
         bus.push_back(b);
         in_slack.push_back(s_in_slack ? 1 : 0);
-        overshoot.push_back(s_in_slack ? 0. : GPUSIM2GRID_CAN_PARTICIPATE_OVERSHOOT(si));
         weight.push_back(s_w);
         min_p.push_back(static_cast<double>(si.min_p_mw));
         max_p.push_back(static_cast<double>(si.max_p_mw));
@@ -764,7 +814,6 @@ SlackRedistributionData extract_slack_redistribution_data(const ls2g::LSGrid& gr
     d.max_p_mw    = rv(max_p);
     d.target_p_mw = rv(target);
     d.in_slack    = iv(in_slack);
-    d.overshoot_mw = rv(overshoot);
 
     // the shunts' active power at 1 pu per solver bus: not in the AC Sbus
     d.shunt_p_mw = RealVect::Zero(std::max(n_bus_solver, 0));
@@ -885,8 +934,7 @@ ElementTripData extract_element_trip_data(const ls2g::LSGrid& grid, int n_bus_so
         d.storage_p_mw[kk] = static_cast<double>(storages.get_target_p()(k));
         if (!storages.get_voltage_regulator_on(k)) d.storage_q_mvar[kk] = static_cast<double>(storages.get_target_q()(k));
         d.storage_on_group[kk] = (regulates && on_group(bus_me)) ? 1 : 0;
-        d.storage_checked[kk] = (regulates || std::abs(static_cast<double>(storages.get_slack_weight(k))) > 1e-12 ||
-                                 storages.get_can_participate_slack_weight(k) > 0.) ? 1 : 0;
+        d.storage_checked[kk] = (regulates || storages.get_join_slack_weight(k) > 0.) ? 1 : 0;
     }
 
     // static var compensators
@@ -962,7 +1010,8 @@ GenContingencyData extract_gen_contingency_data(const ls2g::LSGrid& grid, int n_
     for (int g = 0; g < n_gen; ++g) {
         const ls2g::GenInfo gi(gens, g);
         d.status[g]        = gi.connected ? 1 : 0;
-        d.slack_weight[g]  = static_cast<double>(gi.slack_weight);
+        // the raw weight is kept by a unit that takes no share: 0 for those
+        d.slack_weight[g]  = gens.is_slack(g) ? static_cast<double>(gens.get_slack_weight(g)) : 0.;
         d.vreg_on[g]       = gi.voltage_regulator_on ? 1 : 0;
         d.target_q_mvar[g] = static_cast<double>(gi.target_q_mvar);
         if (!gi.connected) continue;
@@ -977,8 +1026,7 @@ GenContingencyData extract_gen_contingency_data(const ls2g::LSGrid& grid, int n_
         d.local_vreg[g]   = gen_local_vreg(gens, g)  ? 1 : 0;
         d.remote_vreg[g]  = gen_remote_vreg(gens, g) ? 1 : 0;
         d.on_group_bus[g] = (bus_me >= 0 && group_buses.count(bus_me) > 0) ? 1 : 0;
-        d.slack_participant[g] =
-            (gi.is_slack && std::abs(static_cast<double>(gi.slack_weight)) > 1e-12) ? 1 : 0;
+        d.slack_participant[g] = gens.is_slack(g) ? 1 : 0;
     }
 
     // the storage units taking part in the distributed slack: a constant term of
@@ -1040,7 +1088,7 @@ LedgerData extract_ledger_data(const ls2g::LSGrid& grid, bool presolved_v, doubl
 {
     LedgerData ld;
     {
-        const std::set<int> free_vm = grid.get_free_vm_slack_solver_buses();
+        const std::set<int> free_vm = grid.get_pq_slack_solver_buses();
         ld.vc_free_vm_slack_buses.assign(free_vm.begin(), free_vm.end());
     }
 
@@ -1233,6 +1281,18 @@ LedgerData extract_ledger_data(const ls2g::LSGrid& grid, bool presolved_v, doubl
         // back to the full original numbering LSGrid.cpp's own check_solution()
         // comment already warns about this exact class of bug.
         ls2g::CplxVect mismatch = g.check_solution(grid.get_V(), false);
+        // it takes what a sharing generator or storage unit absorbs out of its bus' active
+        // mismatch, not what a load or a static generator does (lightsim2grid 1.4.0): same here
+        // -- the GPU then checks the whole residual, slack_absorbed included
+        const auto takes_a_share = [&](const auto& container) {
+            for (int k = 0; k < container.nb(); ++k) {
+                if (!container.get_status()[static_cast<size_t>(k)] || !container.is_slack(k)) continue;
+                const int b = container.get_bus(k).cast_int();
+                if (b >= 0 && b < mismatch.size()) mismatch(b) = {0., std::imag(mismatch(b))};
+            }
+        };
+        takes_a_share(g.get_loads_as_data());
+        takes_a_share(g.get_static_generators());
         ld.t_ground_truth_check_ms = ms_since(t0);
 
         // check_solution() scales its result by sn_mva_ into physical (MW/MVAr)
@@ -1322,7 +1382,7 @@ make_acpf_session_from_lsgrid(
 
     LedgerData ledger = extract_ledger_data(grid, init_from_n_powerflow, tol);
     if (!use_distributed_slack)
-        ledger = drop_multislack_augmentation(ledger, pv, pq);
+        ledger = drop_multislack_augmentation(ledger, Ybus);
 
     const auto [scaling, max_dVa, max_dVm] = resolve_scaling_policy(
         grid, scaling_max_voltage_change_override, max_dVa_override, max_dVm_override);
@@ -1399,6 +1459,7 @@ make_ca_session_from_lsgrid(
     double max_dVm_override,
     bool   use_distributed_slack)
 {
+    refuse_load_sgen_slack(grid, "ContingencyAnalysisGPU");
     // get_Ybus_solver() is non-const (returns a copy) — cast away constness;
     // we only read it.
     auto& g = const_cast<ls2g::LSGrid&>(grid);
@@ -1417,7 +1478,7 @@ make_ca_session_from_lsgrid(
 
     LedgerData ledger = extract_ledger_data(grid, init_from_n_powerflow, tol_base);
     if (!use_distributed_slack)
-        ledger = drop_multislack_augmentation(ledger, pv, pq);
+        ledger = drop_multislack_augmentation(ledger, Ybus);
     // handle_disconnected_grid: one structural zero per lone remote-regulating
     // generator so a contingency stranding its own bus can repurpose its
     // voltage row by value (lightsim2grid PR #192). Negligible cost, always on
@@ -1446,6 +1507,7 @@ make_ca_session_from_lsgrid(
     // A reference the caller forced on the grid is kept by the automatic
     // reference slack (lightsim2grid keeps it for the whole batch too).
     session->set_forced_reference_bus(forced_reference_bus_solver(grid, static_cast<int>(Ybus.rows())));
+    session->set_reference_rank(reference_rank_solver(grid, static_cast<int>(Ybus.rows())));
 
     if (compute_limit_violations) {
         session->set_compute_limit_violations(true);
@@ -1562,6 +1624,7 @@ GenPPlanData extract_gen_p_plan_from_lsgrid(const ls2g::LSGrid& grid, int n_bus_
                                             const std::vector<int>& row_weighted_gens,
                                             const std::vector<int>& row_weighted_stos)
 {
+    refuse_load_sgen_slack(grid, "the generator active-power check");
     // lightsim2grid's own selection, on the labelling the session solves in (with the units a
     // row gives a slack weight of its own: one entry per element, >= 0 for those)
     ls2g::gen_p_check::GenPPlan plan;
@@ -1808,7 +1871,7 @@ make_is_session_from_lsgrid(
 
     LedgerData ledger = extract_ledger_data(grid, init_from_n_powerflow, tol_base);
     if (!use_distributed_slack)
-        ledger = drop_multislack_augmentation(ledger, pv, pq);
+        ledger = drop_multislack_augmentation(ledger, Ybus);
     const auto [scaling, max_dVa, max_dVm] = resolve_scaling_policy(
         grid, scaling_max_voltage_change_override, max_dVa_override, max_dVm_override);
     auto session = std::make_shared<InjectionSweepSession>(
@@ -1847,6 +1910,7 @@ make_ss_session_from_lsgrid(
     double max_dVm_override,
     bool   use_distributed_slack)
 {
+    refuse_load_sgen_slack(grid, "ScenarioSweepGPU");
     auto& g = const_cast<ls2g::LSGrid&>(grid);
     Eigen::SparseMatrix<eigen_cplx_type> Ybus = g.get_Ybus_solver();
     if (Ybus.rows() == 0)
@@ -1863,7 +1927,7 @@ make_ss_session_from_lsgrid(
 
     LedgerData ledger = extract_ledger_data(grid, init_from_n_powerflow, tol_base);
     if (!use_distributed_slack)
-        ledger = drop_multislack_augmentation(ledger, pv, pq);
+        ledger = drop_multislack_augmentation(ledger, Ybus);
     // See make_ca_session_from_lsgrid. The switchable Vm buses of generator
     // contingencies are NOT reserved here: the session derives them from the
     // mask it is given later and extends a copy of this ledger itself.
@@ -1895,6 +1959,7 @@ make_ss_session_from_lsgrid(
     // A reference the caller forced on the grid is kept by the automatic
     // reference slack (lightsim2grid keeps it for the whole batch too).
     session->set_forced_reference_bus(forced_reference_bus_solver(grid, static_cast<int>(Ybus.rows())));
+    session->set_reference_rank(reference_rank_solver(grid, static_cast<int>(Ybus.rows())));
 
     if (compute_limit_violations) {
         session->set_compute_limit_violations(true);
@@ -1934,6 +1999,7 @@ OuterInputs extract_outer_inputs(const ls2g::LSGrid& grid, bool resume_from_n)
                                      "VoltageMonitoring, ReactiveLimits, PhaseControl, "
                                      "TransformerVoltageControl and ShuntVoltageControl are)");
     }
+    refuse_load_sgen_slack(grid, "outer_loops");
     OuterInputs in;
     auto& g = const_cast<ls2g::LSGrid&>(grid);
     in.Ybus = g.get_Ybus_solver();
@@ -2071,10 +2137,10 @@ OuterInputs extract_outer_inputs(const ls2g::LSGrid& grid, bool resume_from_n)
     }
     // the switchable buses: a Vm column and a Q row on a bus the labelling holds at
     // its set-point (PV or a slack), except the slack buses nothing pins locally --
-    // the reference included (VoltageControlPlan::free_vm_slack_buses): Base gives
+    // the reference included (VoltageControlPlan::pq_slack_buses): Base gives
     // those a live Q equation, not a reserved, pinned one
     {
-        const std::set<int> free_vm = grid.get_free_vm_slack_solver_buses();
+        const std::set<int> free_vm = grid.get_pq_slack_solver_buses();
         std::vector<int> sw_buses;
         auto consider = [&](int b) {
             if (b < 0 || b >= n_bus) return;

@@ -274,16 +274,23 @@ class Action:
         open_before: set[ElementRef] = {
             ref for ref, _, bus in _element_ends(grid) if ref in moved_branches and bus == DISCONNECTED
         }
-        # every placement first, then every opening: a change_bus after the opening of the
-        # other end of its branch would close that end again
-        for name, el, bus in self.bus_items():
-            if bus != DISCONNECTED:
-                getattr(grid, _CHANGE_BUS[name])(int(el), int(bus))
-        for name, el, bus in self.bus_items():
-            if bus == DISCONNECTED:
+        # one end opens alone (since lightsim2grid 1.3.2 ``deactivate_*_side*`` opens both ends
+        # while the grid synchronises them, its default); the grid's setting is put back
+        synch = bool(grid.get_synch_status_both_side())
+        grid.set_synch_status_both_side(False)
+        try:
+            # every placement first, then every opening: a change_bus after the opening of the
+            # other end of its branch would close that end again
+            for name, el, bus in self.bus_items():
+                if bus != DISCONNECTED:
+                    getattr(grid, _CHANGE_BUS[name])(int(el), int(bus))
+            for name, el, bus in self.bus_items():
+                if bus == DISCONNECTED:
+                    getattr(grid, _DEACTIVATE[name])(int(el))
+            for name, el in sorted(open_before):
                 getattr(grid, _DEACTIVATE[name])(int(el))
-        for name, el in sorted(open_before):
-            getattr(grid, _DEACTIVATE[name])(int(el))
+        finally:
+            grid.set_synch_status_both_side(synch)
         for el, ratio in self.trafo_ratio.items():
             grid.change_ratio_trafo(int(el), float(ratio))
         for el, deg in self.trafo_shift_deg.items():

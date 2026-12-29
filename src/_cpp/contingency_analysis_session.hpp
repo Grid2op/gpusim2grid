@@ -195,6 +195,7 @@ struct ContingencyAnalysisSession {
     RealVect _bus_array_with_spares(const RealVect& a, bool from_parent, double fill) const;
     bool auto_reference_slack_ = false;
     int  forced_ref_bus_       = -1;
+    std::vector<int> ref_rank_;        // see set_reference_rank
     int  grid_ref_bus_         = -1;
     int  ref_bus_              = -1;
     int  auto_ref_choice_      = -1;
@@ -642,13 +643,15 @@ struct ContingencyAnalysisSession {
 
     // Automatic reference slack (lightsim2grid PR #216's batch rule, see
     // ScenarioSweepSession's identical API): with handle_disconnected_grid and
-    // the distributed slack, the reference becomes the participant stranded by
-    // the fewest contingencies; a change moves it in the ledger and rebuilds
+    // the distributed slack, the reference becomes the bus the fewest
+    // contingencies strand; a change moves it in the ledger and rebuilds
     // the base state. forced_reference_bus (solver id, -1 none) is kept.
     void set_auto_reference_slack(bool v) { auto_reference_slack_ = v; auto_ref_valid_ = false; }
     bool get_auto_reference_slack() const { return auto_reference_slack_; }
     void set_forced_reference_bus(int b) { forced_ref_bus_ = b; auto_ref_valid_ = false; }
     int  get_forced_reference_bus() const { return forced_ref_bus_; }
+    // the grid's own rule among candidates, as a rank per solver bus (reference_rank_solver)
+    void set_reference_rank(std::vector<int> rank) { ref_rank_ = std::move(rank); auto_ref_valid_ = false; }
     int  reference_bus() const { return ref_bus_; }
     void set_slack_redistribution_data(const SlackRedistributionData& data);
     bool has_slack_redistribution_data() const { return has_slack_rd_; }

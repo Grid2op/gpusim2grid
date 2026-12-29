@@ -253,7 +253,7 @@ def _gen_move_unsupported(grid: LSGrid, el: int) -> str:
     name = f"gen_bus[{el}]"
     if gen.is_slack:
         return f"{name}: the slack generator cannot move"
-    if gen.can_participate_slack:
+    if gen.can_join_slack:
         return f"{name}: a generator taking part in the slack cannot move"
     if not gen.voltage_regulator_on:
         return ""
