@@ -146,6 +146,10 @@ int forced_reference_bus_solver(const ls2g::LSGrid& grid, int n_bus_solver);
 // (LSGrid::angle_ref_rule_among: the lowest among the candidates is its choice).
 std::vector<int> reference_rank_solver(const ls2g::LSGrid& grid, int n_bus_solver);
 
+// Throws when a load or a static generator can join the slack: what works per unit (`who`) only knows
+// the generators and storage units.
+void refuse_load_sgen_slack(const ls2g::LSGrid& grid, const char* who);
+
 // Build a single-system AcPfNrSession from a solved LSGrid, solving the same
 // augmented system lightsim2grid does (distributed slack / future extensions).
 //

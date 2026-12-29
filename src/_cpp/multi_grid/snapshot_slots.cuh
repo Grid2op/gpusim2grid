@@ -74,12 +74,13 @@ struct SnapshotSlots {
     std::vector<int>             h_snap_of_active;   // [n_active]
     std::vector<cudaComplexType> h_Ybus;             // [n_snap * nnz_Y]
     std::vector<cudaComplexType> h_Sbus;             // [n_snap * n_bus]
-    std::vector<cuda_real_type>  h_w;                // [n_snap * n_slack] (empty: no distributed slack)
+    std::vector<cuda_real_type>  h_w;                // [n_w * n_slack] (empty: no distributed slack)
+    std::vector<int>             h_w_of_active;      // [n_active] each row's weights in h_w
     std::vector<int>             h_pin_row, h_pin_diag;   // [n_pin], the union of the absent pairs
     std::vector<unsigned char>   h_pin;              // [n_snap * n_pin] 1: absent in that snapshot
 
     // ---- device ----
-    thrust::device_vector<int>             d_snap_of_active;
+    thrust::device_vector<int>             d_snap_of_active, d_w_of_active;
     thrust::device_vector<cudaComplexType> d_Ybus, d_Sbus;
     thrust::device_vector<cuda_real_type>  d_w, d_w_batch;
     thrust::device_vector<int>             d_pin_row, d_pin_diag;
@@ -98,7 +99,12 @@ struct SnapshotSlots {
         sz(h_snap_of_active.size(), n_active, "snap_of_active");
         sz(h_Ybus.size(), static_cast<long long>(n_snap) * nnz_Y, "Ybus");
         sz(h_Sbus.size(), static_cast<long long>(n_snap) * n_bus, "Sbus");
-        if (!h_w.empty()) sz(h_w.size(), static_cast<long long>(n_snap) * n_slack, "slack weights");
+        if (!h_w.empty()) {
+            sz(h_w_of_active.size(), n_active, "w_of_active");
+            for (int w : h_w_of_active)
+                if (w < 0 || static_cast<size_t>(w + 1) * static_cast<size_t>(n_slack) > h_w.size())
+                    throw std::out_of_range("[multi_grid] snapshot slots: slack weights out of range");
+        }
         sz(h_pin_row.size(), n_pin, "pin rows");
         sz(h_pin_diag.size(), n_pin, "pin diagonals");
         sz(h_pin.size(), static_cast<long long>(n_snap) * n_pin, "pin flags");
@@ -118,6 +124,7 @@ struct SnapshotSlots {
         upload_h2d(d_Sbus, h_Sbus.data(), h_Sbus.size(), cs);
         if (!h_w.empty()) {
             upload_h2d(d_w, h_w.data(), h_w.size(), cs);
+            upload_h2d(d_w_of_active, h_w_of_active.data(), h_w_of_active.size(), cs);
             d_w_batch.resize(static_cast<size_t>(batch_capacity) * n_slack);
         }
         if (n_pin > 0) {
@@ -154,7 +161,8 @@ struct SnapshotSlots {
                                     thrust::raw_pointer_cast(d_iota.data()), snap_of_active(), L, 1, cs);
         if (!h_w.empty())
             launch_gather_snapshot_rows(thrust::raw_pointer_cast(d_w_batch.data()),
-                                        thrust::raw_pointer_cast(d_w.data()), snap_of_active(), L, n_slack, cs);
+                                        thrust::raw_pointer_cast(d_w.data()),
+                                        thrust::raw_pointer_cast(d_w_of_active.data()), L, n_slack, cs);
         if (n_pin > 0)
             launch_gather_snapshot_rows(thrust::raw_pointer_cast(d_pin_batch.data()),
                                         thrust::raw_pointer_cast(d_pin.data()), snap_of_active(), L, n_pin, cs);

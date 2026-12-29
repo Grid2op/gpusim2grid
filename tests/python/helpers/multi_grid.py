@@ -218,10 +218,10 @@ def rotated(v: np.ndarray, ref: np.ndarray) -> np.ndarray:
 
 #: the distributed-slack series' variants: (load scale, the generator that does not take part in
 #: the slack -- None: all do, 4 is the reference's --, the margin of its capped units in MW, the
-#: slack generator in place of generator 4 -- None: generator 4, on bus 0 -- whose bus is the reference)
+#: generator whose bus is the angle reference -- None: the grid's own choice)
 DIST_VARIANTS: list[tuple[float, int | None, float, int | None]] = [
     (1.0, None, 0.3, None), (1.04, 2, 0.3, None), (0.97, 3, 0.5, None), (1.02, 4, 0.3, None),
-    (0.99, None, 0.3, 0),
+    (0.985, None, 0.3, 0),   # not 0.99: a row then stops within 2% of the tolerance, on either side
 ]
 
 
@@ -238,13 +238,10 @@ def ieee14_dist_series() -> list[Snapshot]:
 
     def solved(load_scale: float, out_of_slack: int | None, max_p: np.ndarray, ref_gen: int | None) -> LSGrid:
         grid = _case14_dist(load_scale=load_scale, max_p=max_p)
-        n_gen = len(grid.get_generators())
         if out_of_slack is not None:
-            part = [g != out_of_slack for g in range(n_gen)]
-            grid.set_gen_can_participate_slack(part, np.full(n_gen, 300.))
+            grid.set_gen_can_join_slack(out_of_slack, False)
         if ref_gen is not None:   # another slack generator (lightsim2grid's pick per snapshot)
-            grid.remove_gen_slackbus(4)
-            grid.add_gen_slackbus(ref_gen, 1.)
+            grid.set_angle_ref_bus(grid.get_generators()[ref_gen].bus_id)
         if grid.ac_pf(np.full(grid.total_bus(), 1.04 + 0j), MAX_IT, TOL_MVA).size == 0:
             raise RuntimeError("a snapshot of the distributed-slack series did not converge")
         return grid

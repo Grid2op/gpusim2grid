@@ -46,21 +46,22 @@ def _n1(grid: LSGrid) -> list[list[int]]:
     return [[b] for b in lines + trafos]
 
 
-def _own_analysis(grid: LSGrid, ctgs: list[list[int]]) -> tuple[Any, Any, Any]:
+def _own_analysis(grid: LSGrid, ctgs: list[list[int]], ir_n_steps: int = 0) -> tuple[Any, Any, Any]:
     from gpusim2grid import ContingencyAnalysisGPU
     ca = ContingencyAnalysisGPU(grid, nb_iter=NB_ITER, tol=TOL, scheduling="continuous",
-                                handle_disconnected_grid=True, reference_slack="grid", batch_size=BATCH)
+                                handle_disconnected_grid=True, reference_slack="grid", batch_size=BATCH,
+                                ir_n_steps=ir_n_steps)
     ca.add_contingencies_by_branch_id(ctgs)
     ca.compute()
     v = ca.V_results.to_numpy().reshape(len(ctgs), -1)
     return np.asarray(ca.get_row_status()), np.asarray(ca.get_row_iterations()), v
 
 
-def _multi(grids: list[LSGrid], ctgs: list[list[list[int]]]) -> tuple[GridUnion, Any]:
+def _multi(grids: list[LSGrid], ctgs: list[list[list[int]]], ir_n_steps: int = 0) -> tuple[GridUnion, Any]:
     union = GridUnion.build(grids)
     session = _gpusim2grid._multi_grid_session(  # pyright: ignore[reportPrivateUsage]
         grids, [m.tolist() for m in union.solver_to_union], [m.tolist() for m in union.branch_to_union],
-        union.n_bus, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL)
+        union.n_bus, batch_size=BATCH, nb_iter=NB_ITER, tol=TOL, ir_n_steps=ir_n_steps)
     session.set_rows(branch_rows(ctgs))
     session.run()
     return union, session
@@ -169,22 +170,20 @@ def test_grids_with_their_own_references(ieee14_day, case):
     """The second grid's angle reference elsewhere (the series' slack: gens 0 and 1, buses 0 and 6).
     moved: the second grid's reference forced on bus 6; the union needs one reference, the grids
     move to grid 0's (same solution, only which angle is pinned -- and which rows strand it: each
-    row is compared with its grid's own analysis on that reference). one_slack_each: one slack
-    generator per grid, not the same one (lightsim2grid's pick per snapshot): no common
-    participant, each grid solved with its slack bus a hard slack (exact with one participant), an
-    absent pair of the others; compared with its own analysis as it is. Rows up to a constant
-    angle."""
+    row is compared with its grid's own analysis on that reference). one_slack_each: one
+    generator sharing the slack per grid, not the same one: no participant is common to the grids,
+    each keeps its own on the shared reference. Rows up to a constant angle."""
     gens = ieee14_day[0].grid.get_generators()
     grids, own = [], []
     for k, snap in enumerate(ieee14_day[:3]):
         if case == "moved":
-            g = _resolved(snap.grid, (lambda g: g.set_reference_slack_bus(gens[1].bus_id)) if k == 1
+            g = _resolved(snap.grid, (lambda g: g.set_angle_ref_bus(gens[1].bus_id)) if k == 1
                           else (lambda g: None))
             grids.append(g)
-            own.append(_resolved(g, lambda g: g.set_reference_slack_bus(gens[0].bus_id)))
+            own.append(_resolved(g, lambda g: g.set_angle_ref_bus(gens[0].bus_id)))
         else:
-            g = _resolved(snap.grid, (lambda g: g.remove_gen_slackbus(0)) if k == 1
-                          else (lambda g: g.remove_gen_slackbus(1)))
+            g = _resolved(snap.grid, (lambda g: g.set_gen_can_join_slack(0, False)) if k == 1
+                          else (lambda g: g.set_gen_can_join_slack(1, False)))
             grids.append(g)
             own.append(g)
     ctgs = [_n1(g) for g in grids]
@@ -199,5 +198,36 @@ def test_grids_with_their_own_references(ieee14_day, case):
         assert_array_equal(status[rows], st_own, err_msg=f"grid {p}")
         v_p = rotated(v[rows][:, union.solver_to_union[p]], v_own)
         assert_array_equal(np.isnan(v_p), np.isnan(v_own), err_msg=f"grid {p}: masked buses")
+        assert_allclose(np.nan_to_num(v_p), np.nan_to_num(v_own), rtol=0, atol=parity_tol("state"),
+                        err_msg=f"grid {p}")
+
+
+def test_an_island_holding_every_sharing_unit(ieee14_day):
+    """The first grid's slack on B8-G alone, behind one transformer, the second's on the first
+    two generators: the contingency islanding B8-G leaves nobody to share in the first grid only.
+    Its reference takes the balance there; every row as its grid's own analysis. ir_n_steps=1:
+    with a reference sharing nothing, cuDSS's static pivots leave up to 2e-9 on a row, varying from
+    one run to the next (own LU: none)."""
+    def alone(g: LSGrid) -> None:
+        for gen in g.get_generators():
+            g.set_gen_can_join_slack(gen.id, gen.name == "B8-G")
+            if gen.name == "B8-G":
+                g.set_gen_slack_weight(gen.id, 1.)
+    grids = [_resolved(ieee14_day[0].grid, alone), ieee14_day[1].grid]
+    ctgs = [_n1(g) for g in grids]
+    union, session = _multi(grids, ctgs, ir_n_steps=1)
+    slack = next(g for g in grids[0].get_generators() if g.name == "B8-G").bus_id
+    s2me = np.asarray(grids[0].id_ac_solver_to_me(), dtype=int)
+    slack_u = int(union.solver_to_union[0][int(np.flatnonzero(s2me == slack)[0])])
+    snap = np.asarray(session.row_snapshot())
+    assert any(slack_u in m for r, m in enumerate(session.masked_buses()) if snap[r] == 0)
+    status = np.asarray(session.get_row_status())
+    v = np.asarray(session.get_V_results()).reshape(len(snap), union.n_bus)
+    for p, (grid, c) in enumerate(zip(grids, ctgs, strict=True)):
+        rows = np.flatnonzero(snap == p)
+        st_own, _, v_own = _own_analysis(grid, c, ir_n_steps=1)
+        assert (st_own == int(_gpusim2grid.RowStatus.Converged)).all()
+        assert_array_equal(status[rows], st_own, err_msg=f"grid {p}")
+        v_p = rotated(v[rows][:, union.solver_to_union[p]], v_own)
         assert_allclose(np.nan_to_num(v_p), np.nan_to_num(v_own), rtol=0, atol=parity_tol("state"),
                         err_msg=f"grid {p}")

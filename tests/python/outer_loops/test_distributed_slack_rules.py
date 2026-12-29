@@ -78,9 +78,9 @@ def _compare(grid: LSGrid, algo: str, extra_mw: FloatArray, backend: Any, init_f
 
     sw = ScenarioSweepGPU(grid, outer_loops=True, outer_loops_backend=backend, nb_iter=MAX_IT,
                           init_from_n_powerflow=init_from_n, redistribute_slack=lost_first,
-                          keep_outer_trace=True, ir_n_steps=1, tol=TOL_MVA / grid.get_sn_mva())
+                          keep_outer_trace=True, ir_n_steps=1, tol=TOL_MVA / grid.get_sn_mva(), batch_size=3)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
-    sw.compute(batch_size=3)
+    sw.compute()
     status, res = np.asarray(sw.get_row_status()), sw.get_outer_results()
     V = sw.V_results.to_numpy().reshape(n, -1)
     for i in range(n):

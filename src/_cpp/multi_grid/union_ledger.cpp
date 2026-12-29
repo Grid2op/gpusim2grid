@@ -341,18 +341,26 @@ UnionLedger merge_ledgers(const std::vector<LedgerData>& grids_in,
 
     // the buses some grid may share the slack from: listed when the grids' differ
     if (L.has_multislack()) {
-        auto participants = [n_union_bus](const LedgerData& G) {
-            if (!G.slack_participant_buses.empty()) return G.slack_participant_buses;
+        // a bus with an entry in the slack_absorbed column, whatever its weight (0: its units held
+        // at a bound, a reference sharing nothing), as AcPfNrState reads a grid's own ledger
+        auto participants = [&](std::size_t p) {
+            if (!U.grids[p].slack_participant_buses.empty()) return U.grids[p].slack_participant_buses;
+            const LedgerData& G = grids[p];
             std::vector<int> out;
-            for (int b = 0; b < n_union_bus; ++b)
-                if (G.slack_weights[b] != 0.0) out.push_back(b);
+            for (int b = 0; b < G.n_bus; ++b) {
+                const int r = G.p_row_of_bus[b];
+                if (r >= 0 && std::find(G.J_inner.begin() + G.J_outer[r], G.J_inner.begin() + G.J_outer[r + 1],
+                                        G.slack_col) != G.J_inner.begin() + G.J_outer[r + 1])
+                    out.push_back(solver_to_union[p][b]);
+            }
+            std::sort(out.begin(), out.end());
             return out;
         };
         std::set<int> all;
         bool same = true;
-        const std::vector<int> first = participants(U.grids[0]);
-        for (const LedgerData& G : U.grids) {
-            const std::vector<int> pg = participants(G);
+        const std::vector<int> first = participants(0);
+        for (std::size_t p = 0; p < P; ++p) {
+            const std::vector<int> pg = participants(p);
             same = same && pg == first;
             all.insert(pg.begin(), pg.end());
         }

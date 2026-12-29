@@ -713,7 +713,7 @@ std::vector<int> reference_rank_solver(const ls2g::LSGrid& grid, int n_bus_solve
 // takes them (its weights are per bus); what works per unit here -- the rows' re-weighting,
 // the pre-pass, the active-power check, the DistributedSlack loop -- knows generators and
 // storage units only: refused rather than solved with their share left out.
-static void refuse_load_sgen_slack(const ls2g::LSGrid& grid, const char* who)
+void refuse_load_sgen_slack(const ls2g::LSGrid& grid, const char* who)
 {
     const auto check = [&](const auto& container, const char* family, const char* setter) {
         for (int k = 0; k < container.nb(); ++k) {

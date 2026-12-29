@@ -23,6 +23,8 @@
 
 #include "../acpf_nr_state.cuh"       // AcPfNrState
 #include "../acpf_nr_state.cuh"
+#include "../gen_contingency_rows.hpp"   // island_takes_every_share
+#include "../ledger_extend.hpp"          // ledger_reference_bus
 #include "../mask_config_builder.cuh"  // build_mask_config
 #include "multi_grid_outer_hook.hpp"
 #include "../contingency/stream_feed.cuh"   // StreamFeed, stream_groups
@@ -376,6 +378,24 @@ BatchTimings MultiGridContingencySession::run()
         sn.n_slack = b0.n_slack;
         sn.h_w.resize(snap_slack_w_.size());
         for (size_t k = 0; k < snap_slack_w_.size(); ++k) sn.h_w[k] = static_cast<cuda_real_type>(snap_slack_w_[k]);
+        // each row its grid's weights; one whose island holds every bus sharing them, the grids' common
+        // reference alone (one more row of the table; the outer loops' models write their own weights)
+        const size_t n_slack = static_cast<size_t>(b0.n_slack);
+        const auto ref = std::find(b0.h_slack_bus.begin(), b0.h_slack_bus.end(), ledger_reference_bus(in_.U.ledger));
+        const int alone = static_cast<int>(P);
+        if (ref != b0.h_slack_bus.end()) {
+            sn.h_w.resize((P + 1) * n_slack, static_cast<cuda_real_type>(0.));
+            sn.h_w[P * n_slack + static_cast<size_t>(ref - b0.h_slack_bus.begin())] = static_cast<cuda_real_type>(1.);
+        }
+        sn.h_w_of_active = sn.h_snap_of_active;
+        if (ref != b0.h_slack_bus.end() && !outer_)
+            for (size_t a = 0; a < sn.h_w_of_active.size(); ++a) {
+                int& w = sn.h_w_of_active[a];
+                if (gen_contingency::island_takes_every_share(
+                        rows_[static_cast<size_t>(source.active_to_orig_[a])].masked_buses, b0.h_slack_bus,
+                        sn.h_w.data() + static_cast<size_t>(w) * n_slack))
+                    w = alone;
+            }
     }
     sn.n_pin = static_cast<int>(pin_row_.size());
     sn.h_pin_row = pin_row_;

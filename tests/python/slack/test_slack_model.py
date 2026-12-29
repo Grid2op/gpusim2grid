@@ -76,9 +76,9 @@ def test_any_bus_is_the_reference(reference, choice, solver_atol):
     grid = _case14(reference)
     V_ls, conv, ref_ls = _ls_n1(grid)
     ca = ContingencyAnalysisGPU(grid, handle_disconnected_grid=True, reference_slack=choice,
-                                nb_iter=12, tol_base=TOL)
+                                nb_iter=12, tol_base=TOL, batch_size=8)
     ca.add_contingencies_by_branch_id([[c] for c in range(len(conv))])
-    ca.compute(batch_size=8)
+    ca.compute()
     s2me = np.asarray(grid.id_ac_solver_to_me(), dtype=int)
     assert int(s2me[ca.reference_bus]) == ref_ls
     V = ca.V_results.to_numpy().reshape(len(conv), -1)
@@ -98,9 +98,9 @@ def test_single_slack_mode_with_a_reference_sharing_nothing(sharing, solver_atol
     pf = AcPfGPU(grid, max_iter=20, tol=1e-9, use_distributed_slack=False)
     np.testing.assert_allclose(pf.solve(), grid.get_V_solver(), rtol=0., atol=10 * solver_atol)
 
-    ca = ContingencyAnalysisGPU(grid, use_distributed_slack=False, nb_iter=12, tol_base=1e-9)
+    ca = ContingencyAnalysisGPU(grid, use_distributed_slack=False, nb_iter=12, tol_base=1e-9, batch_size=1)
     ca.add_contingencies_by_branch_id([[0]])
-    ca.compute(batch_size=1)
+    ca.compute()
     V = ca.V_results.to_numpy().reshape(-1)
     out = grid.copy()
     out.deactivate_powerline(0)
@@ -159,10 +159,10 @@ def test_row_losing_every_unit_that_shares(reference, solver_atol):
     ls.set_contingency_gens(off)
     ls.compute(np.asarray(grid.get_V(), dtype=complex), MAX_IT, TOL)
     assert all(ls.converged_mask())
-    sw = ScenarioSweepGPU(grid, nb_iter=12, tol_base=TOL)
+    sw = ScenarioSweepGPU(grid, nb_iter=12, tol_base=TOL, batch_size=n)
     sw.set_injections_from_elements(load_p, load_q, gen_p)
     sw.set_contingency_gens(off)
-    sw.compute(batch_size=n)
+    sw.compute()
     V = sw.V_results.to_numpy().reshape(n, -1)
     V_ls = np.asarray(ls.get_voltages())[:, np.asarray(grid.id_ac_solver_to_me(), dtype=int)]
     np.testing.assert_allclose(_rotated(V), _rotated(V_ls), rtol=0., atol=10 * solver_atol)
@@ -181,7 +181,7 @@ def test_row_islanding_the_units_that_share(sharing, workload, scheduling, solve
     assert conv.all()
     trips = [[c] for c in range(n)]
     kw: dict[str, Any] = dict(handle_disconnected_grid=True, reference_slack="grid", nb_iter=12, tol_base=TOL,
-                              tol=TOL, scheduling=scheduling)
+                              tol=TOL, scheduling=scheduling, batch_size=8)
     if workload == "contingency":
         batch: Any = ContingencyAnalysisGPU(grid, **kw)
         batch.add_contingencies_by_branch_id(trips)
@@ -191,7 +191,7 @@ def test_row_islanding_the_units_that_share(sharing, workload, scheduling, solve
                                            np.tile([ld.target_q_mvar for ld in grid.get_loads()], (n, 1)),
                                            np.tile([g.target_p_mw for g in grid.get_generators()], (n, 1)))
         batch.set_topology(trips)
-    batch.compute(batch_size=8)
+    batch.compute()
     V = batch.V_results.to_numpy().reshape(n, -1)
     slack_bus = int(np.asarray(grid.id_me_to_ac_solver())[grid.get_generators()[3].bus_id])
     assert np.isnan(V[:, slack_bus]).sum() == 1
