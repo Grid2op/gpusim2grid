@@ -168,6 +168,38 @@ def test_row_losing_every_unit_that_shares(reference, solver_atol):
     np.testing.assert_allclose(_rotated(V), _rotated(V_ls), rtol=0., atol=10 * solver_atol)
 
 
+@pytest.mark.parametrize("scheduling", ["chunked", "continuous"])
+@pytest.mark.parametrize("workload", ["contingency", "sweep"])
+@pytest.mark.parametrize("sharing", [(3,), (0, 3)])
+def test_row_islanding_the_units_that_share(sharing, workload, scheduling, solver_atol):
+    """generator 3 stands alone behind one transformer: the row islanding it converges even when
+    it was the only one sharing, the reference taking the whole balance, as in lightsim2grid"""
+    from gpusim2grid import ContingencyAnalysisGPU, RowStatus, ScenarioSweepGPU
+    grid = _case14(0, sharing)
+    V_ls, conv, _ = _ls_n1(grid)
+    n = len(conv)
+    assert conv.all()
+    trips = [[c] for c in range(n)]
+    kw: dict[str, Any] = dict(handle_disconnected_grid=True, reference_slack="grid", nb_iter=12, tol_base=TOL,
+                              tol=TOL, scheduling=scheduling)
+    if workload == "contingency":
+        batch: Any = ContingencyAnalysisGPU(grid, **kw)
+        batch.add_contingencies_by_branch_id(trips)
+    else:
+        batch = ScenarioSweepGPU(grid, **kw)
+        batch.set_injections_from_elements(np.tile([ld.target_p_mw for ld in grid.get_loads()], (n, 1)),
+                                           np.tile([ld.target_q_mvar for ld in grid.get_loads()], (n, 1)),
+                                           np.tile([g.target_p_mw for g in grid.get_generators()], (n, 1)))
+        batch.set_topology(trips)
+    batch.compute(batch_size=8)
+    V = batch.V_results.to_numpy().reshape(n, -1)
+    slack_bus = int(np.asarray(grid.id_me_to_ac_solver())[grid.get_generators()[3].bus_id])
+    assert np.isnan(V[:, slack_bus]).sum() == 1
+    assert (np.asarray(batch.get_row_status()) == int(RowStatus.CONVERGED)).all()
+    live = np.isfinite(V)
+    np.testing.assert_allclose(V[live], V_ls[live], rtol=0., atol=10 * solver_atol)
+
+
 def test_a_load_sharing_the_slack(solver_atol):
     """the base solve takes a load that joins (its weights are per bus); the batches that work
     per unit refuse it by name instead of leaving its share out"""

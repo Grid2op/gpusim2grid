@@ -362,6 +362,39 @@ std::vector<cuda_real_type> row_slack_weights(const GenContingencyData& gd,
     return out;
 }
 
+// Whether a row's island (`masked`, bus ids) holds every bus its weights `w` (one per slack_bus) share on.
+inline bool island_takes_every_share(const std::vector<int>& masked, const std::vector<int>& slack_bus,
+                                     const cuda_real_type* w)
+{
+    if (masked.empty()) return false;
+    for (std::size_t k = 0; k < slack_bus.size(); ++k)
+        if (w[k] != static_cast<cuda_real_type>(0.) &&
+            std::find(masked.begin(), masked.end(), slack_bus[k]) == masked.end()) return false;
+    return true;
+}
+
+// A row whose island (handle_disconnected_grid) holds every unit sharing the slack: its reference takes the
+// whole balance, as in lightsim2grid. The reference need not share, so such a row is solved; with its own
+// weights no equation of the live grid would hold slack_absorbed. `masked_of_row(r)`: the row's masked
+// buses. w_rows ([n_rows x n_slack], empty: base_w on every row) is filled only when a row needs it.
+template <class MaskedOfRow>
+void balance_islanded_slack(std::vector<cuda_real_type>& w_rows, int n_rows, const std::vector<int>& slack_bus,
+                            const std::vector<cuda_real_type>& base_w, int ref_bus, MaskedOfRow masked_of_row)
+{
+    const std::size_t n_slack = slack_bus.size();
+    const auto ref = std::find(slack_bus.begin(), slack_bus.end(), ref_bus);
+    if (n_slack == 0 || ref == slack_bus.end()) return;
+    for (int r = 0; r < n_rows; ++r) {
+        const std::size_t at = static_cast<std::size_t>(r) * n_slack;
+        if (!island_takes_every_share(masked_of_row(r), slack_bus, w_rows.empty() ? base_w.data() : w_rows.data() + at))
+            continue;
+        if (w_rows.empty())
+            for (int k = 0; k < n_rows; ++k) w_rows.insert(w_rows.end(), base_w.begin(), base_w.end());
+        std::fill_n(w_rows.begin() + static_cast<std::ptrdiff_t>(at), n_slack, static_cast<cuda_real_type>(0.));
+        w_rows[at + static_cast<std::size_t>(ref - slack_bus.begin())] = static_cast<cuda_real_type>(1.);
+    }
+}
+
 }  // namespace gen_contingency
 
 #endif  // GEN_CONTINGENCY_ROWS_HPP
