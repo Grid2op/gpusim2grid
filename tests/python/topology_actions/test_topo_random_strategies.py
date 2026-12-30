@@ -181,14 +181,15 @@ def _to_action(changes: State) -> Action:
 
 
 @pytest.mark.parametrize("settings", ca_settings())
-@pytest.mark.parametrize("seed", range(4))
-def test_random_strategies(settings: dict[str, Any], seed: int, solver_atol: float):
+@pytest.mark.parametrize("warm", [False, True], ids=["from_base_case", "from_contingency"])
+@pytest.mark.parametrize("seed", range(6))
+def test_random_strategies(settings: dict[str, Any], seed: int, warm: bool, solver_atol: float):
     """Every row that converged is a solution of its own network: lightsim2grid, on the grid put in the
     row's final state end by end and started from the row's voltages, stays there. One that did not
-    converge is one lightsim2grid does not solve from the same start either (the grid's voltages, a new
-    busbar at its substation's), or only down to a collapsed bus. ``Action.apply_to`` gives the same
-    final state. (A solution, not the one a flat start gives: some of these networks have several. The
-    rows leaving islands are left out, one-off solves have none.)"""
+    converge is one lightsim2grid does not solve from the same start either (the grid's voltages, or its
+    contingency's with the warm start; a new busbar at its substation's), or only down to a collapsed
+    bus. ``Action.apply_to`` gives the same final state. (A solution, not the one a flat start gives:
+    some of these networks have several. The rows leaving islands are left out, one-off solves have none.)"""
     rng = np.random.default_rng(seed)
     grid = case14()
     n_lines, n_sub = len(grid.get_lines()), grid.get_n_sub()
@@ -212,17 +213,21 @@ def test_random_strategies(settings: dict[str, Any], seed: int, solver_atol: flo
     changes = [_random_action(rng, base, subs, n_sub) for _ in range(60)]
     open_branch = next(_branch_of(e, n_lines) for e in base if base[e] < 0)
     ctgs = [[], [open_branch], *([int(b)] for b in rng.integers(n_branch, size=3))]
-    ca = make_ca(grid, settings, batch_size=32, handle_disconnected_grid=True, strategy_warm_start=False)
+    ca = make_ca(grid, settings, batch_size=32, handle_disconnected_grid=True, strategy_warm_start=warm,
+                 **({"scheduling": "continuous"} if warm and not settings else {}))
     ca.add_contingencies_by_branch_id(ctgs)
     ca.set_actions([_to_action(c) for c in changes])
     strategies = [(c, [a]) for c in range(len(ctgs)) for a in range(len(changes))]
     ca.add_strategies(strategies)
     ca.compute()
     assert not any(ca.get_batch_unsupported_reasons())
-    V = batch_V_global(ca, len(ctgs) + len(strategies), grid.total_bus())[len(ctgs):]
-    status = np.asarray(ca.get_row_status())[len(ctgs):]
+    V = batch_V_global(ca, len(ctgs) + len(strategies), grid.total_bus())
+    status = np.asarray(ca.get_row_status())
+    V_ctg, ctg_status, V, status = V[:len(ctgs)], status[:len(ctgs)], V[len(ctgs):], status[len(ctgs):]
 
     V_grid = np.asarray(grid.get_V(), dtype=complex)[:n_sub]
+    starts = [np.where(np.isfinite(V_ctg[c, :n_sub]), V_ctg[c, :n_sub], V_grid)
+              if warm and ctg_status[c] == 0 else V_grid for c in range(len(ctgs))]
     checked = collapsed = lost = 0
     for r, (c, (a,)) in enumerate(strategies):
         final = {**base, **changes[a]}
@@ -240,7 +245,7 @@ def test_random_strategies(settings: dict[str, Any], seed: int, solver_atol: flo
             assert all(now[e] == b for e, b in final.items()), changes[a]
         ref.tell_solver_need_reset()
         if status[r] != 0:
-            V_ref = ref.ac_pf(np.concatenate([V_grid, V_grid]), MAX_IT, TOL)
+            V_ref = ref.ac_pf(np.concatenate([starts[c], starts[c]]), MAX_IT, TOL)
             lost += V_ref.size > 0 and np.abs(V_ref[used]).min() > COLLAPSED
             continue
         if np.abs(V[r, used]).min() < COLLAPSED:

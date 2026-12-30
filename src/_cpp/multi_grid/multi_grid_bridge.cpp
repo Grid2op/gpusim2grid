@@ -291,6 +291,7 @@ std::shared_ptr<MultiGridContingencySession> make_multi_grid_session(
             g.Ybus = in.own_ybus[p];
             g.union_pattern = true;
             const std::vector<int>& par = spares[p].parents;
+            g.spare_parents = par;
             const int m = static_cast<int>(par.size());
             for (RealVect* v : {&g.bus_vn_kv, &g.bus_vmin_kv, &g.bus_vmax_kv}) {
                 v->conservativeResize(n + m);

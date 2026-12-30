@@ -15,6 +15,12 @@ Change Log
 - [FIXED] ``Action.apply_to`` left a disconnected element disconnected: ``change_bus*`` alone does not reconnect it.
 - [FIXED] Two actions of a strategy asking for different things on one element are refused also when one asks for its
   current bus or value; that one was silently dropped.
+- [FIXED] A branch the grid holds open at one end reported a NaN current, and no violation, when the bus of its open end
+  was islanded (``handle_disconnected_grid``): an open end is bus -1, no longer the bus it was on.
+- [FIXED] A strategy's new busbar starts from its substation's voltage after the contingency (``strategy_warm_start``),
+  not from the base case's, from which some rows did not converge.
+- [FIXED] ``MultiGridContingencyAnalysisGPU``: with bus moves on grids numbering their buses differently, a row could
+  mask a live bus (NaN) instead of the new busbar it does not use.
 - [ADDED] ``ACTIVE_POWER_UNBALANCED``, ``LOAD`` and ``SGEN`` violation codes (lightsim2grid 1.4.0; no check reports them).
 - [ADDED] A load or static generator sharing the slack: taken by ``AcPfGPU`` and ``InjectionSweepGPU``, refused with an
   error by the contingency analysis, the scenario sweep, the outer loops and the active-power check.

@@ -1601,6 +1601,12 @@ std::unique_ptr<RowFeed> ContingencyAnalysisSession::_make_stream_feed()
     f->status = &solver_->row_status_;
     f->d_V_results = thrust::raw_pointer_cast(solver_->d_V_results.data());
     f->fallback.assign(n_rows, thrust::raw_pointer_cast(base_state_->d_V_base.data()));
+    if (stream_warm_ && !spare_parents_.empty()) {
+        std::vector<int> parent(static_cast<size_t>(base_state_->n_bus), -1);
+        std::copy(spare_parents_.begin(), spare_parents_.end(), parent.end() - static_cast<std::ptrdiff_t>(spare_parents_.size()));
+        f->d_spare_parent = parent;
+        f->spare_parent.assign(n_rows, thrust::raw_pointer_cast(f->d_spare_parent.data()));
+    }
     f->d_V_groups = stream_warm_ ? thrust::raw_pointer_cast(dev_->d_V_groups.data()) : nullptr;
     f->start(n_rows, stream_released_, static_cast<cudaStream_t>(solver_->cs));
     return f;

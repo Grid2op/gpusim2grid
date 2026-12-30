@@ -252,6 +252,8 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
         // whatever handle_disconnected_grid, with its islands (as ContingencyBatch)
         if (!c.disconnected && !c.empty_effective.empty()) {
             std::vector<int> merged;
+            for (int& b : c.empty_effective) b = to_union(g.solver_to_union, b, "empty bus");
+            std::sort(c.empty_effective.begin(), c.empty_effective.end());
             std::sort(c.masked_buses.begin(), c.masked_buses.end());
             std::set_union(c.masked_buses.begin(), c.masked_buses.end(), c.empty_effective.begin(),
                            c.empty_effective.end(), std::back_inserter(merged));

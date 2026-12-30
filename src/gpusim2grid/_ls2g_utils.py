@@ -224,6 +224,12 @@ def extract_branch_data(grid: LSGrid) -> tuple[BranchDataArgs, int, int]:
         (lines.get_bus_id_side_1(), trafos.get_bus_id_side_1())))
     branch_to = _relabel_to_solver(me_to_solver, np.concatenate(
         (lines.get_bus_id_side_2(), trafos.get_bus_id_side_2())))
+    # an open end is -1: lightsim2grid keeps the bus it was on, whose voltage has nothing to do
+    # with the branch any more (NaN on a row that masks that bus)
+    on = np.array([(el.connected1, el.connected2) for c in (lines, trafos) for el in c],
+                  dtype=bool).reshape(-1, 2)
+    branch_from[~on[:, 0]] = -1
+    branch_to[~on[:, 1]] = -1
     yff_eff = np.concatenate(
         (lines.get_yac_eff_11().copy(), trafos.get_yac_eff_11().copy()))
     yft_eff = np.concatenate(

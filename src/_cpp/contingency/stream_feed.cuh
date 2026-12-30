@@ -12,7 +12,8 @@
 // holds (0 TRUE, 1 ANY_VIOLATION), each strategy then starting (warm) from its contingency's
 // converged voltages. The strategies' V group of a contingency is its converged V where finite,
 // its fallback (the N state of its grid) elsewhere (a bus the contingency masked) and when it did
-// not converge.
+// not converge. A spare bus (a new busbar a strategy may use), masked on every contingency row,
+// takes its parent's converged V instead: the N state may be tens of degrees away from it.
 // =============================================================================
 
 #include <cstddef>
@@ -22,19 +23,28 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include <thrust/device_vector.h>
 
 #include "batch_pf_driver.cuh"   // RowFeed, RowStatus
 #include "../cu_complex_utils.h"
 
-// dst[b] = src[b] where finite, fallback[b] elsewhere
+__device__ __forceinline__ bool stream_v_finite(cudaComplexType v)
+{
+    return isfinite(CudaFunHelper::my_cuCreal(v)) && isfinite(CudaFunHelper::my_cuCimag(v));
+}
+
+// dst[b] = src[b] where finite, else src[parent[b]] for a spare bus (parent[b] >= 0; parent null:
+// none) whose parent is finite, else fallback[b]
 __global__ inline void stream_group_merge_kernel(cudaComplexType* __restrict__ dst,
                                                  const cudaComplexType* __restrict__ src,
-                                                 const cudaComplexType* __restrict__ fallback, int n)
+                                                 const cudaComplexType* __restrict__ fallback,
+                                                 const int* __restrict__ parent, int n)
 {
     const int b = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (b >= n) return;
-    const cudaComplexType w = src[b];
-    dst[b] = isfinite(CudaFunHelper::my_cuCreal(w)) && isfinite(CudaFunHelper::my_cuCimag(w)) ? w : fallback[b];
+    cudaComplexType w = src[b];
+    if (!stream_v_finite(w) && parent != nullptr && parent[b] >= 0) w = src[parent[b]];
+    dst[b] = stream_v_finite(w) ? w : fallback[b];
 }
 
 struct StreamFeed final : RowFeed {
@@ -43,6 +53,10 @@ struct StreamFeed final : RowFeed {
     std::vector<std::vector<int>> children;          // per original contingency row: its active strategy rows
     std::vector<int> group;                          // per original contingency row: its V group (-1: none)
     std::vector<const cudaComplexType*> fallback;    // per original row: its N state (warm only)
+    // per bus, the bus a spare one starts from (-1: not a spare bus), one array of n_bus per grid,
+    // and per original row its grid's array (empty / null: no spare bus)
+    thrust::device_vector<int> d_spare_parent;
+    std::vector<const int*>    spare_parent;
     std::deque<int>  ready;
     long long        pending = 0;
     int              condition = 0;
@@ -76,7 +90,8 @@ struct StreamFeed final : RowFeed {
                 const cudaComplexType* fb = fallback[static_cast<size_t>(o)];
                 if (converged) {
                     stream_group_merge_kernel<<<(n_bus + 255) / 256, 256, 0, cs>>>(
-                        dst, d_V_results + static_cast<size_t>(o) * n_bus, fb, n_bus);
+                        dst, d_V_results + static_cast<size_t>(o) * n_bus, fb,
+                        spare_parent.empty() ? nullptr : spare_parent[static_cast<size_t>(o)], n_bus);
                 } else {
                     cudaMemcpyAsync(dst, fb, sizeof(cudaComplexType) * static_cast<size_t>(n_bus),
                                     cudaMemcpyDeviceToDevice, cs);

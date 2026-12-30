@@ -528,6 +528,21 @@ BatchTimings MultiGridContingencySession::_solve()
         feed->fallback.resize(n_rows);
         for (size_t r = 0; r < n_rows; ++r)
             feed->fallback[r] = groups + static_cast<size_t>(snap_of_row_[r]) * static_cast<size_t>(n_union_bus_);
+        if (stream_warm_) {
+            const size_t n_union = static_cast<size_t>(n_union_bus_);
+            std::vector<int> parent(P * n_union, -1);
+            for (size_t p = 0; p < P; ++p) {
+                const SnapshotGraph& g = graphs_[p];
+                for (size_t k = 0; k < g.spare_parents.size(); ++k)
+                    parent[p * n_union + static_cast<size_t>(g.solver_to_union[static_cast<size_t>(g.n_graph) + k])] =
+                        g.solver_to_union[static_cast<size_t>(g.spare_parents[k])];
+            }
+            feed->d_spare_parent = parent;
+            feed->spare_parent.resize(n_rows);
+            for (size_t r = 0; r < n_rows; ++r)
+                feed->spare_parent[r] = thrust::raw_pointer_cast(feed->d_spare_parent.data())
+                                        + static_cast<size_t>(snap_of_row_[r]) * n_union;
+        }
         feed->d_V_groups = stream_warm_ ? groups + P * static_cast<size_t>(n_union_bus_) : nullptr;
         feed->start(n_rows, stream_released_, static_cast<cudaStream_t>(solver_->cs));
         solver_->row_feed_ = feed.get();

@@ -451,8 +451,8 @@ def plan_union(
 def _live_ends(
     current: dict[ElementRef, int], n_lines: int, branch_from: IntArray, branch_to: IntArray
 ) -> tuple[IntArray, IntArray]:
-    """The (from, to) solver buses of every branch, -1 at an open end: lightsim2grid's containers keep
-    the bus an open end was on (``get_bus_id_side_*``), so the arrays alone do not say it is open."""
+    """The (from, to) solver buses of every branch, -1 at an open end, also when the
+    arrays still name the bus it was on (a caller's own ``set_branch_data``)."""
     ends: list[IntArray] = []
     for side, buses in (("1", branch_from), ("2", branch_to)):
         out: IntArray = np.array(buses, dtype=np.int64)
