@@ -9,8 +9,11 @@ trips the union of what the contingency and the actions disconnect (an element t
 tripped once), so it is solved as one more contingency row of the session. What a row needs and
 the batch cannot do yet is reported per row (``""`` = runs), never raised for the batch:
 
-- an action putting back an element its contingency trips (a faulted element stays out);
-- bus moves (step B.2: union pattern) and transformer values (step B.1), until they land.
+- a load, a generator, a static generator, a shunt or a storage unit the grid holds disconnected
+  put back on a bus (a branch open at one end or both can be closed);
+- the moves of ``_MOVE_UNSUPPORTED`` / ``_gen_move_unsupported``.
+
+An element its contingency trips stays out whatever the actions do with it.
 
 ``RowMap`` maps the rows the session solved back to the rows the caller sees (contingencies,
 then strategies), the others NaN."""
@@ -27,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import numpy as np
 
-from ..actions import DISCONNECTED, Action, ElementRef, current_buses
+from ..actions import DISCONNECTED, OTHER_END, Action, ElementRef, current_buses
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LineInfo, LSGrid, TrafoContainer, TrafoInfo
@@ -117,7 +120,7 @@ class CompiledAction:
     placed: frozenset[ElementRef]
     branch_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
     base_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
-    #: element ends it moves to another bus: {end: global bus} (step B.2)
+    #: element ends it moves to another bus, and the open branch ends it closes: {end: global bus}
     moves: dict[ElementRef, int] = dataclasses.field(default_factory=dict[ElementRef, int])
     #: the injection (pu, generator convention) of every load / static generator it moves
     injection: dict[ElementRef, complex] = dataclasses.field(default_factory=dict[ElementRef, complex])
@@ -166,11 +169,12 @@ def compile_action(
     n_lines: int,
     current: dict[ElementRef, int] | None = None,
     scratch: TrafoScratch | None = None,
+    outer_loops: bool = False,
 ) -> CompiledAction:
     """``action`` against ``grid`` (its current buses and transformer values). ``current``: the
     grid's ``current_buses``, read once for many actions (it walks every element end);
     ``scratch``: a ``TrafoScratch`` of ``grid`` shared by many actions (else a copy per action
-    that changes a transformer value)."""
+    that changes a transformer value); ``outer_loops``: whether the rows run the outer loops."""
     if current is None:
         current = current_buses(grid)
     trips = _empty()
@@ -194,7 +198,11 @@ def compile_action(
             if bus == now:
                 continue
             if now == DISCONNECTED:
-                why = why or f"{name}[{el}] is disconnected now: reconnecting an element is not supported yet"
+                no = _close_unsupported(grid, name, el, int(bus), current, outer_loops)
+                if no:
+                    why = why or f"{name}[{el}] is disconnected now: {no}"
+                else:
+                    moves[(name, el)] = int(bus)
             elif name in _MOVE_UNSUPPORTED:
                 why = why or f"{name}[{el}]: {_MOVE_UNSUPPORTED[name]}"
             else:
@@ -242,6 +250,37 @@ def compile_action(
 _MOVE_UNSUPPORTED: dict[str, str] = {
     "storage_bus": "storage unit moves are not supported yet",
 }
+
+
+def _close_unsupported(
+    grid: LSGrid, name: str, el: int, bus: int, current: dict[ElementRef, int], outer_loops: bool
+) -> str:
+    """Why the disconnected element end ``name[el]`` cannot be put on the global bus ``bus`` ("" when
+    it can): only branch ends are, onto a substation the solved grid has a bus of (a new busbar
+    there starts from that bus' voltage and has its nominal voltage)."""
+    if name not in OTHER_END:
+        return "reconnecting a load, a generator, a shunt or a storage unit is not supported yet"
+    me_to_solver = np.asarray(grid.id_me_to_ac_solver(), dtype=np.int64)
+    if _solver_bus_near(bus, grid.get_n_sub(), me_to_solver) < 0:
+        return "its substation has no bus in the solved grid"
+    other = current[(OTHER_END[name], el)]
+    if other != DISCONNECTED and me_to_solver[other] < 0:
+        return "its other end is on a bus out of the solved grid"
+    if me_to_solver[bus] < 0 and bus in current.values():
+        return f"bus {bus} holds elements but is out of the solved grid"
+    if outer_loops and name.startswith("trafo"):
+        # the loops' plan of the regulated transformers is the grid's own: an open one is not in it
+        trafo = grid.get_trafos()[el]
+        if trafo.phase_regulating or trafo.ratio_regulating:
+            return "closing a transformer whose tap changer regulates is not supported with the outer loops"
+    return ""
+
+
+def _solver_bus_near(bus: int, n_sub: int, me_to_solver: IntArray) -> int:
+    """The solver bus of the first busbar of ``bus``'s substation the solved grid has, -1 if none."""
+    at: IntArray = me_to_solver[bus % n_sub :: n_sub]
+    live: IntArray = at[at >= 0]
+    return int(live[0]) if live.size else -1
 
 
 def _gen_move_unsupported(grid: LSGrid, el: int) -> str:
@@ -294,6 +333,13 @@ def _y(branch: LineInfo | TrafoInfo) -> BranchY:
         complex(branch.yac_eff_21),
         complex(branch.yac_eff_22),
     )
+
+
+def _y_closed(branch: LineInfo | TrafoInfo) -> BranchY:
+    """The branch's admittance with both ends closed, whatever its state now: what the batch stamps
+    when an action closes it. The raw ``yac_*``, on purpose -- the effective ones (``_y``) are 0, or
+    Kron-reduced onto the closed end, while an end is open."""
+    return (complex(branch.yac_11), complex(branch.yac_12), complex(branch.yac_21), complex(branch.yac_22))
 
 
 def _ctg_ends(ctg: Sequence[Collection[int]], n_lines: int) -> set[ElementRef]:
@@ -360,6 +406,7 @@ def plan_union(
     me_to_solver = np.asarray(grid.id_me_to_ac_solver(), dtype=np.int64)
     n_solver: int = int(grid.get_Ybus_solver().shape[0])
     current = current_buses(grid)
+    branch_from, branch_to = _live_ends(current, n_lines, branch_from, branch_to)
     solver_of_global: dict[int, int] = {}
     spare_global: list[int] = []
     parents: list[int] = []
@@ -369,7 +416,10 @@ def plan_union(
                 continue
             solver_of_global[g] = n_solver + len(spare_global)
             spare_global.append(g)
-            parents.append(int(me_to_solver[current[ref]]))
+            # the bus it leaves; a closed end leaves none: a live busbar of the same substation
+            now = current[ref]
+            parents.append(int(me_to_solver[now]) if now >= 0
+                           else _solver_bus_near(g, grid.get_n_sub(), me_to_solver))
 
     def solver(g: int) -> int:
         return solver_of_global[g] if g in solver_of_global else int(me_to_solver[g])
@@ -392,6 +442,22 @@ def plan_union(
     return UnionPlan(n_solver, spare_global, parents, sorted(entries), {**solver_of_global})
 
 
+def _live_ends(
+    current: dict[ElementRef, int], n_lines: int, branch_from: IntArray, branch_to: IntArray
+) -> tuple[IntArray, IntArray]:
+    """The (from, to) solver buses of every branch, -1 at an open end: lightsim2grid's containers keep
+    the bus an open end was on (``get_bus_id_side_*``), so the arrays alone do not say it is open."""
+    ends: list[IntArray] = []
+    for side, buses in (("1", branch_from), ("2", branch_to)):
+        out: IntArray = np.array(buses, dtype=np.int64)
+        for b in range(len(out)):
+            ref = (f"line_bus{side}", b) if b < n_lines else (f"trafo_bus{side}", b - n_lines)
+            if current[ref] == DISCONNECTED:
+                out[b] = -1
+        ends.append(out)
+    return ends[0], ends[1]
+
+
 def _moved_branch_ends(
     moves: dict[ElementRef, int],
     n_lines: int,
@@ -399,7 +465,8 @@ def _moved_branch_ends(
     branch_to: IntArray,
     solver: Callable[[int], int],
 ) -> dict[int, tuple[int, int]]:
-    """{branch: (new from, new to)} in solver numbering for every branch an end of which moves."""
+    """{branch: (new from, new to)} in solver numbering for every branch an end of which moves or
+    closes (-1: an end still open)."""
     out: dict[int, tuple[int, int]] = {}
     for (name, el), g in moves.items():
         if not name.startswith(("line", "trafo")):
@@ -417,9 +484,12 @@ class TopologyContext:
 
     plan: UnionPlan
     n_lines: int
+    #: -1 at an end open in the base case
     branch_from: IntArray
     branch_to: IntArray
     branch_y: list[BranchY]
+    #: with both ends closed, whatever their state in the base case (see _y_closed)
+    branch_y_closed: list[BranchY]
     occupancy: IntArray
     me_to_solver: IntArray
     current: dict[ElementRef, int]
@@ -429,6 +499,21 @@ class TopologyContext:
 
     def solver(self, g: int) -> int:
         return self.plan.solver_of_global[g] if g in self.plan.solver_of_global else int(self.me_to_solver[g])
+
+    def block(self, b: int, ends: tuple[int, int]) -> BranchY:
+        """Branch ``b``'s admittance with these (from, to) ends, -1 for an open one: the base case's
+        own if the same ends are open there, else the closed one, Kron-reduced onto the end left."""
+        closed1, closed2 = ends[0] >= 0, ends[1] >= 0
+        if (closed1, closed2) == (self.branch_from[b] >= 0, self.branch_to[b] >= 0):
+            return self.branch_y[b]
+        y11, y12, y21, y22 = self.branch_y_closed[b]
+        if closed1 and closed2:
+            return (y11, y12, y21, y22)
+        if closed1:
+            return (y11 - y12 * y21 / y22 if y22 != 0 else y11, 0j, 0j, 0j)
+        if closed2:
+            return (0j, 0j, 0j, y22 - y21 * y12 / y11 if y11 != 0 else y22)
+        return (0j, 0j, 0j, 0j)
 
 
 def topology_context(
@@ -440,9 +525,11 @@ def topology_context(
     for _, bus in current_buses(grid).items():
         if bus >= 0 and me_to_solver[bus] >= 0:
             occupancy[me_to_solver[bus]] += 1
-    branch_y: list[BranchY] = [_y(ln) for ln in grid.get_lines()] + [_y(t) for t in grid.get_trafos()]
+    branches: list[LineInfo | TrafoInfo] = [*grid.get_lines(), *grid.get_trafos()]
     current = current_buses(grid)
-    return TopologyContext(plan, n_lines, branch_from, branch_to, branch_y, occupancy, me_to_solver, current,
+    branch_from, branch_to = _live_ends(current, n_lines, branch_from, branch_to)
+    return TopologyContext(plan, n_lines, branch_from, branch_to, [_y(b) for b in branches],
+                           [_y_closed(b) for b in branches], occupancy, me_to_solver, current,
                            _regulators(grid, me_to_solver))
 
 
@@ -494,8 +581,8 @@ class StrategyRow:
     sbus: list[tuple[int, complex]] = dataclasses.field(default_factory=list[tuple[int, complex]])
     #: the new (from, to) solver buses of the branches its moves move (for their flows)
     branch_ends: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict[int, tuple[int, int]])
-    #: the admittance of the moved branches whose block is not the base one (opened at one end
-    #: by the row, their other end moved: Kron-reduced onto it), for their flows
+    #: the admittance of the moved branches whose block is not the base one (an end closed by the
+    #: row, or opened by it with the other end moved: Kron-reduced onto it), for their flows
     branch_ends_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
     #: base PV buses its moved generators leave without a regulator (PQ on this row)
     pv_release: list[int] = dataclasses.field(default_factory=list[int])
@@ -556,7 +643,8 @@ def strategy_row(
             if i >= 0 and j >= 0:
                 d = y0 - y1  # subtracted from the row's Ybus: base - new
                 triplets.append((i, j, d.real, d.imag))
-    # bus moves (step B.2): stamps from the old ends to the new, moved injections, empty buses
+    # bus moves (step B.2) and closed ends: stamps from the old ends to the new, moved injections,
+    # empty buses
     moves: dict[ElementRef, int] = {}
     injection: dict[ElementRef, complex] = {}
     shunt_y: dict[int, complex] = {}
@@ -588,43 +676,34 @@ def strategy_row(
         f, t = int(topo.branch_from[b]), int(topo.branch_to[b])
         open_side: int = 1 if b in lists[4] else 2 if b in lists[5] else 0
         if open_side:
-            # opened at one end by the row (its actions or its contingency), moved at the other:
-            # the session's one-end trip leaves the kept end's Kron-reduced diagonal at its base
-            # bus (append_one_side_trips); it moves to the kept end's new bus. The branch stays
-            # one of the row's opened ones (flows, the outer loops' view).
+            # opened at one end by the row (its actions or its contingency), moved or closed at the
+            # other: the session's one-end trip leaves the block of the ends still closed
+            # (append_one_side_trips), changed below. The branch stays one of the row's opened
+            # ones (flows, the outer loops' view).
             kind, el = ("line", b) if b < topo.n_lines else ("trafo", b - topo.n_lines)
             if (f"{kind}_bus{open_side}", el) in moves:
                 return StrategyRow(
                     None, reason=f"{kind}_bus{open_side}[{el}] is both opened and moved by its actions")
-            y = topo.branch_y[b]
-            y_oo, y_ok, y_ko, y_kk = (y[0], y[1], y[2], y[3]) if open_side == 1 else (y[3], y[2], y[1], y[0])
-            if f < 0 or t < 0 or y_oo == 0:
-                continue  # nothing stamped at the opened end: the session's one-end trip does it all
-            y_red: complex = y_kk - y_ko * y_ok / y_oo
-            kept_old, kept_new = (t, t2) if open_side == 1 else (f, f2)
-            triplets.append((kept_old, kept_old, y_red.real, y_red.imag))  # subtracted: out of the old bus
-            triplets.append((kept_new, kept_new, -y_red.real, -y_red.imag))  # added at the new one
-            branch_ends[b] = (-1, kept_new) if open_side == 1 else (kept_new, -1)
-            branch_ends_y[b] = (0j, 0j, 0j, y_red) if open_side == 1 else (y_red, 0j, 0j, 0j)
-            occupancy[kept_old] -= 1
-            occupancy[kept_new] += 1
-            left.add(kept_old)
-            continue
+            f, f2 = (-1, -1) if open_side == 1 else (f, f2)
+            t, t2 = (-1, -1) if open_side == 2 else (t, t2)
+        # out of the ends it has once the row's trips are applied, onto its new ones (-1: open)
+        y_new: BranchY = topo.block(b, (f2, t2))
+        for (i, j), yv in zip(((f, f), (f, t), (t, f), (t, t)), topo.block(b, (f, t)), strict=True):
+            if i >= 0 and j >= 0:
+                triplets.append((i, j, yv.real, yv.imag))  # subtracted
+        for (i, j), yv in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y_new, strict=True):
+            if i >= 0 and j >= 0:
+                triplets.append((i, j, -yv.real, -yv.imag))  # added
         branch_ends[b] = (f2, t2)
-        # a half-open branch (an end open in the base case, -1): its block is lightsim2grid's
-        # effective one, Kron-reduced onto the closed end, (y, 0, 0, 0) -- only that end moves
-        # (placing the open one is a reconnection, refused by compile_action)
-        y = topo.branch_y[b]
-        for (i, j), yv in zip(((f, f), (f, t), (t, f), (t, t)), y, strict=False):
-            if i >= 0 and j >= 0:
-                triplets.append((i, j, yv.real, yv.imag))  # subtracted: out of the old ends
-        for (i, j), yv in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y, strict=False):
-            if i >= 0 and j >= 0:
-                triplets.append((i, j, -yv.real, -yv.imag))  # added at the new ones
+        if y_new != topo.branch_y[b]:
+            branch_ends_y[b] = y_new
         for old, new in ((f, f2), (t, t2)):
-            if old != new and old >= 0 and new >= 0:
-                occupancy[old] -= 1
+            if old == new:
+                continue
+            if new >= 0:
                 occupancy[new] += 1
+            if old >= 0:
+                occupancy[old] -= 1
                 left.add(old)
     for (name, el), g in moves.items():
         if name.startswith(("line", "trafo")):

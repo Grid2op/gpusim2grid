@@ -460,7 +460,8 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             current = current_buses(grid)
             scratch = TrafoScratch(grid)
             new_actions.append(acts)
-            compiled.append([compile_action(grid, a, n_lines, current, scratch) for a in acts])
+            compiled.append([compile_action(grid, a, n_lines, current, scratch, self._outer_loops)
+                             for a in acts])
         self._actions = new_actions
         self._compiled = compiled
         self._pushed = False

@@ -1074,7 +1074,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         self._actions = actions
         current = current_buses(self._grid)
         scratch = TrafoScratch(self._grid)  # one copy of the grid for every transformer value
-        self._compiled = [compile_action(self._grid, a, n_lines, current, scratch) for a in actions]
+        self._compiled = [compile_action(self._grid, a, n_lines, current, scratch, self.outer_loops)
+                          for a in actions]
         # branch ends (solver numbering), nominal voltages, sn_mva: row triplets and flow fix-ups
         self._branch_args = extract_branch_data(self._grid)[0]
         self._invalidate_results()

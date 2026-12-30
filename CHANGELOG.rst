@@ -9,6 +9,9 @@ Change Log
   (lightsim2grid 1.4.0's rule; the grid's own when it ties): fewer rows skipped, angles may shift by a constant.
 - [BREAKING] The pre-pass overshoot (``overshoot_mw`` of ``SlackRedistributionData``) is gone, as in lightsim2grid:
   a unit held at a limit (``slack_status``) only moves away from it.
+- [ADDED] Actions close a line or transformer the grid holds open, at both ends or at one only (also under the outer
+  loops and in ``MultiGridContingencyAnalysisGPU``); such a strategy was reported unsupported.
+- [FIXED] ``Action.apply_to`` left a disconnected element disconnected: ``change_bus*`` alone does not reconnect it.
 - [ADDED] ``ACTIVE_POWER_UNBALANCED``, ``LOAD`` and ``SGEN`` violation codes (lightsim2grid 1.4.0; no check reports them).
 - [ADDED] A load or static generator sharing the slack: taken by ``AcPfGPU`` and ``InjectionSweepGPU``, refused with an
   error by the contingency analysis, the scenario sweep, the outer loops and the active-power check.

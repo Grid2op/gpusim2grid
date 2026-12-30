@@ -90,6 +90,9 @@ What an action can do:
   its set-point (its former bus turns PQ when nothing else regulates it); one of a
   voltage-control group leaves its group on that row. Moving the closed end of a half-open
   branch moves its admittance, Kron-reduced onto that end, and the open end stays open;
+- **close a line or a transformer** the base case holds open, at both ends or at one: name the
+  bus of each open end, ``Action(line_bus1={5: b1}, line_bus2={5: b2})`` (an end not named keeps
+  its state: a line open at both ends with one end named is energized from that end only);
 - with ``outer_loops=True``, all of the above: the loops see each row's buses and machines
   (a moved generator's reactive limits on its new bus).
 
@@ -106,8 +109,9 @@ only what the actions lose beyond the contingency. A contingency that did not co
 its strategies the base start.
 
 Not supported (the row is reported in ``get_batch_unsupported_reasons()`` with NaN results,
-never raised for the batch): putting back an element disconnected in the base case, moving
-a storage unit, the slack generator, a generator taking part in the slack or one regulating a
+never raised for the batch): reconnecting a load, a generator, a shunt or a storage unit
+disconnected in the base case, closing a branch onto a substation with no bus in the solved grid
+or, with the outer loops, a transformer whose tap changer regulates, moving a storage unit, the slack generator, a generator taking part in the slack or one regulating a
 remote bus (as lightsim2grid's ScenarioSweep), two actions of one strategy setting different
 buses or values on one element. The full example is ``examples/contingency_x_actions.py``;
 the design and its status are in ``docs/dev_notes/topology_actions_plan.md``.
