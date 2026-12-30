@@ -227,8 +227,9 @@ a security margin (pypowsybl's limit reductions).
 
 - **Union, not sum.** A row applies the union of the element statuses of `c` and `a`: an
   element both trip is tripped once (two triplet lists summed would subtract its admittance
-  twice). An action reconnecting what `c` trips is a conflict: reported per row
-  (`BATCH_UNSUPPORTED`), not solved.
+  twice). What `c` trips stays out, whatever the actions ask for it. Two
+  actions asking for different things on one element, one of them "where it is now" included, are a
+  contradiction: reported per row (`BATCH_UNSUPPORTED`), not solved.
 - **No materialization.** Host data stays O(C + A): the per-row segment of `(c, a)` is the
   concatenation of `c`'s and `a`'s segments (dedup on the host when both touch an element),
   built when the row is loaded into a slot (`load_slots` / `SegmentGather` already work row
@@ -443,6 +444,9 @@ per step:
 | `test_topo_branch_values.py` | B.1 | taps / ratios vs lightsim2grid, flows with the row's admittance |
 | `test_topo_bus_moves.py` | B.2 | splits, merges, a generator moved (PV), a group member moved, the closed end of a half-open branch, islands, 8 splits in one union pattern, flows / loading / violations of moved branches, refused moves, analysis reuse |
 | `test_topo_reconnections.py` | B.2 | open lines / transformers closed (both ends, one end, on a new busbar, an island fed again, after a fault of the other end, under the outer loops, multi-grid) vs lightsim2grid's one-off solve, itself checked against a Ybus built by hand; what is refused |
+| `test_topo_one_end_openings.py` | A, B.2 | every branch opened at either side, the last closed end opened, under the outer loops |
+| `test_topo_random_strategies.py` | A, B.2 | random openings / closings / swaps / moves on grids with open branches vs lightsim2grid, contradicting actions refused, a line open differently on each grid of a multi-grid batch |
+| `test_topo_switch_translation.py` | bench | the benchmark's switch actions: closing breakers reconnects the line |
 | `test_topo_results.py` | A, A6 | max loading on the device, warm start (lightsim2grid's solution, each strategy from its own contingency whatever the order), the violation condition (`violation_threshold`), per-row statuses / outer results with strategies not released, the continuous schedule required |
 | `test_topo_outer_warm_start.py` | A5 | strategies resumed from their own contingency's outer-loop state vs lightsim2grid's resumed batch (also with the strategies shuffled), a no-op strategy gives its contingency back (its loss not shared twice), splits and generator moves under the outer loops (warm and from scratch) |
 | `../violations/test_violation_threshold.py` | A | `violation_threshold` vs lightsim2grid's `ContingencyAnalysisCPP`, both facades, clamped voltage anchor, records not rescaled, the constructor argument |

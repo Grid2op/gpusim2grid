@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import numpy as np
 
-from ..actions import DISCONNECTED, OTHER_END, Action, ElementRef, current_buses
+from ..actions import DISCONNECTED, OTHER_END, VALUE_FIELDS, Action, ElementRef, current_buses
 
 if TYPE_CHECKING:
     from lightsim2grid.lightsim2grid_cpp import LineInfo, LSGrid, TrafoContainer, TrafoInfo
@@ -129,6 +129,9 @@ class CompiledAction:
     #: the voltage set-point (pu) of every voltage-regulating generator it moves
     gen_vm: dict[int, float] = dataclasses.field(default_factory=dict[int, float])
     unsupported: str = ""
+    #: what it asks for, element by element, also where the grid already has it (nothing to do then):
+    #: two actions of a strategy may not disagree on it
+    asked: dict[ElementRef, float] = dataclasses.field(default_factory=dict[ElementRef, float])
 
 
 def _empty() -> list[list[int]]:
@@ -242,8 +245,11 @@ def compile_action(
         for el in sorted(changed):
             branch_y[n_lines + el] = _y(new_trafos[el])
             base_y[n_lines + el] = _y(trafos[el])
+    asked: dict[ElementRef, float] = {(name, el): bus for name, el, bus in action.bus_items()}
+    asked.update({(name, el): v for name in VALUE_FIELDS for el, v in getattr(action, name).items()})
     lists: CtgElements = tuple(sorted(set(t)) for t in trips)
-    return CompiledAction(lists, frozenset(placed), branch_y, base_y, moves, injection, shunt_y, gen_vm, why)
+    return CompiledAction(lists, frozenset(placed), branch_y, base_y, moves, injection, shunt_y, gen_vm, why,
+                          asked)
 
 
 #: element kinds whose moves the first version leaves out (reported per row)
@@ -615,6 +621,9 @@ def strategy_row(
         if a.placed & out_ends else a
         for a in actions
     ]
+    why = _contradiction(actions, out_ends)
+    if why:
+        return StrategyRow(None, reason=why)
     lists = [set(x) for x in ctg]
     for a in actions:
         for k in range(10):
@@ -735,6 +744,24 @@ def strategy_row(
     return StrategyRow(tuple(sorted(x) for x in lists), triplets, branch_y, empty_buses=empty, sbus=sbus,
                        branch_ends=branch_ends, branch_ends_y=branch_ends_y, pv_release=pv_release,
                        pv_set=pv_set, gen_bus=gen_bus)
+
+
+def _contradiction(actions: Sequence[CompiledAction], out_ends: set[ElementRef]) -> str:
+    """Why the actions of one strategy cannot go together ("" when they can): two of them ask for
+    different buses or values on one element, "where it is now" included (``Action.combine`` raises on
+    the same ones). What the contingency takes out (``out_ends``) stays out, whatever they ask."""
+    if len(actions) < 2:
+        return ""
+    asked: dict[ElementRef, float] = {}
+    for a in actions:
+        for (name, el), v in a.asked.items():
+            if asked.setdefault((name, el), v) == v:
+                continue
+            ends = {("trafo_bus1", el), ("trafo_bus2", el)} if name in VALUE_FIELDS else {(name, el)}
+            if not ends & out_ends:
+                what = "set different values on" if name in VALUE_FIELDS else "ask for different buses of"
+                return f"two of its actions {what} {name}[{el}]"
+    return ""
 
 
 def _voltage_control_of_moves(

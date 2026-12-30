@@ -13,6 +13,8 @@ Change Log
   loops and in ``MultiGridContingencyAnalysisGPU``); such a strategy was reported unsupported.
 - [ADDED] ``Action.from_partition`` takes a disconnected element of the substation in a group and reconnects it.
 - [FIXED] ``Action.apply_to`` left a disconnected element disconnected: ``change_bus*`` alone does not reconnect it.
+- [FIXED] Two actions of a strategy asking for different things on one element are refused also when one asks for its
+  current bus or value; that one was silently dropped.
 - [ADDED] ``ACTIVE_POWER_UNBALANCED``, ``LOAD`` and ``SGEN`` violation codes (lightsim2grid 1.4.0; no check reports them).
 - [ADDED] A load or static generator sharing the slack: taken by ``AcPfGPU`` and ``InjectionSweepGPU``, refused with an
   error by the contingency analysis, the scenario sweep, the outer loops and the active-power check.

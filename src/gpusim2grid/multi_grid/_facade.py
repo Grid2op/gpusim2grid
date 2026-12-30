@@ -472,7 +472,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         indices])`` in that grid's contingency and action lists. A strategy's row is its
         contingency's plus its actions' (lightsim2grid's / OpenLoadFlow's operator strategy), solved
         from its grid's N state; grid ``p``'s rows are its contingencies, then its strategies in
-        the order given. One that cannot run yet (moving an element to another bus) is not
+        the order given. One that cannot run (e.g. two actions contradicting each other) is not
         simulated, its reason in :meth:`get_batch_unsupported_reasons`."""
         if len(strategies) != self.n_grids:
             raise ValueError(f"one strategy list per grid: {self.n_grids} grids, {len(strategies)} lists")
