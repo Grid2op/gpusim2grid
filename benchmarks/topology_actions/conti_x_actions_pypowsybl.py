@@ -47,7 +47,7 @@ from gpusim2grid import ContingencyAnalysisGPU
 
 # absolute: the editor stubs cover the compiled module, not the package's relative re-export
 from gpusim2grid._gpusim2grid import warmup
-from gpusim2grid.actions import Action, ElementRef, substation_elements
+from gpusim2grid.actions import DISCONNECTED, Action, ElementRef, current_buses, substation_elements
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -106,7 +106,13 @@ def load_grid(net: Network) -> LSGrid:
     v_dc = grid.dc_pf(flat, 50, 1e-8)
     v0 = np.exp(1j * np.angle(v_dc)) if v_dc.shape[0] > 0 else flat
     if grid.ac_pf(v0, 30, 1e-6).shape[0] == 0:
-        raise RuntimeError("the base case diverged")
+        # from the DC start a snapshot's outer loops may settle one bus at a spurious low voltage,
+        # which lightsim2grid rejects (UnrealisticState): start them from a plain Newton solution
+        plain = copy.deepcopy(grid)
+        plain.change_algorithm("NR_KLU")
+        v_nr = plain.ac_pf(v0, 30, 1e-6)
+        if v_nr.shape[0] == 0 or grid.ac_pf(v_nr, 30, 1e-6).shape[0] == 0:
+            raise RuntimeError("the base case diverged")
     return grid
 
 
@@ -178,7 +184,7 @@ def translate(
     net: Network, grid: LSGrid, actions: dict[str, dict[str, Any]], combos: list[tuple[str, ...]]
 ) -> tuple[list[Action | None], list[str], list[str]]:
     """One ``Action`` per action set (``None`` when it cannot be expressed: reason given), and its
-    kind: noop / disconnect / move / pst / mixed."""
+    kind: noop / disconnect / reconnect (an open element end put back) / move / pst / mixed."""
     by_end = _ref_by_pp_end(grid)
     pp_of_ref: dict[ElementRef, tuple[str, str]] = {ref: end for end, ref in by_end.items()}
     trafo_id: dict[str, int] = {t.name: t.id for t in grid.get_trafos()}
@@ -186,6 +192,7 @@ def translate(
     vl_of_end = _end_voltage_levels(net)
     sw_open = net.get_switches(attributes=["open"])["open"]
     base = _bus_view(net)
+    current = current_buses(grid)
     variant = net.get_working_variant_id()
     net.clone_variant(variant, "g2g_translate", True)
     out: list[Action | None] = []
@@ -238,7 +245,10 @@ def translate(
                     continue
                 groups: dict[str, list[ElementRef]] = defaultdict(list)
                 off: list[ElementRef] = []
-                for ref in substation_elements(grid, sub):
+                # the ends the switches put back, disconnected in the grid (it lists the others)
+                back = [by_end[e] for e in sorted(touched) if vl_of_end[e] == vl and base[e] is None
+                        and e in by_end and current[by_end[e]] == DISCONNECTED]
+                for ref in [*substation_elements(grid, sub), *back]:
                     end = pp_of_ref.get(ref)
                     if end is None:  # not a pypowsybl element we read: keeps its bus
                         groups[f"ls2g:{ref}"].append(ref)
@@ -252,8 +262,13 @@ def translate(
                     why = why or f"voltage level {vl}: {exc}"
                     continue
                 parts.append(act)
-                moved = any(b != -1 for _, _, b in act.bus_items())
-                kind_set.add("move" if moved else "disconnect" if not act.is_empty() else "noop")
+                placed = {(name, el) for name, el, b in act.bus_items() if b != DISCONNECTED}
+                if any(current[ref] != DISCONNECTED for ref in placed):
+                    kind_set.add("move")
+                elif placed:
+                    kind_set.add("reconnect")
+                else:
+                    kind_set.add("disconnect" if not act.is_empty() else "noop")
         try:
             action = Action.combine(parts) if parts else Action()
         except ValueError as exc:

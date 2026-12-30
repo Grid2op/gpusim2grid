@@ -182,7 +182,8 @@ class Action:
         """The action putting the elements of substation ``sub`` on the target partition
         ``groups`` (elements sharing a bus), ``disconnected`` ones on no bus.
 
-        Every element of the substation (``substation_elements``) must be listed, once. Each
+        Every connected element of the substation (``substation_elements``) must be listed, once; a
+        disconnected one may be, and is reconnected on its group's bus. Each
         bus in use now is kept by the group holding most of its elements (ties: the earlier
         group); a group keeps at most one bus; the groups left take the free local buses in
         order. Elements already where they go are not named in the action."""
@@ -191,9 +192,13 @@ class Action:
         expected = set(substation_elements(grid, sub))
         if len(set(listed)) != len(listed):
             raise ValueError("an element is listed twice in the partition")
-        if set(listed) != expected:
-            missing = sorted(expected - set(listed))
-            extra = sorted(set(listed) - expected)
+        missing = sorted(expected - set(listed))
+        others = set(listed) - expected
+        if others:  # disconnected now: of this substation?
+            subs = element_substations(grid)
+            others = {e for e in others if subs.get(e) != sub}
+        extra = sorted(others)
+        if missing or extra:
             raise ValueError(
                 f"the partition of substation {sub} must list its elements exactly: "
                 f"missing {missing}, not in it {extra}"
