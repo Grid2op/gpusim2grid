@@ -15,6 +15,14 @@ Change Log
 - [FIXED] ``Action.apply_to`` left a disconnected element disconnected: ``change_bus*`` alone does not reconnect it.
 - [FIXED] Two actions of a strategy asking for different things on one element are refused also when one asks for its
   current bus or value; that one was silently dropped.
+- [ADDED] A strategy can change a transformer's ratio or angle and move, close or open its ends (one action or several).
+- [FIXED] A new ratio or angle on a transformer the row opens at one end was silently ignored.
+- [FIXED] Outer loops, both backends: PhaseControl and TransformerVoltageControl read the grid's branch ends and load
+  buses, not those the row's action moves or closes: wrong taps, no reason given.
+- [FIXED] A |V| a row holds could drift (~1e-5 pu) on an inexact cuDSS solve, unseen by the residual: its step is 0.
+- [FIXED] Actions that ran as if ignored now have a reason: moving or re-tapping a transformer, or moving a shunt, an outer
+  loop regulates; moving a generator ``compute_physical_violations`` watches; emptying the angle reference's bus; giving
+  a phase shifter with nothing to control in the grid (its transformer alone joins its two sides) another path.
 - [FIXED] A branch the grid holds open at one end reported a NaN current, and no violation, when the bus of its open end
   was islanded (``handle_disconnected_grid``): an open end is bus -1, no longer the bus it was on.
 - [FIXED] A strategy's new busbar starts from its substation's voltage after the contingency (``strategy_warm_start``),

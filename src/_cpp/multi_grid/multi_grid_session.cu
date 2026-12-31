@@ -265,7 +265,8 @@ void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& 
     std::vector<Contingency> rows;
     std::vector<int> snap;
     std::vector<std::vector<int>> opened, loads, gens, pv_to_pq, vc_tripped;
-    std::vector<std::vector<std::pair<int, int>>> gen_bus;
+    std::vector<std::vector<std::pair<int, int>>> gen_bus, load_bus;
+    std::vector<std::vector<outer::BranchEnds>> branch_ends;
     std::vector<std::vector<std::pair<int, std::complex<double>>>> sbus;
     std::vector<std::string> reason;
     for (std::size_t p = 0; p < graphs_.size(); ++p) {
@@ -285,6 +286,16 @@ void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& 
             opened.push_back(std::move(o));
             loads.push_back(runs && !L.loads.empty() ? L.loads[r] : std::vector<int>());
             gens.push_back(runs && !L.gens.empty() ? L.gens[r] : std::vector<int>());
+            load_bus.push_back(runs && !L.load_bus.empty() ? L.load_bus[r] : std::vector<std::pair<int, int>>());
+            std::vector<outer::BranchEnds> ends;   // the branches it closes or moves
+            if (runs && !L.blocks.empty())
+                for (const auto& block : L.blocks[r]) {
+                    const int l = std::get<0>(block), f = std::get<5>(block), t = std::get<6>(block);
+                    const int f0 = graphs_[p].branch_from(l), t0 = graphs_[p].branch_to(l);
+                    const outer::BranchEnds e{l, f == -2 ? f0 : f, t == -2 ? t0 : t};
+                    if (e.from != f0 || e.to != t0) ends.push_back(e);
+                }
+            branch_ends.push_back(std::move(ends));
             vc_tripped.push_back(b.rows[r].vc_tripped);
             rows.push_back(std::move(b.rows[r]));
         }
@@ -302,6 +313,8 @@ void MultiGridContingencySession::set_rows(const std::vector<SnapshotRowLists>& 
     row_gens_ = std::move(gens);
     row_pv_to_pq_ = std::move(pv_to_pq);
     row_gen_bus_ = std::move(gen_bus);
+    row_load_bus_ = std::move(load_bus);
+    row_branch_ends_ = std::move(branch_ends);
     row_vc_tripped_ = std::move(vc_tripped);
     row_sbus_ = std::move(sbus);
     row_reason_ = std::move(reason);
@@ -448,10 +461,14 @@ BatchTimings MultiGridContingencySession::run()
                     for (int ub : rows_[r0 + r].masked_buses) ov.masked[r].push_back(own[static_cast<size_t>(ub)]);
             }
             ov.branch_off.resize(n);
+            ov.load_bus.resize(n);
+            ov.branch_ends.resize(n);
             ov.vc_tripped.resize(n);
             ov.hvdc_off.resize(n);
             for (size_t r = 0; r < n; ++r) {
                 ov.branch_off[r] = own_branches_[r0 + r];
+                ov.load_bus[r] = row_load_bus_[r0 + r];
+                ov.branch_ends[r] = row_branch_ends_[r0 + r];
                 ov.vc_tripped[r] = row_vc_tripped_[r0 + r];
             }
             // ... the generators and loads it takes out, the buses that leaves PQ

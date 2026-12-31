@@ -286,7 +286,7 @@ def test_a_line_open_differently_on_each_grid(solver_atol: float):
     mg.add_strategies([[(0, [0]), (1, [0])] for _ in grids])
     mg.compute()
     for p, grid in enumerate(grids):
-        assert not any(mg.get_batch_unsupported_reasons()[p])
+        assert not any(mg.get_batch_unsupported_reasons(p))
         V = np.full((4, grid.total_bus()), np.nan + 0j)
         V[:, mg.batch_bus_ids(p)] = np.asarray(mg.get_V(p)).reshape(4, -1)
         for r, ctg in enumerate(([], [CTG])):

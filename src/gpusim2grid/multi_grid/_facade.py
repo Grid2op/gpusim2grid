@@ -25,7 +25,7 @@ from ..contingency_analysis._scheduling import (
 )
 from ..contingency_analysis._strategies import ResultRows, StrategyCondition
 from ..contingency_analysis._violation_threshold import check_threshold
-from ._rows import GRID_ENDS, GridRows, RowMoves, element_rows
+from ._rows import GridRows, RowMoves, element_rows
 from ._union import BranchKey, GridKeys, GridUnion, grid_keys
 
 if TYPE_CHECKING:
@@ -657,7 +657,6 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
         n_solver = V.shape[1] - self.n_spare_buses(p)
         i_or, i_ex = compute_branch_flows_cpu(V[:, :n_solver], f, t, yff, yft, ytf, ytt, vn, sn)
         opened, blocks = self._opened[p], self._blocks[p]
-        f_a, t_a = np.asarray(f), np.asarray(t)
         # a spare bus is at its parent's voltage level
         vn_own: FloatArray = np.asarray(vn, dtype=np.float64)
         parents: IntArray = np.asarray(self._spares[p][0], dtype=np.int64)
@@ -673,9 +672,8 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
             # row opens at one end keeps its other end's current)
             for b, (y, f2, t2) in blocks.get(r, {}).items():
                 y11, y12, y21, y22 = (np.asarray([y[k]], dtype=complex) for k in range(4))
-                fb = f_a[[b]] if f2 == GRID_ENDS else np.asarray([f2])
-                tb = t_a[[b]] if t2 == GRID_ENDS else np.asarray([t2])
-                o, e = compute_branch_flows_cpu(V[i], fb, tb, y11, y12, y21, y22, vn_all, sn)
+                o, e = compute_branch_flows_cpu(V[i], np.asarray([f2]), np.asarray([t2]), y11, y12, y21, y22,
+                                                vn_all, sn)
                 i_or[i, b], i_ex[i, b] = float(o[0]), float(e[0])
         return i_or, i_ex
 
@@ -773,7 +771,7 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
     def _push_rows(self) -> None:
         """Hand the session every grid's rows: its contingencies, then its strategies (each its
         contingency's elements and its actions', ``strategy_row`` on its own grid)."""
-        from ..contingency_analysis._strategies import strategy_row
+        from ..contingency_analysis._strategies import held_elements, strategy_row
 
         assert self._ctg is not None
         topos = self._prepare_unions()
@@ -792,11 +790,12 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                 bd = self._branch_data_of(p)
                 n_lines = len(grid.get_lines())
                 topo = topos[p]
+                held = held_elements(grid, self.outer_loops, False)
                 for ci, acts in self._strategies[p]:
                     k = len(rows)
                     elements = ctg.row(ci)
                     row = strategy_row(elements, [self._compiled[p][a] for a in acts], n_lines, bd[0], bd[1],
-                                       topo)
+                                       topo, held)
                     why = row.reason if row.elements is None else _unsupported_kinds(row.elements)
                     if row.elements is None or why:
                         rows.append(elements)   # never run: its reason says why
@@ -805,17 +804,11 @@ class MultiGridContingencyAnalysisGPU(SchedulingEngineMixin["_Session"]):
                     rows.append(row.elements)
                     if row.triplets:
                         triplets[k] = list(row.triplets)
-                    changed: dict[int, RowBlock] = {b: (y, GRID_ENDS, GRID_ENDS)
-                                                    for b, y in row.branch_y.items()}
-                    if row.branch_ends:
-                        assert topo is not None   # moves run on the union pattern
-                        changed.update({b: (row.branch_ends_y.get(b, topo.branch_y[b]), f2, t2)
-                                        for b, (f2, t2) in row.branch_ends.items()})
-                    if changed:
-                        blocks[k] = changed
+                    if row.blocks:
+                        blocks[k] = row.blocks
                     if row.empty_buses or row.sbus or row.pv_release or row.pv_set or row.gen_bus:
                         moves[k] = RowMoves(list(row.empty_buses), list(row.sbus), list(row.pv_release),
-                                            list(row.pv_set), list(row.gen_bus))
+                                            list(row.pv_set), list(row.gen_bus), list(row.load_bus))
             lists.append(element_rows(rows, triplets, blocks, reasons, moves))
             opened.append(rows.opened())
             all_blocks.append(blocks)

@@ -15,12 +15,9 @@ from .. import _gpusim2grid as _cpp
 if TYPE_CHECKING:
     from ..contingency_analysis._strategies import BranchY, CtgElements, Triplet
 
-__all__ = ["GRID_ENDS", "GridRows", "RowBlock", "RowMoves", "branch_rows", "element_rows"]
+__all__ = ["GridRows", "RowBlock", "RowMoves", "branch_rows", "element_rows"]
 
-#: a branch end a row keeps where the grid has it (RowBlock)
-GRID_ENDS = -2
-#: a branch's block on a row: its admittance and its (from, to) own buses (-1: an open end,
-#: GRID_ENDS: the grid's own ends)
+#: a branch's block on a row: its admittance and its (from, to) own buses (-1: an open end)
 RowBlock: TypeAlias = "tuple[BranchY, int, int]"
 
 
@@ -36,6 +33,8 @@ class RowMoves:
     pv_release: list[int]
     pv_set: list[tuple[int, float]]
     gen_bus: list[tuple[int, int]]
+    #: where each moved load now is ``(load, bus)``
+    load_bus: list[tuple[int, int]]
 
 #: the element kinds of a row past its branches, by their index in ``CtgElements``
 _KINDS = ((1, "shunts"), (2, "loads"), (3, "gens"), (4, "side1"), (5, "side2"))
@@ -124,11 +123,12 @@ def element_rows(rows: GridRows | Sequence[CtgElements],
     if reasons and any(reasons.values()):
         lists.reasons = [reasons.get(r, "") for r in range(n)]
     if moves:
-        none = RowMoves([], [], [], [], [])
+        none = RowMoves([], [], [], [], [], [])
         at = [moves.get(r, none) for r in range(n)]
         lists.empty_buses = [[int(b) for b in m.empty_buses] for m in at]
         lists.sbus = [[(int(b), complex(ds)) for b, ds in m.sbus] for m in at]
         lists.pv_release = [[int(b) for b in m.pv_release] for m in at]
         lists.pv_set = [[(int(b), float(v)) for b, v in m.pv_set] for m in at]
         lists.gen_bus = [[(int(g), int(b)) for g, b in m.gen_bus] for m in at]
+        lists.load_bus = [[(int(el), int(b)) for el, b in m.load_bus] for m in at]
     return lists

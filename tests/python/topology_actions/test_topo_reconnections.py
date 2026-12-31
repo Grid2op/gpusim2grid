@@ -327,28 +327,22 @@ def test_loading_and_violations_of_a_closed_line(settings: dict[str, Any], ends:
 
 # ---------------------------------------------------------------- what is still refused
 def test_what_cannot_be_reconnected_says_why():
-    """Reported per row, the other rows run: an injection, and a branch whose substation has no
-    energized bus. (A transformer closed and given another tap by one strategy: as a move.)"""
+    """Reported per row, the other rows run: an injection. (A transformer closed and given another tap
+    by one strategy runs: ``test_topo_values_with_ends.py``.)"""
     grid = case14()
     load = grid.get_loads()[2]
-    trafo = grid.get_trafos()[TRAFO]
-    load_bus, trafo_buses = int(load.bus_id), {1: int(trafo.bus1_id), 2: int(trafo.bus2_id)}
+    load_bus = int(load.bus_id)
     grid.deactivate_load(load.id)
-    _open(grid, "trafo", TRAFO, (1, 2))
-    subs = _subs(grid, "line", LINE)
-    close = _action("trafo", TRAFO, trafo_buses)
+    _open(grid, "line", LINE, (1, 2))
     ca, V = _run(
         grid, {}, [[]],
-        [Action(load_bus={load.id: load_bus}),
-         Action.combine([close, Action(trafo_ratio={TRAFO: float(trafo.ratio) * 1.05})]),
-         _action("line", LINE, subs)],
-        [(0, [0]), (0, [1]), (0, [2])],
+        [Action(load_bus={load.id: load_bus}), _action("line", LINE, _subs(grid, "line", LINE))],
+        [(0, [0]), (0, [1])],
     )
     reasons = ca.get_batch_unsupported_reasons()
     assert f"load_bus[{load.id}]" in reasons[1] and "reconnecting" in reasons[1]
-    assert "value changed" in reasons[2]
-    assert np.isnan(V[1:3]).all()
-    assert not reasons[3] and np.isfinite(ca.last_residuals()[3])
+    assert np.isnan(V[1]).all()
+    assert not reasons[2] and np.isfinite(ca.last_residuals()[2])
 
 
 def test_closing_onto_a_dead_substation_is_refused():

@@ -383,6 +383,7 @@ void ContingencyAnalysisSession::build_contingencies_full(
     row_pv_release_.clear();
     row_pv_set_.clear();
     row_gen_bus_.clear();
+    row_load_bus_.clear();
     clear_streaming();   // its parents index the old rows
     ctg_shunts_ = shunt_ids_per_ctg;
     ctg_loads_  = load_ids_per_ctg;
@@ -949,6 +950,13 @@ void ContingencyAnalysisSession::run()
             for (size_t r = 0; r < row_gen_bus_.size() && r < contingencies_.size(); ++r)
                 if (row_unsupported_[r].empty()) ov.gen_bus[r] = row_gen_bus_[r];
         }
+        // ... and its moved loads, and the branches it closes or moves (topology actions)
+        ov.load_bus = row_load_bus_;
+        ov.branch_ends.resize(contingencies_.size());
+        for (size_t r = 0; r < contingencies_.size(); ++r)
+            for (const RowBranchBlock& ob : contingencies_[r].own_branches)
+                if (!has_branch_data_ || ob.from != h_branch_from_(ob.branch) || ob.to != h_branch_to_(ob.branch))
+                    ov.branch_ends[r].push_back({ob.branch, ob.from, ob.to});
         // ... and the controllers of the voltage-control groups it trips
         ov.vc_tripped.resize(contingencies_.size());
         for (size_t r = 0; r < contingencies_.size(); ++r) ov.vc_tripped[r] = contingencies_[r].vc_tripped;
@@ -1862,6 +1870,21 @@ void ContingencyAnalysisSession::set_row_pv_moves(const std::vector<std::vector<
                 throw std::runtime_error(std::string(who) + ": generator " + std::to_string(g) + " placed on bus "
                                          + std::to_string(b) + ", outside the solver buses");
     row_gen_bus_ = gen_bus;
+    ++contingencies_generation_;
+}
+
+void ContingencyAnalysisSession::set_row_load_bus(const std::vector<std::vector<std::pair<int, int>>>& load_bus)
+{
+    static const char* who = "ContingencyAnalysisSession::set_row_load_bus";
+    if (!has_contingencies_) throw std::runtime_error(std::string(who) + ": call build_contingencies() first");
+    if (load_bus.size() != contingencies_.size())
+        throw std::runtime_error(std::string(who) + ": one list per row (" + std::to_string(contingencies_.size()) + " rows)");
+    for (const auto& row : load_bus)
+        for (const auto& [l, b] : row)
+            if (l < 0 || b < 0 || b >= base_state_->n_bus)
+                throw std::runtime_error(std::string(who) + ": load " + std::to_string(l) + " placed on bus "
+                                         + std::to_string(b) + ", outside the solver buses");
+    row_load_bus_ = load_bus;
     ++contingencies_generation_;
 }
 

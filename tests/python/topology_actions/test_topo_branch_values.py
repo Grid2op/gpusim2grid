@@ -82,8 +82,7 @@ def test_compiled_values_match_a_fresh_copy_per_action():
     assert len(ca._compiled) == len(actions)
     for a, got in zip(actions, ca._compiled, strict=True):
         want = compile_action(grid, a, n_lines)
-        assert got.branch_y == want.branch_y
-        assert got.base_y == want.base_y
+        assert got.values == want.values and got.values
 
 
 def test_flows_use_the_rows_branch_values(solver_atol: float):

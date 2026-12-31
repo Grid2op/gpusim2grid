@@ -686,6 +686,22 @@ __global__ void apply_bus_mask_kernel(
     int dim_J,
     int n_entries);
 
+// The step of the unknown each identity row holds set to 0: the bus mask's entries (one per
+// masked equation) and the pins of a switchable-bus table ([batch x n_pin] flags). d_J_inner:
+// the J skeleton's columns, a row's held unknown being the column of its diagonal partner.
+__global__ void zero_masked_steps_kernel(
+          cuda_real_type* __restrict__ d_dx,
+    const int*            __restrict__ d_mask_slot,
+    const int*            __restrict__ d_mask_diag,
+    const int*            __restrict__ d_J_inner,
+    int dim_J, int n_entries);
+__global__ void zero_pinned_steps_kernel(
+          cuda_real_type* __restrict__ d_dx,
+    const unsigned char*  __restrict__ d_pin,
+    const int*            __restrict__ d_pin_diag,
+    const int*            __restrict__ d_J_inner,
+    int n_pin, int dim_J, int batch);
+
 // ---------------------------------------------------------------------------
 // apply_J_overrides_kernel  (stranded VoltageControl group)
 //

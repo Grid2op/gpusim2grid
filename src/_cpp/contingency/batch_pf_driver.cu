@@ -1657,6 +1657,8 @@ NrIterBuffers BatchPfDriver<BatchSource>::_make_nr_buffers()
         buf.d_vch_rowpos     = thrust::raw_pointer_cast(base.d_vch_rowpos.data());
     }
 
+    buf.d_J_inner_mask = thrust::raw_pointer_cast(base.d_J_inner.data());
+
     // The outer loops: every slot's own control state (see _oc_setup).
     if (outer_hook_ != nullptr && oc_stride_ > 0) {   // _oc_setup ran
         const outer::Layout& Lo = outer_hook_->layout();

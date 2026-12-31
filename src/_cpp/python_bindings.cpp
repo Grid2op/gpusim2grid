@@ -2143,6 +2143,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
          "`release` the base PV buses it leaves without a regulator (PQ on that row), `pv` the "
          "(bus, |V| pu) it holds PV (Q row pinned, |V| seeded at the set-point); gen_bus the "
          "(generator, solver bus) placements, for the outer loops.")
+    .def("set_row_load_bus", &ContingencyAnalysisSession::set_row_load_bus, pybind11::arg("load_bus"),
+         "After build_contingencies*(): per row, the (load, solver bus) placements of its moved "
+         "loads, for the outer loops.")
     .def("add_row_sbus_deltas", &ContingencyAnalysisSession::add_row_sbus_deltas, pybind11::arg("rows"),
          "After build_contingencies*(): per row, (bus, dS pu) added to the row's Sbus (an injection "
          "moved between buses), merged per bus with the row's trips.")
@@ -3728,7 +3731,9 @@ PYBIND11_MODULE(_gpusim2grid, m)
         .def_readwrite("pv_set", &multi_grid::SnapshotRowLists::pv_set,
                        "bus moves: per row, (bus, |V| pu) its moved generators hold PV (outer loops)")
         .def_readwrite("gen_bus", &multi_grid::SnapshotRowLists::gen_bus,
-                       "bus moves: per row, (generator, bus) of every generator it moves (outer loops)");
+                       "bus moves: per row, (generator, bus) of every generator it moves (outer loops)")
+        .def_readwrite("load_bus", &multi_grid::SnapshotRowLists::load_bus,
+                       "bus moves: per row, (load, bus) of every load it moves (outer loops)");
     pybind11::class_<multi_grid::MultiGridContingencySession,
                      std::shared_ptr<multi_grid::MultiGridContingencySession>>(
         m, "_MultiGridContingencySession",

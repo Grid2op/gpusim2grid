@@ -493,6 +493,8 @@ public:
                            std::vector<double>& block) const override;
     void device_tvc_image(const SlotState& st, DeviceSlotImage& img) const;
     bool device_prepare_rows(const RowOverrides& ov) override;
+    bool device_prepare_gen_moves(const RowOverrides& ov);
+    int dev_n_mv_ = 0;   // the device tables' n_mv (device_prepare_rows)
 
 private:
     // ---- static data -------------------------------------------------------------
@@ -1161,6 +1163,8 @@ void Ls2gOuterModel::begin(int n_slots, int n_rows)
     check(ov_.pq_buses.empty() || ov_.pq_buses.size() == static_cast<size_t>(n_rows), "released buses");
     check(ov_.vc_v_set.empty() || ov_.vc_v_set.size() == static_cast<size_t>(n_rows) * layout_.n_grp, "group set-points");
     check(ov_.branch_off.empty() || ov_.branch_off.size() == static_cast<size_t>(n_rows), "opened branches");
+    check(ov_.load_bus.empty() || ov_.load_bus.size() == static_cast<size_t>(n_rows), "moved loads");
+    check(ov_.branch_ends.empty() || ov_.branch_ends.size() == static_cast<size_t>(n_rows), "branch ends");
     check(ov_.storage_off.empty() || ov_.storage_off.size() == static_cast<size_t>(n_rows) * n_sto_, "disconnected storage units");
     check(ov_.load_off.empty() || ov_.load_off.size() == static_cast<size_t>(n_rows) * n_load_, "disconnected loads");
     check(ov_.lost_p_mw.empty() || ov_.lost_p_mw.size() == static_cast<size_t>(n_rows), "lost active power");
@@ -1339,6 +1343,37 @@ void Ls2gOuterModel::load(int slot, int row)
                 else if (br >= n_line_ && br < n_line_ + n_trafo_) st.rowv.trafos.off[static_cast<size_t>(br - n_line_)] = 1;
             }
         }
+        // the branches it closes or moves to other buses (a topological action)
+        if (r < ov_.branch_ends.size() && !ov_.branch_ends[r].empty()) {
+            constexpr int GRID_BUS = ls2g::OuterRowView::Units::GRID_BUS;
+            for (ls2g::OuterRowView::Branches* k : {&st.rowv.lines, &st.rowv.trafos}) {
+                const size_t n = static_cast<size_t>(k == &st.rowv.lines ? n_line_ : n_trafo_);
+                k->bus1_solver.assign(n, GRID_BUS);
+                k->bus2_solver.assign(n, GRID_BUS);
+            }
+            for (const BranchEnds& be : ov_.branch_ends[r]) {
+                if (be.branch < 0 || be.branch >= n_line_ + n_trafo_ || be.from < -1 || be.from >= n_bus_ ||
+                    be.to < -1 || be.to >= n_bus_)
+                    throw std::runtime_error("outer model: branch " + std::to_string(be.branch) + " placed on buses " +
+                                             std::to_string(be.from) + ", " + std::to_string(be.to) +
+                                             ", outside the solver buses");
+                const bool line = be.branch < n_line_;
+                ls2g::OuterRowView::Branches& k = line ? st.rowv.lines : st.rowv.trafos;
+                const size_t el = static_cast<size_t>(line ? be.branch : be.branch - n_line_);
+                k.bus1_solver[el] = be.from;
+                k.bus2_solver[el] = be.to;
+            }
+        }
+        // the loads it places on another bus
+        if (r < ov_.load_bus.size() && !ov_.load_bus[r].empty()) {
+            st.rowv.loads.bus_solver.assign(static_cast<size_t>(n_load_), ls2g::OuterRowView::Units::GRID_BUS);
+            for (const auto& [l, bus] : ov_.load_bus[r]) {
+                if (l < 0 || l >= n_load_ || bus < 0 || bus >= n_bus_)
+                    throw std::runtime_error("outer model: load " + std::to_string(l) + " placed on bus "
+                                             + std::to_string(bus) + ", outside the solver buses");
+                st.rowv.loads.bus_solver[static_cast<size_t>(l)] = bus;
+            }
+        }
         // the generators it places on another bus (a topological action): the loops see them
         // there (their own ReactiveLimits plan, DistributedSlack units); a regulating one
         // holds its new bus PV at its set-point -- that bus' Q row pinned, |V| reset to it
@@ -1390,7 +1425,7 @@ void Ls2gOuterModel::load(int slot, int row)
     }
     // BranchControl: the slot starts at the grid's taps (build_slot0), without the transformers
     // the row opens (drop_out_of_row); no control requested yet (OuterControls::reset_states)
-    if (!st.rowv.trafos.off.empty()) {
+    if (!st.rowv.trafos.off.empty() || !st.rowv.trafos.bus1_solver.empty()) {
         ProfScope p(prof_, P_LOAD_BC);
         const ls2g::OuterGridView v = view(st);
         for (size_t e = 0; e < static_cast<size_t>(n_bc_); ++e) {
@@ -4134,7 +4169,8 @@ void Ls2gOuterModel::device_tvc_image(const SlotState& st, DeviceSlotImage& img)
             const TvcRatio r = tt < st.tvc_ratios.size() ? st.tvc_ratios[tt] : TvcRatio();
             for (double x : {r.initial, r.min, r.max, r.shared_min, r.shared_max, r.shared_initial}) img.tv_ratios.push_back(x);
         }
-    // the row's branches: the grid's ends where closed (a row moving one to other buses is refused)
+    // the row's branches: closed at the grid's ends, or closed at others (mv_*). A transformer of a
+    // group stays where the grid has it (BranchControl stamps it there): the caller refuses such a row
     const ls2g::OuterGridView v = view(st);
     int b1, b2, g1, g2;
     std::vector<TvcBranch> closed;
@@ -4143,9 +4179,17 @@ void Ls2gOuterModel::device_tvc_image(const SlotState& st, DeviceSlotImage& img)
         const int id = trafo ? el - n_line_ : el;
         const bool c = trafo ? v.trafo_closed(id, b1, b2) : v.line_closed(id, b1, b2);
         const bool c0 = trafo ? v0.trafo_closed(id, g1, g2) : v0.line_closed(id, g1, g2);
-        if (c && (!c0 || b1 != g1 || b2 != g2))
-            throw std::domain_error("a row closing a branch the grid has open, or moving one");
-        img.br_closed.push_back(c ? 1 : 0);
+        const bool moved = c && (!c0 || b1 != g1 || b2 != g2);
+        if (moved) {
+            bool regulated = false;
+            for (const auto& gr : grid_groups)
+                regulated = regulated || (trafo && std::find(gr.trafos.begin(), gr.trafos.end(), id) != gr.trafos.end());
+            if (regulated)
+                throw std::domain_error("a row closing or moving a transformer TransformerVoltageControl regulates");
+            img.mv_b1.push_back(b1);
+            img.mv_b2.push_back(b2);
+        }
+        img.br_closed.push_back(c && !moved ? 1 : 0);
         if (c) closed.push_back(TvcBranch{b1, b2, trafo ? id : -1});
     }
     // the freeze's static half (tvc_freeze, the dynamic tests left to the device)
@@ -4227,6 +4271,17 @@ void Ls2gOuterModel::device_tvc_image(const SlotState& st, DeviceSlotImage& img)
 // is the grid's filtered (filtered_bus_q_plan, as its load builds it); the same moves as last
 // time keep the tables.
 bool Ls2gOuterModel::device_prepare_rows(const RowOverrides& ov)
+{
+    // room for the branches a row closes or moves; never shrunk
+    size_t most = 0;
+    for (const auto& ends : ov.branch_ends) most = std::max(most, ends.size());
+    const bool grows = static_cast<int>(most) > dev_n_mv_;
+    if (grows) dev_n_mv_ = static_cast<int>(most);
+    const bool gens = device_prepare_gen_moves(ov);
+    return gens || grows;
+}
+
+bool Ls2gOuterModel::device_prepare_gen_moves(const RowOverrides& ov)
 {
     const bool had = rl_dev_ != nullptr;
     bool any_move = false;
@@ -4746,6 +4801,7 @@ DeviceTables Ls2gOuterModel::device_tables() const
         t.n_tvg = static_cast<int>(t.tvg_ptr.size()) - 1;
         t.n_gt = static_cast<int>(t.gt_trafo.size());
         t.n_br = static_cast<int>(t.br_b1.size());
+        t.n_mv = t.has_tvc ? dev_n_mv_ : 0;
     }
     t.dist = dist_ ? 1 : 0;
     t.ds_reserved = ds_reserved_ ? 1 : 0;

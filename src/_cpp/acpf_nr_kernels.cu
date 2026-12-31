@@ -245,6 +245,31 @@ __global__ void apply_bus_mask_kernel(
     d_F[static_cast<ptrdiff_t>(slot) * dim_J + row] = cuda_real_type(0);
 }
 
+__global__ void zero_masked_steps_kernel(
+          cuda_real_type* __restrict__ d_dx,
+    const int*            __restrict__ d_mask_slot,
+    const int*            __restrict__ d_mask_diag,
+    const int*            __restrict__ d_J_inner,
+    int dim_J, int n_entries)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= n_entries || d_mask_diag[tid] < 0) return;
+    d_dx[static_cast<ptrdiff_t>(d_mask_slot[tid]) * dim_J + d_J_inner[d_mask_diag[tid]]] = cuda_real_type(0);
+}
+
+__global__ void zero_pinned_steps_kernel(
+          cuda_real_type* __restrict__ d_dx,
+    const unsigned char*  __restrict__ d_pin,
+    const int*            __restrict__ d_pin_diag,
+    const int*            __restrict__ d_J_inner,
+    int n_pin, int dim_J, int batch)
+{
+    const ptrdiff_t tid = static_cast<ptrdiff_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= static_cast<ptrdiff_t>(batch) * n_pin || !d_pin[tid]) return;
+    const int diag = d_pin_diag[tid % n_pin];
+    if (diag >= 0) d_dx[(tid / n_pin) * dim_J + d_J_inner[diag]] = cuda_real_type(0);
+}
+
 // =============================================================================
 // apply_J_overrides_kernel
 // =============================================================================

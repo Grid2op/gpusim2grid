@@ -39,6 +39,7 @@
 #include "../diagnostics.hpp"
 #include "../contingency/batch_driver_config.hpp"
 #include "../contingency/tail_config.hpp"
+#include "../outer/outer_hook.hpp"         // BranchEnds
 #include "multi_grid_inputs.hpp"          // MultiGridInputs
 #include "multi_grid_rows.hpp"            // SnapshotGraph
 
@@ -201,6 +202,8 @@ private:
     std::vector<std::vector<int>>                row_loads_, row_gens_;  // per row, own ids
     std::vector<std::vector<int>>                row_pv_to_pq_;          // per row, own buses it releases
     std::vector<std::vector<std::pair<int, int>>> row_gen_bus_;          // per row, (generator, own bus) it moves
+    std::vector<std::vector<std::pair<int, int>>> row_load_bus_;         // per row, (load, own bus) it moves
+    std::vector<std::vector<outer::BranchEnds>>  row_branch_ends_;       // per row, own ids and buses
     std::vector<std::vector<int>>                row_vc_tripped_;        // per row, own ledger controllers
     std::vector<std::vector<std::pair<int, std::complex<double>>>> row_sbus_;   // per row, union buses
     std::vector<std::string>                     row_reason_;

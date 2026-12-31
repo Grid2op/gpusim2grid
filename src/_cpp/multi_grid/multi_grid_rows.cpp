@@ -87,6 +87,7 @@ SnapshotRows build_snapshot_rows(const SnapshotGraph& g, const MaskConfig& union
     sized(L.gens, "gens"); sized(L.triplets, "triplets"); sized(L.blocks, "blocks"); sized(L.reasons, "reasons");
     sized(L.empty_buses, "empty_buses"); sized(L.sbus, "sbus"); sized(L.pv_release, "pv_release");
     sized(L.pv_set, "pv_set"); sized(L.gen_bus, "gen_bus");
+    sized(L.load_bus, "load_bus");
     const int n_graph = g.n_graph >= 0 ? g.n_graph : n_own;
     static const std::vector<int> none;
     const auto at = [&none](const std::vector<std::vector<int>>& v, size_t r) -> const std::vector<int>& {

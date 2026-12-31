@@ -173,6 +173,8 @@ struct NrIterBuffers {
     // null / counts 0 when the mode is off → the masking launches are skipped
     // and the feature-free / legacy path stays bit-identical.
     const int*             d_J_outer_mask = nullptr;   // [dim_J+1] shared J skeleton outer
+    const int*             d_J_inner_mask = nullptr;   // [nnz_J] its columns: the unknown an identity row
+                                                       // holds (nr_zero_held_steps); null: not zeroed
     const int*             d_mask_slot    = nullptr;   // [n_mask_rows]
     const int*             d_mask_row     = nullptr;   // [n_mask_rows]
     const int*             d_mask_diag    = nullptr;   // [n_mask_rows]
@@ -566,6 +568,23 @@ inline void nr_apply_J_masks(const NrIterBuffers& buf,
     nr_apply_bus_mask(buf, nnz_J, dim_J, batch, cs);
 }
 
+// After the solve: the step of every unknown an identity row holds is 0, exactly. Its equation
+// (dx = 0) has no residual left to correct it by: what an inexact solve (cuDSS perturbs small
+// pivots) leaves there would move a held |V| for good, the row still reported converged.
+inline void nr_zero_held_steps(const NrIterBuffers& buf, int dim_J, int batch, cudaStream_t cs)
+{
+    if (buf.d_J_inner_mask == nullptr) return;
+    if (buf.n_mask_rows > 0)
+        zero_masked_steps_kernel<<<(buf.n_mask_rows + BS - 1) / BS, BS, 0, cs>>>(
+            buf.d_dx, buf.d_mask_slot, buf.d_mask_diag, buf.d_J_inner_mask, dim_J, buf.n_mask_rows);
+    if (buf.n_oc_pin > 0)
+        zero_pinned_steps_kernel<<<nr_grid_size((long long)batch * buf.n_oc_pin, BS), BS, 0, cs>>>(
+            buf.d_dx, buf.d_oc_pin, buf.d_oc_pin_diag, buf.d_J_inner_mask, buf.n_oc_pin, dim_J, batch);
+    if (buf.n_sn_pin > 0)
+        zero_pinned_steps_kernel<<<nr_grid_size((long long)batch * buf.n_sn_pin, BS), BS, 0, cs>>>(
+            buf.d_dx, buf.d_sn_pin, buf.d_sn_pin_diag, buf.d_J_inner_mask, buf.n_sn_pin, dim_J, batch);
+}
+
 // -----------------------------------------------------------------------------
 // nr_fill_J_at_current_V
 //
@@ -762,6 +781,7 @@ inline void nr_iter_step_correct(
     // ⑤  Solve: d_dx = J⁻¹ · d_F
     timer.start();
     dss.solve(dss_A, dss_x, dss_b);
+    nr_zero_held_steps(buf, dim_J, actual_batch, cs);
     t.t_solve += timer.stop_ms();
 
     // ⑤b Step-scaling (MaxVoltageChange), if enabled -- rescale the WHOLE dx

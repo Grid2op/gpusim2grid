@@ -45,8 +45,8 @@ from ._reactive_limits import ReactiveLimitsStatus
 from ._scheduling import RowStatus, check_linear_solver_args, positive_int
 from ._strategies import (
     BranchY,
+    HeldElements,
     ResultRows,
-    RowBranch,
     RowMap,
     StrategyCondition,
     TopologyContext,
@@ -54,6 +54,7 @@ from ._strategies import (
     UnionPlan,
     compile_action,
     gc_paused,
+    held_elements,
     plan_union,
     strategy_row,
     topology_context,
@@ -1238,6 +1239,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         session_release: list[list[int]] = [[] for _ in ctg]
         session_pv: list[list[tuple[int, float]]] = [[] for _ in ctg]
         session_gen_bus: list[list[tuple[int, int]]] = [[] for _ in ctg]
+        session_load_bus: list[list[tuple[int, int]]] = [[] for _ in ctg]
         # the branches whose block or ends a session row changes (its own block: the current
         # check, the flows and the max loading use it): session row, branch, y, from, to
         own_row: list[int] = []
@@ -1247,10 +1249,12 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         # per session row, the session row of its contingency (-1: a contingency row)
         session_parent: list[int] = [-1] * n_ctg
         off: int = n_ctg
+        held = (held_elements(self._grid, self.outer_loops, self.compute_physical_violations)
+                if self._grid is not None and self._strategies else HeldElements())
         for k, (ci, acts) in enumerate(self._strategies):
             assert self._branch_args is not None  # set by set_actions
             bf, bt = self._branch_args[0], self._branch_args[1]
-            row = strategy_row(ctg[ci], [self._compiled[a] for a in acts], n_lines, bf, bt, topo)
+            row = strategy_row(ctg[ci], [self._compiled[a] for a in acts], n_lines, bf, bt, topo, held)
             if row.elements is None:
                 reasons[off + k] = row.reason
                 continue
@@ -1262,13 +1266,9 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             session_release.append(row.pv_release)
             session_pv.append(row.pv_set)
             session_gen_bus.append(row.gen_bus)
+            session_load_bus.append(row.load_bus)
             session_parent.append(ci)
-            changed: dict[int, RowBranch] = {b: (y, int(bf[b]), int(bt[b])) for b, y in row.branch_y.items()}
-            if row.branch_ends:
-                assert topo is not None  # moves run on the union pattern
-                changed.update({b: (row.branch_ends_y.get(b, topo.branch_y[b]), f2, t2)
-                                for b, (f2, t2) in row.branch_ends.items()})
-            for b, (y, f2, t2) in changed.items():
+            for b, (y, f2, t2) in row.blocks.items():
                 own_row.append(len(session_rows) - 1)
                 own_branch.append(b)
                 own_y.append(y)
@@ -1287,6 +1287,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             session.add_row_sbus_deltas(session_sbus)
         if any(session_release) or any(session_pv) or any(session_gen_bus):
             session.set_row_pv_moves(session_release, session_pv, session_gen_bus)
+        if self.outer_loops and any(session_load_bus):
+            session.set_row_load_bus(session_load_bus)
         self._inner.batch_size = int(batch_size)
         if stream:
             # the condition and the warm start on the device: each strategy from its own

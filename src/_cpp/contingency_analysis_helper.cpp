@@ -986,6 +986,14 @@ void compute_component_masks(
         ctg.stranded_groups.clear();
         ctg.empty_effective = effective_empty(ctg, n_graph, n_total);
         if (ctg.skip) { ctg.disconnected = true; continue; }
+        // its moves leave the angle reference empty: as when it is islanded (below), no value-only way
+        // to solve the row
+        if (!cfg.is_reference_bus.empty() &&
+            std::any_of(ctg.empty_effective.begin(), ctg.empty_effective.end(),
+                        [&](int b) { return cfg.is_reference_bus[static_cast<size_t>(b)] != 0; })) {
+            ctg.disconnected = true;
+            continue;
+        }
         merged_deltas(ctg, acc);
 
         if (row_has_moves(ctg, values, n_graph, acc)) {

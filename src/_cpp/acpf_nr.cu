@@ -472,6 +472,7 @@ static NrIterBuffers make_single_system_buffers(AcPfNrState& s)
     // with slot 0; no-op (null / 0) on every un-extended ledger.
     if (s.n_pin > 0) {
         buf.d_J_outer_mask = thrust::raw_pointer_cast(s.d_J_outer.data());
+        buf.d_J_inner_mask = thrust::raw_pointer_cast(s.d_J_inner.data());
         buf.d_mask_slot    = thrust::raw_pointer_cast(s.d_pin_slot.data());
         buf.d_mask_row     = thrust::raw_pointer_cast(s.d_pin_row.data());
         buf.d_mask_diag    = thrust::raw_pointer_cast(s.d_pin_diag.data());

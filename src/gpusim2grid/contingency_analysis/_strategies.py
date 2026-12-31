@@ -11,7 +11,9 @@ the batch cannot do yet is reported per row (``""`` = runs), never raised for th
 
 - a load, a generator, a static generator, a shunt or a storage unit the grid holds disconnected
   put back on a bus (a branch open at one end or both can be closed);
-- the moves of ``_MOVE_UNSUPPORTED`` / ``_gen_move_unsupported``.
+- the moves of ``_MOVE_UNSUPPORTED`` / ``_gen_move_unsupported``;
+- a change of what the outer loops or the physical checks hold (``HeldElements``);
+- moves leaving the angle reference's bus empty.
 
 An element its contingency trips stays out whatever the actions do with it.
 
@@ -74,6 +76,7 @@ ResultRowsLike = ResultRows | Literal["ALL", "CONTINGENCIES", "STRATEGIES"]
 __all__ = [
     "BranchY",
     "CompiledAction",
+    "HeldElements",
     "RowBranch",
     "RowMap",
     "ResultRows",
@@ -85,6 +88,7 @@ __all__ = [
     "TrafoScratch",
     "compile_action",
     "gc_paused",
+    "held_elements",
     "strategy_row",
 ]
 
@@ -107,19 +111,52 @@ _SLOT: dict[str, int] = {"shunt_bus": 1, "load_bus": 2, "gen_bus": 3, "sgen_bus"
 
 
 @dataclasses.dataclass(frozen=True)
+class BranchBlocks:
+    """A branch's admittance as the grid stamps it now (``stamped``) and with both its ends closed
+    (``closed``, the raw ``yac_*``, on purpose: the effective ones are 0, or Kron-reduced onto the
+    closed end, while an end is open)."""
+
+    stamped: BranchY
+    closed: BranchY
+
+    def with_ends(self, now: tuple[int, int], ends: tuple[int, int]) -> BranchY:
+        """The admittance with these (from, to) ends, -1 for an open one, ``now`` being the grid's:
+        the stamped one if the same ends are open there, else the closed one, Kron-reduced onto the
+        end left."""
+        closed1, closed2 = ends[0] >= 0, ends[1] >= 0
+        if (closed1, closed2) == (now[0] >= 0, now[1] >= 0):
+            return self.stamped
+        y11, y12, y21, y22 = self.closed
+        if closed1 and closed2:
+            return self.closed
+        if closed1:
+            return (y11 - y12 * y21 / y22 if y22 != 0 else y11, 0j, 0j, 0j)
+        if closed2:
+            return (0j, 0j, 0j, y22 - y21 * y12 / y11 if y11 != 0 else y22)
+        return (0j, 0j, 0j, 0j)
+
+
+@dataclasses.dataclass(frozen=True)
+class BranchValue:
+    """A branch an action gives another ratio or angle: its admittance now and after."""
+
+    base: BranchBlocks
+    new: BranchBlocks
+
+
+@dataclasses.dataclass(frozen=True)
 class CompiledAction:
     """An action read against the grid's current state.
 
     ``trips``: what it disconnects, as the ten contingency lists (one-end openings in the side
     lists); ``placed``: the element ends it puts on a bus (also on the bus they are on: that
-    is a no-op, but not on an element its contingency trips); ``branch_y``: the new admittance
-    of the branches whose values it changes (lines then transformers numbering; ``base_y`` their
-    admittance now); ``unsupported``: why a row with it cannot run yet (``""``: it can)."""
+    is a no-op, but not on an element its contingency trips); ``values``: the branches whose
+    admittance it changes (lines then transformers numbering); ``unsupported``: why a row with it
+    cannot run yet (``""``: it can)."""
 
     trips: CtgElements
     placed: frozenset[ElementRef]
-    branch_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
-    base_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
+    values: dict[int, BranchValue] = dataclasses.field(default_factory=dict[int, "BranchValue"])
     #: element ends it moves to another bus, and the open branch ends it closes: {end: global bus}
     moves: dict[ElementRef, int] = dataclasses.field(default_factory=dict[ElementRef, int])
     #: the injection (pu, generator convention) of every load / static generator it moves
@@ -230,8 +267,7 @@ def compile_action(
             injection[(name, el)] = complex(sg.target_p_mw, sg.target_q_mvar) / sn_mva
         elif name == "shunt_bus":
             shunt_y[el] = _shunt_admittance(grid, el)
-    branch_y: dict[int, BranchY] = {}
-    base_y: dict[int, BranchY] = {}
+    values: dict[int, BranchValue] = {}
     trafos = grid.get_trafos()
     changed: set[int] = {el for el, r in action.trafo_ratio.items() if r != trafos[el].ratio}
     changed |= {
@@ -243,12 +279,11 @@ def compile_action(
         # lightsim2grid's own admittance after the change (on a copy: the grid is left as it is)
         new_trafos = (scratch if scratch is not None else TrafoScratch(grid)).trafos_after(action)
         for el in sorted(changed):
-            branch_y[n_lines + el] = _y(new_trafos[el])
-            base_y[n_lines + el] = _y(trafos[el])
+            values[n_lines + el] = BranchValue(_blocks(trafos[el]), _blocks(new_trafos[el]))
     asked: dict[ElementRef, float] = {(name, el): bus for name, el, bus in action.bus_items()}
     asked.update({(name, el): v for name in VALUE_FIELDS for el, v in getattr(action, name).items()})
     lists: CtgElements = tuple(sorted(set(t)) for t in trips)
-    return CompiledAction(lists, frozenset(placed), branch_y, base_y, moves, injection, shunt_y, gen_vm, why,
+    return CompiledAction(lists, frozenset(placed), values, moves, injection, shunt_y, gen_vm, why,
                           asked)
 
 
@@ -332,20 +367,11 @@ def gc_paused() -> Generator[None, None, None]:
             gc.enable()
 
 
-def _y(branch: LineInfo | TrafoInfo) -> BranchY:
-    return (
-        complex(branch.yac_eff_11),
-        complex(branch.yac_eff_12),
-        complex(branch.yac_eff_21),
-        complex(branch.yac_eff_22),
-    )
-
-
-def _y_closed(branch: LineInfo | TrafoInfo) -> BranchY:
-    """The branch's admittance with both ends closed, whatever its state now: what the batch stamps
-    when an action closes it. The raw ``yac_*``, on purpose -- the effective ones (``_y``) are 0, or
-    Kron-reduced onto the closed end, while an end is open."""
-    return (complex(branch.yac_11), complex(branch.yac_12), complex(branch.yac_21), complex(branch.yac_22))
+def _blocks(branch: LineInfo | TrafoInfo) -> BranchBlocks:
+    return BranchBlocks(
+        (complex(branch.yac_eff_11), complex(branch.yac_eff_12),
+         complex(branch.yac_eff_21), complex(branch.yac_eff_22)),
+        (complex(branch.yac_11), complex(branch.yac_12), complex(branch.yac_21), complex(branch.yac_22)))
 
 
 def _ctg_ends(ctg: Sequence[Collection[int]], n_lines: int) -> set[ElementRef]:
@@ -493,33 +519,18 @@ class TopologyContext:
     #: -1 at an end open in the base case
     branch_from: IntArray
     branch_to: IntArray
-    branch_y: list[BranchY]
-    #: with both ends closed, whatever their state in the base case (see _y_closed)
-    branch_y_closed: list[BranchY]
+    branch_y: list[BranchBlocks]
     occupancy: IntArray
     me_to_solver: IntArray
     current: dict[ElementRef, int]
     #: solver bus -> the machines holding its voltage in the base case (see _regulators)
     regulators: dict[int, frozenset[ElementRef]] = dataclasses.field(
         default_factory=dict[int, frozenset[ElementRef]])
+    #: the solver bus of the angle reference (-1: unknown)
+    reference: int = -1
 
     def solver(self, g: int) -> int:
         return self.plan.solver_of_global[g] if g in self.plan.solver_of_global else int(self.me_to_solver[g])
-
-    def block(self, b: int, ends: tuple[int, int]) -> BranchY:
-        """Branch ``b``'s admittance with these (from, to) ends, -1 for an open one: the base case's
-        own if the same ends are open there, else the closed one, Kron-reduced onto the end left."""
-        closed1, closed2 = ends[0] >= 0, ends[1] >= 0
-        if (closed1, closed2) == (self.branch_from[b] >= 0, self.branch_to[b] >= 0):
-            return self.branch_y[b]
-        y11, y12, y21, y22 = self.branch_y_closed[b]
-        if closed1 and closed2:
-            return (y11, y12, y21, y22)
-        if closed1:
-            return (y11 - y12 * y21 / y22 if y22 != 0 else y11, 0j, 0j, 0j)
-        if closed2:
-            return (0j, 0j, 0j, y22 - y21 * y12 / y11 if y11 != 0 else y22)
-        return (0j, 0j, 0j, 0j)
 
 
 def topology_context(
@@ -534,9 +545,9 @@ def topology_context(
     branches: list[LineInfo | TrafoInfo] = [*grid.get_lines(), *grid.get_trafos()]
     current = current_buses(grid)
     branch_from, branch_to = _live_ends(current, n_lines, branch_from, branch_to)
-    return TopologyContext(plan, n_lines, branch_from, branch_to, [_y(b) for b in branches],
-                           [_y_closed(b) for b in branches], occupancy, me_to_solver, current,
-                           _regulators(grid, me_to_solver))
+    return TopologyContext(plan, n_lines, branch_from, branch_to, [_blocks(b) for b in branches],
+                           occupancy, me_to_solver, current, _regulators(grid, me_to_solver),
+                           int(np.asarray(grid.get_slack_ids_solver())[0]))
 
 
 def _regulators(grid: LSGrid, me_to_solver: IntArray) -> dict[int, frozenset[ElementRef]]:
@@ -574,28 +585,105 @@ def _regulators(grid: LSGrid, me_to_solver: IntArray) -> dict[int, frozenset[Ele
 class StrategyRow:
     """The session row of a strategy: ``elements`` (the ten contingency lists, ``None`` when it
     cannot run, ``reason`` saying why), ``triplets`` (its Ybus value changes, subtracted) and
-    ``branch_y`` (the new admittance of the branches it changes, for its flows)."""
+    ``blocks`` (the admittance and the solver buses, -1 for an open end, of the branches whose value or
+    ends it changes, for their flows)."""
 
     elements: CtgElements | None
     triplets: list[Triplet] = dataclasses.field(default_factory=list[Triplet])
-    branch_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
+    blocks: dict[int, RowBranch] = dataclasses.field(default_factory=dict[int, RowBranch])
     reason: str = ""
     #: BASE buses its moves leave with no element: always masked (a spare bus the row does not
     #: use is masked by the session itself, so it is never listed here)
     empty_buses: list[int] = dataclasses.field(default_factory=list[int])
     #: (bus, dS pu) added to the row's Sbus (moved injections)
     sbus: list[tuple[int, complex]] = dataclasses.field(default_factory=list[tuple[int, complex]])
-    #: the new (from, to) solver buses of the branches its moves move (for their flows)
-    branch_ends: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict[int, tuple[int, int]])
-    #: the admittance of the moved branches whose block is not the base one (an end closed by the
-    #: row, or opened by it with the other end moved: Kron-reduced onto it), for their flows
-    branch_ends_y: dict[int, BranchY] = dataclasses.field(default_factory=dict[int, BranchY])
     #: base PV buses its moved generators leave without a regulator (PQ on this row)
     pv_release: list[int] = dataclasses.field(default_factory=list[int])
     #: (bus, |V| pu) its moved generators hold PV
     pv_set: list[tuple[int, float]] = dataclasses.field(default_factory=list[tuple[int, float]])
     #: (generator, solver bus) of every generator it moves (the outer loops see it there)
     gen_bus: list[tuple[int, int]] = dataclasses.field(default_factory=list[tuple[int, int]])
+    #: the same for the loads
+    load_bus: list[tuple[int, int]] = dataclasses.field(default_factory=list[tuple[int, int]])
+
+
+@dataclasses.dataclass(frozen=True)
+class HeldElements:
+    """What the session keeps at the grid's own buses and values, whatever a row does with it: a row
+    changing one of them would come back as if it had not, so it is refused (``strategy_row``)."""
+
+    #: transformers and shunts the outer loops re-stamp from the grid's values (BranchControl,
+    #: ShuntControl); one the row opens is left alone by its loop
+    loop_trafos: frozenset[int] = frozenset()
+    loop_shunts: frozenset[int] = frozenset()
+    #: the phase shifters of ``loop_trafos`` whose active power PhaseControl leaves alone in the grid,
+    #: which their transformer alone holds together: its solve reserved no angle unknown for them, so
+    #: a row giving them another path (they regulate there) cannot run
+    idle_shifters: frozenset[int] = frozenset()
+    #: generators of the physical checks' plans (reactive capability per bus, PQ -> PV release)
+    checked_gens: frozenset[int] = frozenset()
+
+
+def held_elements(grid: LSGrid, outer_loops: bool, physical_checks: bool) -> HeldElements:
+    """``HeldElements`` of a solved grid. The loops' are the ones its solve reserved
+    (lightsim2grid's ``OuterControlLayout``): a tap changer flagged regulating whose loop is not on the
+    grid is a fixed transformer."""
+    trafos: set[int] = set()
+    shunts: set[int] = set()
+    idle: set[int] = set()
+    if outer_loops:
+        from lightsim2grid.lightsim2grid_cpp import RegulationMode
+
+        layout = grid.get_algo().get_outer_control_layout()
+        trafos = {int(b.trafo) for b in layout.branches}
+        shunts = {int(sh) for c in layout.shunts for sh in c.shunts}
+        infos = grid.get_trafos()
+        idle = {int(b.trafo) for b in layout.branches if b.phase and not b.shift_column
+                and infos[int(b.trafo)].phase_regulation_mode == RegulationMode.ACTIVE_POWER}
+    gens = {int(g.id) for g in grid.get_generators() if g.voltage_regulator_on or g.can_be_pv} \
+        if physical_checks else set[int]()
+    return HeldElements(frozenset(trafos), frozenset(shunts), frozenset(idle), frozenset(gens))
+
+
+def _woken_shifter(ends: Collection[tuple[int, tuple[int, int]]], idle: Collection[int], n_lines: int) -> int:
+    """The first of the ``idle`` transformers whose two ends another path joins, among the row's
+    branches closed at both ends (``(branch, (from, to))``); -1: none."""
+    at = dict(ends)
+    for tr in sorted(idle):
+        if n_lines + tr not in at:
+            continue   # the row opens it
+        parent: dict[int, int] = {}
+
+        def root(x: int, parent: dict[int, int] = parent) -> int:
+            while parent.setdefault(x, x) != x:
+                x = parent[x]
+            return x
+
+        for b, (f, t) in ends:
+            if b != n_lines + tr:
+                parent[root(f)] = root(t)
+        f, t = at[n_lines + tr]
+        if root(f) == root(t):
+            return tr
+    return -1
+
+
+def _held_unsupported(
+    changed: Collection[int], moves: Collection[ElementRef], held: HeldElements, n_lines: int
+) -> str:
+    """Why a row changing the block or the ends of the branches ``changed`` (those it opens left out) and
+    moving ``moves`` cannot run, because of what the session holds ("" when it can)."""
+    for b in sorted(changed):
+        if b - n_lines in held.loop_trafos:
+            return (f"changes transformer {b - n_lines}, whose tap changer an outer loop regulates from the "
+                    "grid's own values and buses: not supported yet")
+    for name, el in sorted(moves):
+        if name == "shunt_bus" and el in held.loop_shunts:
+            return f"moves shunt {el}, whose sections an outer loop regulates at its bus: not supported yet"
+        if name == "gen_bus" and el in held.checked_gens:
+            return (f"moves generator {el}, which the physical checks (compute_physical_violations) watch at "
+                    "its bus: not supported yet")
+    return ""
 
 
 def strategy_row(
@@ -605,10 +693,12 @@ def strategy_row(
     branch_from: IntArray,
     branch_to: IntArray,
     topo: TopologyContext | None = None,
+    held: HeldElements | None = None,
 ) -> StrategyRow:
     """The session row of a strategy: its contingency's elements and its actions' trips, and the
     Ybus changes of the branch values its actions set (``branch_from`` / ``branch_to``: solver
-    buses of every branch, -1 for a Kron-reduced end)."""
+    buses of every branch, -1 for a Kron-reduced end; ``held``: what the session cannot see changed)."""
+    held = HeldElements() if held is None else held
     for a in actions:
         if a.unsupported:
             return StrategyRow(None, reason=a.unsupported)
@@ -633,25 +723,15 @@ def strategy_row(
     lists[0] = both
     lists[4] -= both
     lists[5] -= both
-    # branch values: a branch the row opens keeps no admittance to change
-    opened: set[int] = lists[0] | lists[4] | lists[5]
-    branch_y: dict[int, BranchY] = {}
-    base_y: dict[int, BranchY] = {}
+    # branch values: a branch the row opens at both ends keeps no admittance to change
+    values: dict[int, BranchValue] = {}
     for a in actions:
-        for b, y in a.branch_y.items():
-            if b in opened:
+        for b, v in a.values.items():
+            if b in lists[0]:
                 continue
-            if b in branch_y and branch_y[b] != y:
-                return StrategyRow(None, reason=f"two of its actions set different values on branch {b}")
-            branch_y[b] = y
-            base_y[b] = a.base_y[b]
-    triplets: list[Triplet] = []
-    for b, y in branch_y.items():
-        f, t = int(branch_from[b]), int(branch_to[b])
-        for (i, j), y0, y1 in zip(((f, f), (f, t), (t, f), (t, t)), base_y[b], y, strict=False):
-            if i >= 0 and j >= 0:
-                d = y0 - y1  # subtracted from the row's Ybus: base - new
-                triplets.append((i, j, d.real, d.imag))
+            if values.setdefault(b, v) != v:
+                return StrategyRow(None, reason=f"two of its actions set different values on branch {b} "
+                                                "(one action may set its ratio and its angle)")
     # bus moves (step B.2) and closed ends: stamps from the old ends to the new, moved injections,
     # empty buses
     moves: dict[ElementRef, int] = {}
@@ -667,53 +747,78 @@ def strategy_row(
             moves[ref] = g
         injection.update(a.injection)
         shunt_y.update(a.shunt_y)
-    if not moves:
-        return StrategyRow(tuple(sorted(x) for x in lists), triplets, branch_y)
-    if topo is None:
+    opened: set[int] = lists[0] | lists[4] | lists[5]
+    moved_branches = {el + (n_lines if name.startswith("trafo") else 0)
+                      for name, el in moves if name.startswith(("line", "trafo"))}
+    why = _held_unsupported((values.keys() | moved_branches) - opened, moves, held, n_lines)
+    if why:
+        return StrategyRow(None, reason=why)
+    if moves and topo is None:
         return StrategyRow(None, reason="bus moves need the union pattern of the batch")
-    occupancy: IntArray = topo.occupancy.copy()
-    sbus: list[tuple[int, complex]] = []
-    moved = _moved_branch_ends(moves, topo.n_lines, topo.branch_from, topo.branch_to, topo.solver)
-    branch_ends: dict[int, tuple[int, int]] = {}
-    branch_ends_y: dict[int, BranchY] = {}
-    left: set[int] = set()  # the base buses its moves take an element end off
-    for b, (f2, t2) in moved.items():
+    moved: dict[int, tuple[int, int]] = {}
+    if topo is not None:
+        moved = _moved_branch_ends(moves, n_lines, topo.branch_from, topo.branch_to, topo.solver)
+    # every branch the row changes, its value, its ends or both: its block out of the ends it has once
+    # the row's trips are applied, the new one in at its new ends (-1: open)
+    triplets: list[Triplet] = []
+    blocks: dict[int, RowBranch] = {}
+    ends_changed: list[tuple[int, int]] = []  # (old, new) solver bus of every branch end
+    for b in sorted(moved.keys() | values.keys()):
         if b in lists[0]:
-            continue  # the row trips it: nothing left to move
-        if b in branch_y:
-            return StrategyRow(None, reason=f"branch {b} is moved and its value changed by one strategy")
-        f, t = int(topo.branch_from[b]), int(topo.branch_to[b])
+            continue  # the row trips it: nothing left to change
+        base_ends = f, t = int(branch_from[b]), int(branch_to[b])
+        f2, t2 = moved.get(b, base_ends)
         open_side: int = 1 if b in lists[4] else 2 if b in lists[5] else 0
         if open_side:
-            # opened at one end by the row (its actions or its contingency), moved or closed at the
-            # other: the session's one-end trip leaves the block of the ends still closed
-            # (append_one_side_trips), changed below. The branch stays one of the row's opened
-            # ones (flows, the outer loops' view).
-            kind, el = ("line", b) if b < topo.n_lines else ("trafo", b - topo.n_lines)
+            # opened at one end by the row (its actions or its contingency): the session's one-end trip
+            # leaves the block of the ends still closed (append_one_side_trips), changed below. The
+            # branch stays one of the row's opened ones (flows, the outer loops' view).
+            kind, el = ("line", b) if b < n_lines else ("trafo", b - n_lines)
             if (f"{kind}_bus{open_side}", el) in moves:
                 return StrategyRow(
                     None, reason=f"{kind}_bus{open_side}[{el}] is both opened and moved by its actions")
             f, f2 = (-1, -1) if open_side == 1 else (f, f2)
             t, t2 = (-1, -1) if open_side == 2 else (t, t2)
-        # out of the ends it has once the row's trips are applied, onto its new ones (-1: open)
-        y_new: BranchY = topo.block(b, (f2, t2))
-        for (i, j), yv in zip(((f, f), (f, t), (t, f), (t, t)), topo.block(b, (f, t)), strict=True):
+        if (f, t) == (-1, -1) == (f2, t2):
+            continue  # its last closed end opened
+        if b in values:
+            base, new = values[b].base, values[b].new
+        else:
+            assert topo is not None  # moved: there are moves
+            base = new = topo.branch_y[b]
+        y_old, y_new = base.with_ends(base_ends, (f, t)), new.with_ends(base_ends, (f2, t2))
+        for (i, j), y0, y1 in zip(((f, f), (f, t), (t, f), (t, t)), y_old, y_new, strict=True):
             if i >= 0 and j >= 0:
-                triplets.append((i, j, yv.real, yv.imag))  # subtracted
-        for (i, j), yv in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y_new, strict=True):
-            if i >= 0 and j >= 0:
-                triplets.append((i, j, -yv.real, -yv.imag))  # added
-        branch_ends[b] = (f2, t2)
-        if y_new != topo.branch_y[b]:
-            branch_ends_y[b] = y_new
-        for old, new in ((f, f2), (t, t2)):
-            if old == new:
-                continue
-            if new >= 0:
-                occupancy[new] += 1
-            if old >= 0:
-                occupancy[old] -= 1
-                left.add(old)
+                d = y0 - y1 if (f, t) == (f2, t2) else y0
+                triplets.append((i, j, d.real, d.imag))  # subtracted
+        if (f, t) != (f2, t2):
+            for (i, j), y1 in zip(((f2, f2), (f2, t2), (t2, f2), (t2, t2)), y_new, strict=True):
+                if i >= 0 and j >= 0:
+                    triplets.append((i, j, -y1.real, -y1.imag))  # added
+        blocks[b] = (y_new, f2, t2)
+        ends_changed += [(f, f2), (t, t2)]
+    if topo is None or not moves:
+        return StrategyRow(tuple(sorted(x) for x in lists), triplets, blocks)
+    if held.idle_shifters and moved:
+        now = [(b, blocks[b][1:] if b in blocks else (int(branch_from[b]), int(branch_to[b])))
+               for b in range(len(branch_from)) if b not in opened]
+        tr = _woken_shifter([(b, e) for b, e in now if min(e) >= 0], held.idle_shifters, n_lines)
+        if tr >= 0:
+            return StrategyRow(None, reason=f"gives another path to the flow of transformer {tr}, whose "
+                                            "phase shifter has no active power control in the grid's own "
+                                            "topology (it alone connects its two sides there): not "
+                                            "supported yet")
+    occupancy: IntArray = topo.occupancy.copy()
+    sbus: list[tuple[int, complex]] = []
+    left: set[int] = set()  # the base buses its moves take an element end off
+    for old, new_bus in ends_changed:
+        if old == new_bus:
+            continue
+        if new_bus >= 0:
+            occupancy[new_bus] += 1
+        if old >= 0:
+            occupancy[old] -= 1
+            left.add(old)
     for (name, el), g in moves.items():
         if name.startswith(("line", "trafo")):
             continue
@@ -737,13 +842,18 @@ def strategy_row(
     # the base buses its moves empty (the spares are masked by the session unless used); a bus
     # its trips alone empty is left to the session, as on its contingency's row
     empty = [b for b in sorted(left) if b < topo.plan.n_solver and occupancy[b] <= 0]
+    if topo.reference in empty:
+        # every row shares the grid's angle reference (its bus has no angle unknown): no equation
+        # would set the row's angles
+        return StrategyRow(None, reason=f"leaves nothing on solver bus {topo.reference}, the angle reference "
+                                        "(LSGrid.set_angle_ref_bus chooses another): not supported yet")
     pv_release, pv_set, why = _voltage_control_of_moves(moves, gen_vm, lists, topo)
     if why:
         return StrategyRow(None, reason=why)
     gen_bus = sorted((el, topo.solver(g)) for (name, el), g in moves.items() if name == "gen_bus")
-    return StrategyRow(tuple(sorted(x) for x in lists), triplets, branch_y, empty_buses=empty, sbus=sbus,
-                       branch_ends=branch_ends, branch_ends_y=branch_ends_y, pv_release=pv_release,
-                       pv_set=pv_set, gen_bus=gen_bus)
+    load_bus = sorted((el, topo.solver(g)) for (name, el), g in moves.items() if name == "load_bus")
+    return StrategyRow(tuple(sorted(x) for x in lists), triplets, blocks, empty_buses=empty, sbus=sbus,
+                       pv_release=pv_release, pv_set=pv_set, gen_bus=gen_bus, load_bus=load_bus)
 
 
 def _contradiction(actions: Sequence[CompiledAction], out_ends: set[ElementRef]) -> str:
@@ -758,7 +868,7 @@ def _contradiction(actions: Sequence[CompiledAction], out_ends: set[ElementRef])
             if asked.setdefault((name, el), v) == v:
                 continue
             ends = {("trafo_bus1", el), ("trafo_bus2", el)} if name in VALUE_FIELDS else {(name, el)}
-            if not ends & out_ends:
+            if not ends <= out_ends:  # open at one end, a transformer still has its values
                 what = "set different values on" if name in VALUE_FIELDS else "ask for different buses of"
                 return f"two of its actions {what} {name}[{el}]"
     return ""

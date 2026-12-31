@@ -143,6 +143,7 @@ struct DeviceTables {
     int has_tvc = 0, n_tvg = 0, n_gt = 0, n_br = 0, tv_use_initial = 0;
     std::vector<int>    tvg_ptr, tvg_bus, gt_trafo, gt_e, br_b1, br_b2, br_trafo, trafo_gt, pin_of_bus;
     std::vector<double> tvg_target, tvg_hdb;
+    int n_mv = 0;   // the most branches a row closes or moves to other buses (TransformerVoltageControl)
     std::vector<int>    slack_idx_of_bus;
     std::vector<double> ds_weight, ds_min_mw, ds_max_mw;
 
@@ -213,6 +214,8 @@ struct DeviceSlotImage {
     double tvc_limit = 0.;
     std::vector<unsigned char> tv_hidden, tv_enabled, tv_cand, tv_frozen, tv_susp, br_closed;
     std::vector<double> tv_ratios, tv_tvm, tv_load, tv_frozen_vm;
+    // the branches the row closes or moves (0 in br_closed) and their ends there, at most n_mv
+    std::vector<int> mv_b1, mv_b2;
     // the adjoint's (keep_final_jacobian): the units parked / their output as the last Newton solve
     // had them, [n units0]; each generator's capability slope recorded when its bus froze (pu per
     // MW, slope_set: one recorded), [n_gen]

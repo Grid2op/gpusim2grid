@@ -81,6 +81,7 @@ struct SnapshotRowLists {
     std::vector<std::vector<int>> pv_release;
     std::vector<std::vector<std::pair<int, double>>> pv_set;
     std::vector<std::vector<std::pair<int, int>>> gen_bus;
+    std::vector<std::vector<std::pair<int, int>>> load_bus;   // its moved loads ((load, bus): the outer loops)
     // a reason per row the caller already knows it cannot run ("" when it can; empty: none)
     std::vector<std::string> reasons;
     std::size_t size() const { return branches.size(); }

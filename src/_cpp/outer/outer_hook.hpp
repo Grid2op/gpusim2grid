@@ -120,6 +120,14 @@ enum class Next : int { Resolve = 0, Done = 1 };
 
 // What the rows change beyond their injections, as the loops see it (lightsim2grid's
 // OuterRowView); every member optional, empty = no row changes it.
+// The ends of a branch on a row (a topological action): its solver buses, -1 an open one.
+struct BranchEnds {
+    int branch = -1;   // the lines, then the transformers (n_lines + trafo id)
+    int from   = -1;
+    int to     = -1;
+    bool operator==(const BranchEnds& o) const { return branch == o.branch && from == o.from && to == o.to; }
+};
+
 struct RowOverrides {
     // per row, the solver buses handle_disconnected_grid masks
     std::vector<std::vector<int>> masked;
@@ -148,6 +156,12 @@ struct RowOverrides {
     // per row, the (generator id, solver bus) it places on another bus of its substation (a
     // topological action, OuterRowView::Units::bus_solver)
     std::vector<std::vector<std::pair<int, int>>> gen_bus;
+    // per row, the (load id, solver bus) it places on another bus (TransformerVoltageControl reads
+    // the load standing on a bus it freezes)
+    std::vector<std::vector<std::pair<int, int>>> load_bus;
+    // per row, the branches it closes or moves to other buses, with their ends there (a branch of
+    // branch_off is open whatever they say): what the loops read the row's topology from
+    std::vector<std::vector<BranchEnds>> branch_ends;
     // per row, the active power its contingency loses (MW, generator convention, at the
     // grid's targets) that DistributedSlack shares before its first solve (redistribute_slack,
     // lightsim2grid's OuterRowView::lost_p_mw); NaN: nothing to share
