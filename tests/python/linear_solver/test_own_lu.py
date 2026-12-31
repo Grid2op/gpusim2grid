@@ -198,7 +198,8 @@ def test_refinement_only_where_a_pivot_was_clamped(case118, monkeypatch, top, sc
         if ir_env is not None:
             monkeypatch.setenv("GPUSIM2GRID_OWN_LU_IR", ir_env)
         ca, nbr = _n1(case118, "own_lu", scheduling, ir_n_steps=ir)
-        ca.compute(batch_size=64)
+        ca.batch_size = 64
+        ca.compute()
         assert ca.timings.cudss_npivots_total == 0          # nothing clamped, nothing to refine
         runs[name] = _outcome(ca, nbr)
     _same_rows(runs["ir1"], runs["ir0"], parity_tol("lockstep"))   # two sessions: V to rounding
@@ -262,7 +263,8 @@ def test_low_rank_first_steps(case118, scheduling, monkeypatch):
         for k, v in env.items():
             monkeypatch.setenv(k, v)
         ca, nbr = _n1(case118, "own_lu", scheduling)
-        ca.compute(batch_size=64)
+        ca.batch_size = 64
+        ca.compute()
         runs[name] = _outcome(ca, nbr)
         diag = ca.diagnostic_data()
         assert diag.get("forward/top_lu", "factor below L0: launches") is not None
@@ -298,9 +300,9 @@ def test_low_rank_first_steps_injection_sweep(case118, monkeypatch):
         monkeypatch.delenv("GPUSIM2GRID_OWN_LU_LOWRANK", raising=False)
         if name == "on":
             monkeypatch.setenv("GPUSIM2GRID_OWN_LU_LOWRANK", "1")
-        sw = InjectionSweepGPU(case118, precision=PREC, nb_iter=10, linear_solver="own_lu")
+        sw = InjectionSweepGPU(case118, precision=PREC, nb_iter=10, linear_solver="own_lu", batch_size=n_rows)
         sw.set_injections(Sbus.real * sn * scale, Sbus.imag * sn * scale, sn)
-        sw.compute(batch_size=n_rows)
+        sw.compute()
         runs[name] = _outcome(sw, n_rows)
         if name == "on":   # the first factorization: every row a candidate with no modified row
             diag = sw.diagnostic_data()
@@ -351,7 +353,8 @@ def test_contingency_analysis(case118, scheduling, solver_atol):
         if scheduling == "continuous":
             ca.cudss_tail = {"nb_groups": 10 ** 6, "group_size": 3}
             ca.own_lu_tail = {"decrease_step_size": 3}
-        ca.compute(batch_size=64)
+        ca.batch_size = 64
+        ca.compute()
         assert ca.linear_solver == ls
         _assert_solver(ca.timings, ls)
         runs[ls] = _outcome(ca, nbr)
@@ -382,7 +385,8 @@ def test_continuous_tail_on_the_active_prefix(case118, G, monkeypatch, tmp_path)
         ca, nbr = _n1(case118, ls, "continuous")
         ca.own_lu_tail = {"enabled": on, "decrease_step_size": G}
         ca.cudss_tail = {"nb_groups": 10 ** 6, "group_size": G}
-        ca.compute(batch_size=64)
+        ca.batch_size = 64
+        ca.compute()
         runs[ls, on], timings[ls, on] = _outcome(ca, nbr), ca.timings
         solvers[ls, on] = list(_dumped_solvers(d).values())
     assert timings["own_lu", False].n_tail_rounds == 0
@@ -403,10 +407,11 @@ def test_own_lu_tail_slot_counts(case118, f, k):
     S = 64
     ca, nbr = _n1(case118, "own_lu", "continuous")
     ca.own_lu_tail = {"enabled": False}
-    ca.compute(batch_size=S)
+    ca.batch_size = S
+    ca.compute()
     ref = _outcome(ca, nbr)
     ca.own_lu_tail = {"decrease_start_free_slots": f, "decrease_step_size": k}
-    ca.compute(batch_size=S)
+    ca.compute()
     t = ca.timings
     assert t.n_tail_rounds > 0
     allowed = [S - f - j * k for j in range((S - f - 1) // k + 1)]
@@ -444,9 +449,9 @@ def test_injection_sweep(case118, solver_atol):
     scale = rng.uniform(0.6, 1.4, size=(n_rows, 1)) * rng.uniform(0.9, 1.1, size=(n_rows, n_bus))
     runs = {}
     for ls in SOLVERS:
-        sw = InjectionSweepGPU(case118, precision=PREC, nb_iter=10, linear_solver=ls)
+        sw = InjectionSweepGPU(case118, precision=PREC, nb_iter=10, linear_solver=ls, batch_size=16)
         sw.set_injections(Sbus.real * sn * scale, Sbus.imag * sn * scale, sn)
-        sw.compute(batch_size=16)
+        sw.compute()
         _assert_solver(sw.timings, ls)
         runs[ls] = _outcome(sw, n_rows)
     _same_rows(runs["own_lu"], runs["cudss"], solver_atol)
@@ -466,10 +471,11 @@ def test_array_mode_takes_amd(case118, solver_atol):
     configs: tuple[tuple[LinearSolverKindName, ReorderingAlgorithmName], ...] = (
         ("cudss", "default"), ("own_lu", "default"), ("own_lu", "amd"), ("own_lu", "none"))
     for ls, alg in configs:
-        ca = ContingencyAnalysisGPU(arrays, precision=PREC, nb_iter=10, linear_solver=ls, reordering_alg=alg)
+        ca = ContingencyAnalysisGPU(arrays, precision=PREC, nb_iter=10, linear_solver=ls, reordering_alg=alg,
+                                    batch_size=64)
         ca.set_branch_data(*branch_args)
         ca.add_contingencies_by_branch_id([[i] for i in range(nbr)])
-        ca.compute(batch_size=64)
+        ca.compute()
         _assert_solver(ca.timings, ls)
         runs[ls, alg], nnz[ls, alg] = _outcome(ca, nbr), ca.timings.cudss_lu_nnz
     assert nnz["own_lu", "default"] == nnz["own_lu", "amd"] < nnz["own_lu", "none"]
@@ -480,17 +486,18 @@ def test_switching_solver_rebuilds_the_driver(case118, solver_atol):
     """linear_solver is mutable: a change builds a new driver on the next run,
     which solves on the new solver (and ends as the old one did)."""
     ca, nbr = _n1(case118, "cudss")
-    ca.compute(batch_size=64)
+    ca.batch_size = 64
+    ca.compute()
     _assert_solver(ca.timings, "cudss")
     ref = _outcome(ca, nbr)
     builds = ca._inner._s.driver_build_counter
     ca.linear_solver = "own_lu"
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca._inner._s.driver_build_counter == builds + 1
     _assert_solver(ca.timings, "own_lu")
     _same_rows(_outcome(ca, nbr), ref, solver_atol)
     ca.linear_solver = "cudss"
-    ca.compute(batch_size=64)
+    ca.compute()
     assert ca._inner._s.driver_build_counter == builds + 2
     _assert_solver(ca.timings, "cudss")
 
@@ -537,10 +544,10 @@ def _outer_ca(grid: LSGrid, linear_solver: LinearSolverKindLike,
     from tests.python.helpers.ls2g_constrained_ordering import MAX_IT, TOL_MVA
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, init_from_n_powerflow=False,
                                 tol=TOL_MVA / grid.get_sn_mva(), reordering_alg=reordering_alg,
-                                linear_solver=linear_solver)
+                                linear_solver=linear_solver, batch_size=4)
     lines = [i for i, line in enumerate(grid.get_lines()) if line.connected_global]
     ca.add_contingencies_by_branch_id([[c] for c in lines])
-    ca.compute(batch_size=4)
+    ca.compute()
     return ca, len(lines)
 
 
@@ -592,9 +599,9 @@ def test_constrained_order_follows_the_grids_fill_reducing_ordering(min_fill, mo
     t, V = {}, {}
     for alg in ("default", "ls2g_constrained", "ls2g_constrained_minfill"):
         ca = ContingencyAnalysisGPU(grid, precision=PREC, outer_loops=True, nb_iter=30, tol=1e-6 / sn,
-                                    reordering_alg=alg, linear_solver="own_lu")
+                                    reordering_alg=alg, linear_solver="own_lu", batch_size=3)
         ca.add_contingencies_by_branch_id([[0], [1], [2]])
-        ca.compute(batch_size=3)
+        ca.compute()
         assert (np.asarray(ca.get_row_status()) == CONVERGED).all(), alg
         t[alg], V[alg] = ca.timings, ca.V_results.to_numpy()
         assert t[alg].cudss_npivots_total == 0, alg
@@ -651,19 +658,22 @@ def test_mutated_reordering_alg_gets_its_own_order(monkeypatch):
         return ca
 
     fresh = ca_("ls2g_constrained_minfill", "own_lu")
-    fresh.compute(batch_size=3)
+    fresh.batch_size = 3
+    fresh.compute()
     amd = ca_("ls2g_constrained", "own_lu")
-    amd.compute(batch_size=3)
+    amd.batch_size = 3
+    amd.compute()
     assert fresh.timings.cudss_lu_nnz != amd.timings.cudss_lu_nnz   # the grid tells them apart
     amd.reordering_alg = "ls2g_constrained_minfill"
-    amd.compute(batch_size=3)
+    amd.compute()
     assert amd.timings.cudss_lu_nnz == fresh.timings.cudss_lu_nnz
 
     cu = ca_("ls2g_constrained", "cudss")
-    cu.compute(batch_size=3)
+    cu.batch_size = 3
+    cu.compute()
     assert cu.timings.cudss_user_perm_honoured != -1
     cu.reordering_alg = "default"
-    cu.compute(batch_size=3)
+    cu.compute()
     assert cu.timings.cudss_user_perm_honoured == -1
 
 
@@ -708,7 +718,8 @@ def test_dump_j_names_values_by_their_precision(case118, linear_solver, monkeypa
     monkeypatch.setenv("GPUSIM2GRID_DUMP_J", str(tmp_path))
     monkeypatch.setenv("GPUSIM2GRID_DUMP_J_MAX", "2")
     ca, _ = _n1(case118, linear_solver)
-    ca.compute(batch_size=16)
+    ca.batch_size = 16
+    ca.compute()
     metas = sorted(tmp_path.glob("h*_meta.txt"))
     assert metas
     for meta in metas:

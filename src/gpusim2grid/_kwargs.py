@@ -24,9 +24,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
-    from ._gpusim2grid import MatchingAlg, PivotEpsilonAlg, ReorderingAlg
+    from collections.abc import Callable
+
+    from ._gpusim2grid import LinearSolver, MatchingAlg, PivotEpsilonAlg, ReorderingAlg
     from ._options import CudssTailArg, DiagnosticsArg, OwnLuOptionsArg, OwnLuTailArg
-    from ._typing import IntLike
+    from ._typing import IntLike, LSGrid
     from .contingency_analysis._scheduling import SchedulingArg
     from .contingency_analysis._strategies import StrategyConditionLike
     from .enums import (
@@ -39,10 +41,12 @@ if TYPE_CHECKING:
         ReorderingAlgorithmLike,
         StrategyLike,
     )
+    from .multi_grid import GridKeys
 
 __all__ = [
     "AcPfKwargs",
     "BatchPowerFlowKwargs",
+    "MultiGridContingencyAnalysisKwargs",
     "ContingencyAnalysisKwargs",
     "InjectionSweepKwargs",
     "ScenarioSweepKwargs",
@@ -112,9 +116,13 @@ class AcPfKwargs(_BaseCaseKwargs, _CudssKwargs, _FacadeKwargs, total=False):
 class ContingencyAnalysisKwargs(_BaseCaseKwargs, _CudssKwargs, _FacadeKwargs, _BatchKwargs, total=False):
     """``ContingencyAnalysisGPU(grid, **kwargs)``."""
 
+    batch_size: IntLike
     handle_disconnected_grid: bool
     compute_limit_violations: bool
     violation_threshold: float
+    violation_tol: float
+    violation_rel_tol: float
+    violation_capacity: IntLike
     compute_physical_violations: bool
     redistribute_slack: bool
     reference_slack: ReferenceSlackLike
@@ -129,6 +137,7 @@ class ContingencyAnalysisKwargs(_BaseCaseKwargs, _CudssKwargs, _FacadeKwargs, _B
 class InjectionSweepKwargs(_BaseCaseKwargs, _CudssKwargs, _FacadeKwargs, _BatchKwargs, total=False):
     """``InjectionSweepGPU(grid, **kwargs)``."""
 
+    batch_size: IntLike
     auto_branch_data: bool
     compute_physical_violations: bool
 
@@ -136,9 +145,13 @@ class InjectionSweepKwargs(_BaseCaseKwargs, _CudssKwargs, _FacadeKwargs, _BatchK
 class ScenarioSweepKwargs(_BaseCaseKwargs, _CudssKwargs, _FacadeKwargs, _BatchKwargs, total=False):
     """``ScenarioSweepGPU(grid, **kwargs)``."""
 
+    batch_size: IntLike
     handle_disconnected_grid: bool
     compute_limit_violations: bool
     violation_threshold: float
+    violation_tol: float
+    violation_rel_tol: float
+    violation_capacity: IntLike
     compute_physical_violations: bool
     redistribute_slack: bool
     reference_slack: ReferenceSlackLike
@@ -153,3 +166,32 @@ class BatchPowerFlowKwargs(_BaseCaseKwargs, _CudssKwargs, _BatchKwargs, total=Fa
     snapshot_jacobian: bool
     gen_v_conflict_tol: float
     batch_size: int | None
+
+
+class MultiGridContingencyAnalysisKwargs(TypedDict, total=False):
+    """``MultiGridContingencyAnalysisGPU(grids, **kwargs)``."""
+
+    keys: Callable[[LSGrid], GridKeys]
+    init_from_n_powerflow: bool
+    batch_size: IntLike
+    nb_iter: IntLike
+    tol: float | None
+    nb_iter_per_round: IntLike
+    linear_solver: LinearSolverKindLike | LinearSolver | None
+    ir_n_steps: IntLike
+    linear_solver_options: OwnLuOptionsArg
+    diagnostics: DiagnosticsArg
+    cudss_tail: CudssTailArg
+    own_lu_tail: OwnLuTailArg
+    compute_limit_violations: bool
+    violation_tol: float
+    violation_rel_tol: float
+    violation_capacity: IntLike
+    violation_threshold: float
+    max_iter_base: IntLike
+    tol_base: float
+    outer_loops: bool
+    outer_loops_backend: OuterLoopsBackendLike
+    strategy_condition: StrategyConditionLike
+    strategy_warm_start: bool
+    device: IntLike

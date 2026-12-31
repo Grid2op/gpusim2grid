@@ -9,6 +9,26 @@ Change Log
   (lightsim2grid 1.4.0's rule; the grid's own when it ties): fewer rows skipped, angles may shift by a constant.
 - [BREAKING] The pre-pass overshoot (``overshoot_mw`` of ``SlackRedistributionData``) is gone, as in lightsim2grid:
   a unit held at a limit (``slack_status``) only moves away from it.
+- [ADDED] Actions close a line or transformer the grid holds open, at both ends or at one only (also under the outer
+  loops and in ``MultiGridContingencyAnalysisGPU``); such a strategy was reported unsupported.
+- [ADDED] ``Action.from_partition`` takes a disconnected element of the substation in a group and reconnects it.
+- [FIXED] ``Action.apply_to`` left a disconnected element disconnected: ``change_bus*`` alone does not reconnect it.
+- [FIXED] Two actions of a strategy asking for different things on one element are refused also when one asks for its
+  current bus or value; that one was silently dropped.
+- [ADDED] A strategy can change a transformer's ratio or angle and move, close or open its ends (one action or several).
+- [FIXED] A new ratio or angle on a transformer the row opens at one end was silently ignored.
+- [FIXED] Outer loops, both backends: PhaseControl and TransformerVoltageControl read the grid's branch ends and load
+  buses, not those the row's action moves or closes: wrong taps, no reason given.
+- [FIXED] A |V| a row holds could drift (~1e-5 pu) on an inexact cuDSS solve, unseen by the residual: its step is 0.
+- [FIXED] Actions that ran as if ignored now have a reason: moving or re-tapping a transformer, or moving a shunt, an outer
+  loop regulates; moving a generator ``compute_physical_violations`` watches; emptying the angle reference's bus; giving
+  a phase shifter with nothing to control in the grid (its transformer alone joins its two sides) another path.
+- [FIXED] A branch the grid holds open at one end reported a NaN current, and no violation, when the bus of its open end
+  was islanded (``handle_disconnected_grid``): an open end is bus -1, no longer the bus it was on.
+- [FIXED] A strategy's new busbar starts from its substation's voltage after the contingency (``strategy_warm_start``),
+  not from the base case's, from which some rows did not converge.
+- [FIXED] ``MultiGridContingencyAnalysisGPU``: with bus moves on grids numbering their buses differently, a row could
+  mask a live bus (NaN) instead of the new busbar it does not use.
 - [ADDED] ``ACTIVE_POWER_UNBALANCED``, ``LOAD`` and ``SGEN`` violation codes (lightsim2grid 1.4.0; no check reports them).
 - [ADDED] A load or static generator sharing the slack: taken by ``AcPfGPU`` and ``InjectionSweepGPU``, refused with an
   error by the contingency analysis, the scenario sweep, the outer loops and the active-power check.
@@ -22,12 +42,26 @@ Change Log
 - [FIXED] ``Action.apply_to`` opens one end of a branch alone again: lightsim2grid 1.3.2's ``deactivate_*_side*``
   opens both while the grid synchronises the ends (its default), so half-open branches came out disconnected.
 - [BREAKING] Python >= 3.10 (3.9 is end-of-life): ``X | Y`` unions everywhere, also outside annotations.
+- [BREAKING] ``batch_size`` is a constructor argument and attribute of ``ContingencyAnalysisGPU``,
+  ``InjectionSweepGPU`` and ``ScenarioSweepGPU`` (default 512), no longer a ``compute()`` one: options in the
+  constructor, ``compute()`` takes none (scikit-learn's convention: parameters in ``__init__``, settable between
+  runs). To sweep batch sizes, set ``obj.batch_size`` between runs.
+- [IMPROVED] The facades take the same options in the same place: ``violation_tol`` / ``_rel_tol`` / ``_capacity``
+  in the constructors, ``violation_threshold`` and ``nb_iter`` settable, ``nb_iter_per_round`` in the multi-grid one.
 - [ADDED] ``gpusim2grid.enums``: str enums of the string options (``Strategy``, ``Scheduling``, ``LinearSolverKind``...),
   exported at top level; a member is its string, so the facades take either.
 - [ADDED] The package is typed (``py.typed``): every signature annotated, checked by pyright in CI (strict rules on
   ``src/``, standard on tests, benchmarks and examples; ``tools/generate_stubs.sh`` then ``pyright``).
 - [ADDED] ``ContingencyAnalysisKwargs`` and the other ``*Kwargs`` TypedDicts: the constructors' keyword arguments,
   for a caller building them as a dict (``kw: ContingencyAnalysisKwargs = {...}``).
+- [ADDED] ``MultiGridContingencyAnalysisGPU``: the contingencies of P solved grids (e.g. a day's snapshots) in one
+  GPU batch on their union Jacobian pattern, each row its own grid's; with ``outer_loops=True`` on the device.
+  Contingencies per grid or by branch name for every grid; the other facades' run options; limit violations
+  and branch flows per grid; ``NROuterDist_*`` grids (the slack shared inside each inner Newton); element
+  contingencies and remedial actions (``set_actions`` / ``add_strategies``) per grid, with ``strategy_condition``
+  and ``strategy_warm_start`` (with the outer loops, a strategy resumes its contingency's loops);
+  ``violation_threshold``, ``get_max_loading`` (reduced on the device), ``ResultRows``, ``get_strategy_ran``;
+  strategies moving elements to another bus (each grid's spare buses keyed into the union).
 - [FIXED] ``import gpusim2grid`` failed on ``libcudss.so.1`` (RHEL's linker) unless the core library was loaded first:
   ``_gpusim2grid.so`` gets the rpath to PyPI's CUDA libraries too.
 - [FIXED] ``examples/n1_screen.py`` set the read-only ``violation_threshold`` (now a constructor argument there), and

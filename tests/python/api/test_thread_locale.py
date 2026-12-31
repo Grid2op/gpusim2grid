@@ -63,9 +63,9 @@ def test_first_session_keeps_the_thread_locale():
         from gpusim2grid import ContingencyAnalysisGPU
         grid = init_from_pandapower(pn.case14())
         grid.ac_pf(np.ones(len(grid.get_bus_vn_kv()), dtype=complex), 10, 1e-8)
-        ca = ContingencyAnalysisGPU(grid, nb_iter=4)
+        ca = ContingencyAnalysisGPU(grid, nb_iter=4, batch_size=2)
         ca.add_contingencies_by_branch_id([[0], [1]])
-        ca.compute(batch_size=2)
+        ca.compute()
     """)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert proc.stdout.startswith("OK UTF-8"), proc.stdout

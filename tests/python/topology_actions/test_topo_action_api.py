@@ -235,3 +235,21 @@ def test_set_actions_reads_and_copies_the_grid_a_fixed_number_of_times(monkeypat
     assert few["walks"] >= 1 and few["copies"] == 1, few
     assert many == few, (few, many)
     assert many["walks"] <= 2
+
+
+def test_from_partition_reconnects_a_listed_open_end():
+    """An element of the substation that is disconnected now may be listed: it is reconnected on its
+    group's bus, a free one when the group holds nothing connected. It need not be listed."""
+    from gpusim2grid.actions import Action, substation_elements
+
+    grid = case14()
+    line = grid.get_lines()[2]
+    end, sub = ("line_bus1", 2), int(line.sub1_id)
+    grid.deactivate_powerline(2)
+    elems = substation_elements(grid, sub)
+    assert end not in elems
+    assert Action.from_partition(grid, sub, [elems]).is_empty()
+    assert Action.from_partition(grid, sub, [[end, *elems]]) == Action(line_bus1={2: sub})
+    assert Action.from_partition(grid, sub, [elems, [end]]) == Action(line_bus1={2: bus2(grid, sub)})
+    with pytest.raises(ValueError):  # an end of another substation
+        Action.from_partition(grid, sub, [[("line_bus2", 2), *elems]])

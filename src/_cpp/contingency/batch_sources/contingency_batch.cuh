@@ -50,6 +50,8 @@
 #include "slot_hvdc_status.cuh"           // SlotHvdcStatus
 #include "slot_vc_hold.cuh"               // SlotVcHold
 #include "slot_slack_redistribution.cuh"  // SlotSlackRedistribution
+#include "../../multi_grid/snapshot_slots.cuh"   // multi_grid::SnapshotSlots
+#include "../../multi_grid/multi_grid_rows.hpp"   // multi_grid::append_mask_entries
 
 // Forward declaration to avoid circular include.
 struct BatchPfDriverContext;
@@ -62,6 +64,16 @@ inline double cb_ms_since(const std::chrono::steady_clock::time_point& start)
 }
 
 struct ContingencyBatch {
+
+    // A multi-grid batch: dst[slot] = table[the slot's snapshot] ([P x width] table) for
+    // the loaded slots; false (nothing done) otherwise.
+    template <typename T>
+    bool gather_by_snapshot(T* dst, const T* table, int width, const SlotLoadView& L, cudaStream_t cs) const
+    {
+        if (!snaps_.active()) return false;
+        snaps_.gather_by_snapshot(dst, table, width, L, cs);
+        return true;
+    }
 
     // -------------------------------------------------------------------------
     // sbus_stride = 0  → fill_FP/FQ kernels treat d_Sbus as a single-system
@@ -175,6 +187,8 @@ struct ContingencyBatch {
     SlotHvdcStatus                         hvdc_;
     SlotVcHold                             vc_hold_;
     SlotSlackRedistribution                slack_;
+    // A multi-grid batch: what each slot takes from its row's snapshot (inactive otherwise)
+    multi_grid::SnapshotSlots              snaps_;
     thrust::device_vector<cudaComplexType> d_Sbus_batch;   // batch_size × n_bus, only with a correction
 
     // Preprocess timing captured at construction (CPU work only).
@@ -265,6 +279,78 @@ struct ContingencyBatch {
                                    &h_trip_own_, &h_own_);
         _build_vm_reseed(contingencies);
 
+        t_preprocess_ms = cb_ms_since(t_start);
+    }
+
+    // -------------------------------------------------------------------------
+    // A multi-grid batch (multi_grid/, docs/dev_notes/multi_network_plan.md): the rows of
+    // every snapshot one after the other (snap_of_row non-decreasing), on the union
+    // numbering, their connectivity already decided on their own grids
+    // (multi_grid::build_snapshot_rows); cfg_of_snap[p] is snapshot p's MaskConfig on the
+    // union system, which its rows' mask entries are built from. The caller then fills
+    // snaps_ (all but snap_of_active, set here) and slot_sbus_ = true.
+    // -------------------------------------------------------------------------
+    struct MultiGridRows {
+        const std::vector<int>*               snap_of_row = nullptr;
+        const std::vector<const MaskConfig*>* cfg_of_snap = nullptr;
+        bool                                  mask_mode   = true;
+    };
+    ContingencyBatch(std::vector<Contingency>& rows,
+                     const int*                Ybus_rm_outer,
+                     const int*                Ybus_rm_inner,
+                     int                       max_batch_size,
+                     const MultiGridRows&      mg)
+    {
+        auto t_start = std::chrono::steady_clock::now();
+        if (mg.snap_of_row == nullptr || mg.cfg_of_snap == nullptr)
+            throw std::invalid_argument("[contingency_batch] multi-grid rows need their snapshots and configs");
+        const std::vector<int>& snap_of_row = *mg.snap_of_row;
+        const auto& cfgs = *mg.cfg_of_snap;
+        if (snap_of_row.size() != rows.size())
+            throw std::invalid_argument("[contingency_batch] one snapshot per multi-grid row");
+        for (size_t r = 0; r < snap_of_row.size(); ++r) {
+            if (snap_of_row[r] < 0 || snap_of_row[r] >= static_cast<int>(cfgs.size()))
+                throw std::out_of_range("[contingency_batch] multi-grid row: snapshot out of range");
+            if (r > 0 && snap_of_row[r] < snap_of_row[r - 1])
+                throw std::invalid_argument("[contingency_batch] multi-grid rows must come snapshot by snapshot");
+        }
+        n_total_ = static_cast<int>(rows.size());
+        resolve_indices(rows, Ybus_rm_outer, Ybus_rm_inner);
+        mask_mode_ = mg.mask_mode;
+
+        int n_active = 0;
+        for (const auto& ctg : rows)
+            if (!ctg.disconnected) ++n_active;
+        const int n_chunks = (n_active + max_batch_size - 1) / max_batch_size;
+        used_batch_size_ = n_chunks > 0 ? (n_active + n_chunks - 1) / n_chunks : 1;
+
+        build_flat_patches(rows, /*batch_size=*/1, h_flat_ctg_id_, h_flat_k_,
+                           h_flat_delta_re_, h_flat_delta_im_, row_ranges_, active_to_orig_);
+        patch_seg_.from_ranges(row_ranges_);
+
+        // the mask entries, snapshot by snapshot (each its own config), one segment per
+        // ACTIVE row in active order
+        snaps_.h_snap_of_active.resize(active_to_orig_.size());
+        size_t a0 = 0;
+        while (a0 < active_to_orig_.size()) {
+            const int p = snap_of_row[static_cast<size_t>(active_to_orig_[a0])];
+            size_t a1 = a0;
+            while (a1 < active_to_orig_.size() && snap_of_row[static_cast<size_t>(active_to_orig_[a1])] == p) ++a1;
+            const std::vector<int> part(active_to_orig_.begin() + static_cast<std::ptrdiff_t>(a0),
+                                        active_to_orig_.begin() + static_cast<std::ptrdiff_t>(a1));
+            if (cfgs[static_cast<size_t>(p)] == nullptr)
+                throw std::invalid_argument("[contingency_batch] multi-grid: a snapshot without its config");
+            MaskEntries me;
+            build_mask_entries(rows, part, /*batch_size=*/1, *cfgs[static_cast<size_t>(p)], me);
+            multi_grid::append_mask_entries(mask_.h, me);
+            for (size_t a = a0; a < a1; ++a) snaps_.h_snap_of_active[a] = p;
+            a0 = a1;
+        }
+        if (!mask_.h.any()) mask_.h = MaskEntries{};
+
+        build_tripped_branch_table(rows, active_to_orig_, h_trip_branch_flat_, h_trip_start_, h_trip_count_,
+                                   &h_trip_own_, &h_own_);
+        _build_vm_reseed(rows);
         t_preprocess_ms = cb_ms_since(t_start);
     }
 
@@ -439,6 +525,7 @@ struct ContingencyBatch {
     {
         if (mask_.any()) mask_.bind(T, buf, d_J_outer, cs);
         slack_.fill(buf);
+        snaps_.fill(buf, d_J_outer);
         hvdc_.fill(buf);
         vc_hold_.fill(buf);
     }
@@ -451,6 +538,7 @@ struct ContingencyBatch {
         if (sbus_stride(n_bus) > 0 && !d_Sbus_batch.empty())
             launch_move_slot_rows(thrust::raw_pointer_cast(d_Sbus_batch.data()), n_bus, M, cs);
         slack_.move_slots(M, cs);
+        snaps_.move_slots(M, cs);
         hvdc_.move_slots(M, cs);
         vc_hold_.move_slots(M, cs);
     }

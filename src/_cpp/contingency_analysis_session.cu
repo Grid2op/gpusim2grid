@@ -17,6 +17,7 @@
 #include "contingency/own_branch_flows.cuh"   // override_own_branch_flows
 #include "acpf_nr_state.cuh"
 #include "contingency/batch_pf_driver.cuh"
+#include "contingency/stream_feed.cuh"     // StreamFeed, stream_groups
 #include "contingency/batch_sources/contingency_batch.cuh"
 #include "acpf_nr_kernels.cuh"
 #include "contingency_analysis_helper.hpp"
@@ -382,6 +383,7 @@ void ContingencyAnalysisSession::build_contingencies_full(
     row_pv_release_.clear();
     row_pv_set_.clear();
     row_gen_bus_.clear();
+    row_load_bus_.clear();
     clear_streaming();   // its parents index the old rows
     ctg_shunts_ = shunt_ids_per_ctg;
     ctg_loads_  = load_ids_per_ctg;
@@ -948,6 +950,13 @@ void ContingencyAnalysisSession::run()
             for (size_t r = 0; r < row_gen_bus_.size() && r < contingencies_.size(); ++r)
                 if (row_unsupported_[r].empty()) ov.gen_bus[r] = row_gen_bus_[r];
         }
+        // ... and its moved loads, and the branches it closes or moves (topology actions)
+        ov.load_bus = row_load_bus_;
+        ov.branch_ends.resize(contingencies_.size());
+        for (size_t r = 0; r < contingencies_.size(); ++r)
+            for (const RowBranchBlock& ob : contingencies_[r].own_branches)
+                if (!has_branch_data_ || ob.from != h_branch_from_(ob.branch) || ob.to != h_branch_to_(ob.branch))
+                    ov.branch_ends[r].push_back({ob.branch, ob.from, ob.to});
         // ... and the controllers of the voltage-control groups it trips
         ov.vc_tripped.resize(contingencies_.size());
         for (size_t r = 0; r < contingencies_.size(); ++r) ov.vc_tripped[r] = contingencies_[r].vc_tripped;
@@ -1576,71 +1585,6 @@ Eigen::VectorXi ContingencyAnalysisSession::get_row_status() const
 // =============================================================================
 // Streamed strategies (set_streaming): a RowFeed over the session's rows
 // =============================================================================
-namespace {
-struct StreamFeed final : RowFeed {
-    std::vector<int> a2o;                            // active -> original row
-    std::vector<int> parent;                         // per original row (-1: a contingency row)
-    std::vector<std::vector<int>> children;          // per original contingency row: its active strategy rows
-    std::vector<int> group;                          // per original contingency row: its V group (-1: none)
-    std::deque<int>  ready;
-    long long        pending = 0;
-    int              condition = 0;
-    bool             warm = false;
-    int              n_bus = 0;
-    const int*             d_count = nullptr;        // violation counts, per original row
-    const std::vector<int>* status = nullptr;        // the driver's row_status_
-    const cudaComplexType* d_V_results = nullptr;
-    const cudaComplexType* d_V_base = nullptr;
-    cudaComplexType*       d_V_groups = nullptr;
-    std::vector<char>*     released = nullptr;       // per original row
-
-    int next() override {
-        if (ready.empty()) return -1;
-        const int a = ready.front();
-        ready.pop_front();
-        return a;
-    }
-    bool more() const override { return !ready.empty() || pending > 0; }
-
-    // contingency `o` is over (count: its violations, -1 never simulated; converged): its
-    // strategies released or dropped, their V group written
-    void settle(int o, int count, bool converged, cudaStream_t cs) {
-        std::vector<int>& kids = children[static_cast<size_t>(o)];
-        if (kids.empty()) return;
-        pending -= static_cast<long long>(kids.size());
-        const bool go = condition == 0 || count > 0;
-        if (go) {
-            const int g = group[static_cast<size_t>(o)];
-            if (warm && g >= 0) {
-                const cudaComplexType* src = converged ? d_V_results + static_cast<size_t>(o) * n_bus : d_V_base;
-                cudaMemcpyAsync(d_V_groups + static_cast<size_t>(g) * n_bus, src,
-                                sizeof(cudaComplexType) * static_cast<size_t>(n_bus), cudaMemcpyDeviceToDevice, cs);
-            }
-            for (int a : kids) {
-                ready.push_back(a);
-                (*released)[static_cast<size_t>(a2o[static_cast<size_t>(a)])] = 1;
-            }
-        }
-        kids.clear();
-    }
-
-    void finished(const std::vector<int>& rows, cudaStream_t cs) override {
-        std::vector<int> ctg;
-        for (int a : rows) {
-            const int o = a2o[static_cast<size_t>(a)];
-            if (parent[static_cast<size_t>(o)] < 0 && !children[static_cast<size_t>(o)].empty()) ctg.push_back(o);
-        }
-        if (ctg.empty()) return;
-        std::vector<int> count(ctg.size(), -1);
-        if (d_count != nullptr)
-            for (size_t i = 0; i < ctg.size(); ++i)
-                cudaMemcpyAsync(&count[i], d_count + ctg[i], sizeof(int), cudaMemcpyDeviceToHost, cs);
-        cudaStreamSynchronize(cs);
-        for (size_t i = 0; i < ctg.size(); ++i)
-            settle(ctg[i], count[i], (*status)[static_cast<size_t>(ctg[i])] == static_cast<int>(RowStatus::Converged), cs);
-    }
-};
-}  // namespace
 
 std::unique_ptr<RowFeed> ContingencyAnalysisSession::_make_stream_feed()
 {
@@ -1652,7 +1596,6 @@ std::unique_ptr<RowFeed> ContingencyAnalysisSession::_make_stream_feed()
         for (size_t i = 0; i < n_rows; ++i) f->a2o[i] = static_cast<int>(i);
     }
     f->parent = stream_parent_;
-    f->children.assign(n_rows, {});
     f->group = stream_group_of_ctg_;
     f->condition = stream_condition_;
     f->warm = stream_warm_;
@@ -1665,27 +1608,15 @@ std::unique_ptr<RowFeed> ContingencyAnalysisSession::_make_stream_feed()
     }
     f->status = &solver_->row_status_;
     f->d_V_results = thrust::raw_pointer_cast(solver_->d_V_results.data());
-    f->d_V_base = thrust::raw_pointer_cast(base_state_->d_V_base.data());
-    f->d_V_groups = stream_warm_ ? thrust::raw_pointer_cast(dev_->d_V_groups.data()) : nullptr;
-    stream_released_.assign(n_rows, 0);
-    f->released = &stream_released_;
-    std::vector<char> active(n_rows, 0);
-    for (size_t a = 0; a < f->a2o.size(); ++a) {
-        const int o = f->a2o[a];
-        active[static_cast<size_t>(o)] = 1;
-        const int p = f->parent[static_cast<size_t>(o)];
-        if (p < 0) {
-            f->ready.push_back(static_cast<int>(a));
-            stream_released_[static_cast<size_t>(o)] = 1;
-        } else {
-            f->children[static_cast<size_t>(p)].push_back(static_cast<int>(a));
-            ++f->pending;
-        }
+    f->fallback.assign(n_rows, thrust::raw_pointer_cast(base_state_->d_V_base.data()));
+    if (stream_warm_ && !spare_parents_.empty()) {
+        std::vector<int> parent(static_cast<size_t>(base_state_->n_bus), -1);
+        std::copy(spare_parents_.begin(), spare_parents_.end(), parent.end() - static_cast<std::ptrdiff_t>(spare_parents_.size()));
+        f->d_spare_parent = parent;
+        f->spare_parent.assign(n_rows, thrust::raw_pointer_cast(f->d_spare_parent.data()));
     }
-    // a contingency that never runs (islanded, unsupported): settled now, never simulated
-    const cudaStream_t cs = static_cast<cudaStream_t>(solver_->cs);
-    for (size_t o = 0; o < n_rows; ++o)
-        if (f->parent[o] < 0 && !active[o]) f->settle(static_cast<int>(o), -1, false, cs);
+    f->d_V_groups = stream_warm_ ? thrust::raw_pointer_cast(dev_->d_V_groups.data()) : nullptr;
+    f->start(n_rows, stream_released_, static_cast<cudaStream_t>(solver_->cs));
     return f;
 }
 
@@ -1696,20 +1627,12 @@ void ContingencyAnalysisSession::set_streaming(const std::vector<int>& parent_of
     const size_t n = contingencies_.size();
     if (parent_of_row.size() != n)
         throw std::runtime_error(std::string(who) + ": one entry per row (" + std::to_string(n) + ")");
-    if (condition != 0 && condition != 1)
-        throw std::runtime_error(std::string(who) + ": condition 0 (TRUE) or 1 (ANY_VIOLATION)");
     // each contingency row with strategies gets a V group (written when it finishes)
-    std::vector<int> group(n, -1), group_of_row(n, -1);
-    int n_groups = 0;
-    for (size_t r = 0; r < n; ++r) {
-        const int p = parent_of_row[r];
-        if (p < 0) continue;
-        if (p >= static_cast<int>(n) || parent_of_row[static_cast<size_t>(p)] >= 0)
-            throw std::runtime_error(std::string(who) + ": row " + std::to_string(r) + "'s contingency row "
-                                     + std::to_string(p) + " is not a contingency row");
-        if (group[static_cast<size_t>(p)] < 0) group[static_cast<size_t>(p)] = n_groups++;
-        group_of_row[r] = group[static_cast<size_t>(p)];
-    }
+    std::vector<int> group;
+    const int n_groups = stream_groups(parent_of_row, condition, group, who);
+    std::vector<int> group_of_row(n, -1);
+    for (size_t r = 0; r < n; ++r)
+        if (parent_of_row[r] >= 0) group_of_row[r] = group[static_cast<size_t>(parent_of_row[r])];
     stream_parent_ = parent_of_row;
     stream_condition_ = condition;
     stream_warm_ = warm;
@@ -1947,6 +1870,21 @@ void ContingencyAnalysisSession::set_row_pv_moves(const std::vector<std::vector<
                 throw std::runtime_error(std::string(who) + ": generator " + std::to_string(g) + " placed on bus "
                                          + std::to_string(b) + ", outside the solver buses");
     row_gen_bus_ = gen_bus;
+    ++contingencies_generation_;
+}
+
+void ContingencyAnalysisSession::set_row_load_bus(const std::vector<std::vector<std::pair<int, int>>>& load_bus)
+{
+    static const char* who = "ContingencyAnalysisSession::set_row_load_bus";
+    if (!has_contingencies_) throw std::runtime_error(std::string(who) + ": call build_contingencies() first");
+    if (load_bus.size() != contingencies_.size())
+        throw std::runtime_error(std::string(who) + ": one list per row (" + std::to_string(contingencies_.size()) + " rows)");
+    for (const auto& row : load_bus)
+        for (const auto& [l, b] : row)
+            if (l < 0 || b < 0 || b >= base_state_->n_bus)
+                throw std::runtime_error(std::string(who) + ": load " + std::to_string(l) + " placed on bus "
+                                         + std::to_string(b) + ", outside the solver buses");
+    row_load_bus_ = load_bus;
     ++contingencies_generation_;
 }
 

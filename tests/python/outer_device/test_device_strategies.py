@@ -52,12 +52,12 @@ def _run(grid: Any, backend: OuterLoopsBackendLike, actions: list[Action], warm:
         strategy_warm_start=warm,
         keep_outer_trace=trace,
         outer_loops_backend=backend,
-    )
+     batch_size=4)
     ca.cudss_tail = {"nb_groups": 4, "group_size": 1}
     ca.add_contingencies_by_branch_id(CONTINGENCIES)
     ca.set_actions(actions)
     ca.add_strategies([(c, [a]) for c in range(len(CONTINGENCIES)) for a in range(len(actions))])
-    ca.compute(batch_size=4)
+    ca.compute()
     return ca
 
 

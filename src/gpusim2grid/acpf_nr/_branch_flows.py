@@ -38,7 +38,8 @@ def compute_branch_flows_cpu(V: ComplexArray, branch_from: ArrayLike, branch_to:
 
     Parameters
     ----------
-    V          : (n_bus,) complex  — converged bus voltages in pu
+    V          : (n_bus,) complex  — converged bus voltages in pu; (n_rows, n_bus) for several
+                 rows at once (the outputs are then (n_rows, n_branches))
     branch_from: (n_branches,) int — from-bus index for each branch (-1: no such terminal)
     branch_to  : (n_branches,) int — to-bus index for each branch (-1: no such terminal)
     yff_eff        : (n_branches,) complex — yac_eff_11 (self-admittance at from-bus)
@@ -57,8 +58,8 @@ def compute_branch_flows_cpu(V: ComplexArray, branch_from: ArrayLike, branch_to:
     b_to: IntArray = np.asarray(branch_to)
     has_from = b_from >= 0
     has_to = b_to >= 0
-    Vi = np.where(has_from, V[np.where(has_from, b_from, 0)], 0.)
-    Vj = np.where(has_to, V[np.where(has_to, b_to, 0)], 0.)
+    Vi = np.where(has_from, V[..., np.where(has_from, b_from, 0)], 0.)
+    Vj = np.where(has_to, V[..., np.where(has_to, b_to, 0)], 0.)
     I_or = np.where(has_from, yff_eff * Vi + yft_eff * Vj, 0.)
     I_ex = np.where(has_to, ytf_eff * Vi + ytt_eff * Vj, 0.)
     # amp base of each terminal: its own bus' nominal voltage, or the other

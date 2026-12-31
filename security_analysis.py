@@ -57,12 +57,12 @@ def run_one(path):
                sn_mva=float(grid.get_sn_mva()))
     t0 = time.perf_counter()
     ca = ContingencyAnalysisGPU(grid, nb_iter=NB_ITER, handle_disconnected_grid=True,
-                                compute_physical_violations=True)
+                                compute_physical_violations=True, batch_size=BATCH)
     # default 16 records/row truncates the un-baked grids (base case alone has >= 16)
     ca.physical_violation_capacity = 512
     ctgs = [[b] for b in range(n_lines + n_trafos)]
     ca.add_contingencies_by_branch_id(ctgs)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     res = ca.last_residuals()
     out["t_gpu_s"] = time.perf_counter() - t0
 

@@ -31,6 +31,18 @@ void ContingencyBatch::initialize(BatchPfDriverContext& ctx, cudaStream_t cs)
             "[contingency_batch] per-row slack weight count does not match the base "
             "case's participant count");
     slack_.upload(ctx.batch_size, cs);
+    if (snaps_.active()) {
+        snaps_.check(n_active());
+        if (!slot_sbus_)
+            throw std::logic_error("[contingency_batch] a multi-grid batch has a Sbus per slot (slot_sbus_)");
+        if (slack_.has_weights() && !snaps_.h_w.empty())
+            throw std::runtime_error("[contingency_batch] multi-grid: per-row slack weights are not supported yet");
+        if (snaps_.nnz_Y != ctx.nnz_Y || snaps_.n_bus != ctx.n_bus)
+            throw std::invalid_argument("[contingency_batch] multi-grid: snapshot data off the union system");
+        if (!snaps_.h_w.empty() && snaps_.n_slack != ctx.base.n_slack)
+            throw std::invalid_argument("[contingency_batch] multi-grid: slack weights off the union participants");
+    }
+    snaps_.upload(ctx.batch_size, cs);
     hvdc_.upload(ctx.batch_size, cs);
     vc_hold_.upload(ctx.batch_size, cs);
     if (slack_.has_dp() || slot_sbus_)
@@ -96,9 +108,12 @@ void ContingencyBatch::load_slots(BatchPfDriverContext& ctx, const SlotLoadView&
 
     // ②  base Ybus values
     timer.start();
-    launch_gather_rows_to_slots(ctx.d_Ybus_values_batch, static_cast<const cudaComplexType*>(nullptr),
-                                thrust::raw_pointer_cast(ctx.base.d_Ybus_values.data()),
-                                L, ctx.nnz_Y, cs);
+    if (snaps_.active())
+        snaps_.load_ybus(ctx.d_Ybus_values_batch, L, cs);
+    else
+        launch_gather_rows_to_slots(ctx.d_Ybus_values_batch, static_cast<const cudaComplexType*>(nullptr),
+                                    thrust::raw_pointer_cast(ctx.base.d_Ybus_values.data()),
+                                    L, ctx.nnz_Y, cs);
     t.t_tile_Ybus += timer.stop_ms();
 
     // ③  the loaded rows' patches
@@ -124,13 +139,17 @@ void ContingencyBatch::load_slots(BatchPfDriverContext& ctx, const SlotLoadView&
     //     slack weights when some row was re-weighted.
     hvdc_.load(L, thrust::raw_pointer_cast(ctx.base.d_hvdc_status.data()), cs);
     vc_hold_.load(L, cs);
+    snaps_.load(L, cs);
     if (!slack_.has_dp() && !slack_.has_weights() && !slot_sbus_) return;
     timer.start();
     if (slack_.has_dp() || slot_sbus_) {
         cudaComplexType* dst = thrust::raw_pointer_cast(d_Sbus_batch.data());
-        launch_gather_rows_to_slots(dst, static_cast<const cudaComplexType*>(nullptr),
-                                    thrust::raw_pointer_cast(ctx.base.d_Sbus.data()),
-                                    L, ctx.n_bus, cs);
+        if (snaps_.active())
+            snaps_.load_sbus(dst, L, cs);
+        else
+            launch_gather_rows_to_slots(dst, static_cast<const cudaComplexType*>(nullptr),
+                                        thrust::raw_pointer_cast(ctx.base.d_Sbus.data()),
+                                        L, ctx.n_bus, cs);
         cb_chk_cuda(cudaGetLastError(), "Sbus rows");
         if (slack_.has_dp()) slack_.apply_dp(dst, L, ctx.n_bus, cs);
     }
@@ -148,10 +167,13 @@ void ContingencyBatch::reload_sbus(BatchPfDriverContext& ctx, const SlotLoadView
 {
     if (!slot_sbus_)
         throw std::runtime_error("[contingency_batch] reload_sbus needs a per-slot Sbus (slot_sbus_)");
-    launch_gather_rows_to_slots(thrust::raw_pointer_cast(d_Sbus_batch.data()),
-                                static_cast<const cudaComplexType*>(nullptr),
-                                thrust::raw_pointer_cast(ctx.base.d_Sbus.data()),
-                                L, ctx.n_bus, cs);
+    if (snaps_.active())
+        snaps_.load_sbus(thrust::raw_pointer_cast(d_Sbus_batch.data()), L, cs);
+    else
+        launch_gather_rows_to_slots(thrust::raw_pointer_cast(d_Sbus_batch.data()),
+                                    static_cast<const cudaComplexType*>(nullptr),
+                                    thrust::raw_pointer_cast(ctx.base.d_Sbus.data()),
+                                    L, ctx.n_bus, cs);
     cb_chk_cuda(cudaGetLastError(), "Sbus reload");
     // the row's own correction (the loads / generators its contingency trips) is part
     // of the system its loops solve

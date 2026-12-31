@@ -104,7 +104,9 @@ public:
                                const int* h_grow, const double* d_gather, int stride) = 0;
     virtual int sbus_block() const = 0;
     virtual int vm_reset_block() const = 0;
-    virtual void write_controls(int n, const int* d_slots, const ControlTargets& t, void* stream) = 0;
+    // d_slots / h_slots: the same list on the device and on the host
+    virtual void write_controls(int n, const int* d_slots, const int* h_slots, const ControlTargets& t,
+                                void* stream) = 0;
 };
 
 // The message of a slot's device error (decide's next 2: its status is the code)

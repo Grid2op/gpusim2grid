@@ -277,6 +277,7 @@ struct ContingencyAnalysisSession {
     std::vector<std::vector<int>> row_pv_release_;
     std::vector<std::vector<std::pair<int, double>>> row_pv_set_;
     std::vector<std::vector<std::pair<int, int>>> row_gen_bus_;
+    std::vector<std::vector<std::pair<int, int>>> row_load_bus_;   // set_row_load_bus
     // set_streaming: per row its contingency's row (empty: no streaming), the condition, the
     // warm start, each contingency row's V group; the last run's released rows
     std::vector<int>  stream_parent_;
@@ -543,6 +544,9 @@ struct ContingencyAnalysisSession {
     void set_row_pv_moves(const std::vector<std::vector<int>>& release,
                           const std::vector<std::vector<std::pair<int, double>>>& pv,
                           const std::vector<std::vector<std::pair<int, int>>>& gen_bus = {});
+    // set_row_load_bus: after build_contingencies*(), per row, the (load, solver bus) placements of
+    // its moved loads, for the outer loops (their injections move with add_row_sbus_deltas).
+    void set_row_load_bus(const std::vector<std::vector<std::pair<int, int>>>& load_bus);
     // Streamed strategies (continuous scheduling): per row, the row of its contingency (-1: a
     // contingency row); the contingency rows run first and each releases its strategies when it
     // finishes, if `condition` holds (0 TRUE, 1 ANY_VIOLATION: at least one violation, the limit

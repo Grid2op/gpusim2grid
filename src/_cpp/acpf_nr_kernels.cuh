@@ -413,7 +413,10 @@ __global__ void fill_slack_feature_kernel(
     int w_stride,            // 0: shared [n_slack]; n_slack: per slot [actual_batch*n_slack]
     int n_slack,
     int nnz_J,
-    int actual_batch);
+    int actual_batch,
+    // a multi-grid batch: each slot's snapshot, the tables [n_snapshots x n_slack] (entry
+    // slot_snap[b] * n_slack + k; the values too unless w_stride); nullptr: one grid
+    const int* slot_snap = nullptr);
 
 // Per-batch-slot slack_absorbed initial value = Re(Σ Sbus_slot) (one thread per
 // slot). sbus_stride=0 → shared Sbus (every slot sums the same base injection);
@@ -515,7 +518,8 @@ __global__ void hvdc_adjust_mismatch_kernel(
     int n_hvdc,
     int n_bus,
     int dim_J,
-    int actual_batch);
+    int actual_batch,
+    const int* slot_snap = nullptr);   // multi-grid: tables [n_snapshots x n], row slot_snap[b]
 
 __global__ void hvdc_fill_feature_kernel(
           cuda_real_type*  __restrict__ d_J_values,
@@ -536,7 +540,8 @@ __global__ void hvdc_fill_feature_kernel(
     int n_hvdc,
     int n_bus,
     int nnz_J,
-    int actual_batch);
+    int actual_batch,
+    const int* slot_snap = nullptr);   // multi-grid: tables [n_snapshots x n], row slot_snap[b]
 
 // ---------------------------------------------------------------------------
 // spmv_fill_F_kernel
@@ -605,7 +610,8 @@ __global__ void vc_adjust_mismatch_kernel(
     const cuda_real_type* __restrict__ d_vc_qoff,  // [n_ctrl] held controllers' frozen output, or nullptr
     int n_ctrl,
     int dim_J,
-    int actual_batch);
+    int actual_batch,
+    const int* slot_snap = nullptr);   // multi-grid: tables [n_snapshots x n], row slot_snap[b]
 
 __global__ void vc_vrow_kernel(
           cuda_real_type*  __restrict__ d_F,
@@ -622,7 +628,8 @@ __global__ void vc_vrow_kernel(
     int n_ctrl,
     int n_bus,
     int dim_J,
-    int actual_batch);
+    int actual_batch,
+    const int* slot_snap = nullptr);   // multi-grid: tables [n_snapshots x n], row slot_snap[b]
 
 __global__ void vc_share_kernel(
           cuda_real_type* __restrict__ d_F,
@@ -635,7 +642,8 @@ __global__ void vc_share_kernel(
     int n_share,
     int n_ctrl,
     int dim_J,
-    int actual_batch);
+    int actual_batch,
+    const int* slot_snap = nullptr);   // multi-grid: tables [n_snapshots x n], row slot_snap[b]
 
 __global__ void vc_apply_step_kernel(
           cuda_real_type* __restrict__ d_vc_q,       // [actual_batch * n_ctrl]
@@ -643,7 +651,8 @@ __global__ void vc_apply_step_kernel(
     const int*            __restrict__ d_vc_qcol,    // [n_ctrl]
     int n_ctrl,
     int dim_J,
-    int actual_batch);
+    int actual_batch,
+    const int* slot_snap = nullptr);   // multi-grid: tables [n_snapshots x n], row slot_snap[b]
 
 // ---------------------------------------------------------------------------
 // apply_bus_mask_kernel  (handle_disconnected_grid mode)
@@ -676,6 +685,22 @@ __global__ void apply_bus_mask_kernel(
     int nnz_J,
     int dim_J,
     int n_entries);
+
+// The step of the unknown each identity row holds set to 0: the bus mask's entries (one per
+// masked equation) and the pins of a switchable-bus table ([batch x n_pin] flags). d_J_inner:
+// the J skeleton's columns, a row's held unknown being the column of its diagonal partner.
+__global__ void zero_masked_steps_kernel(
+          cuda_real_type* __restrict__ d_dx,
+    const int*            __restrict__ d_mask_slot,
+    const int*            __restrict__ d_mask_diag,
+    const int*            __restrict__ d_J_inner,
+    int dim_J, int n_entries);
+__global__ void zero_pinned_steps_kernel(
+          cuda_real_type* __restrict__ d_dx,
+    const unsigned char*  __restrict__ d_pin,
+    const int*            __restrict__ d_pin_diag,
+    const int*            __restrict__ d_J_inner,
+    int n_pin, int dim_J, int batch);
 
 // ---------------------------------------------------------------------------
 // apply_J_overrides_kernel  (stranded VoltageControl group)
@@ -713,7 +738,9 @@ __global__ void vc_stranded_vrow_kernel(
     const int*            __restrict__ d_str_grp,       // [n_entries]
     int n_ctrl,
     int dim_J,
-    int n_entries);
+    int n_entries,
+    int n_grp = 0,
+    const int* slot_snap = nullptr);   // multi-grid: group tables [n_snapshots x n_grp], row slot_snap[slot]
 
 // ---------------------------------------------------------------------------
 // mask_V_nan_kernel  (handle_disconnected_grid mode)

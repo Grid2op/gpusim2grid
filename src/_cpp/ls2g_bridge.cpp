@@ -65,6 +65,8 @@ CplxVect concat_cplx(Eigen::Ref<const ls2g::CplxVect> a,
     return out;
 }
 
+}  // namespace
+
 // Resolve the (scaling_max_voltage_change, max_dVa, max_dVm) triple to hand to
 // AcPfNrState. By default (all three *_override args at their sentinel: -1
 // for the tri-state bool, negative for the doubles) this mirrors whatever the
@@ -94,13 +96,20 @@ std::tuple<bool, double, double> resolve_scaling_policy(
     return {scaling, max_dVa, max_dVm};
 }
 
+namespace {
+
 // Concatenate two branch bus-id vectors (global ids), relabeling each to the
 // AC-solver bus numbering used by Ybus_solver. The relabel map is global→solver
 // (id_me_to_ac_solver); isolated buses map to a negative id. When the grid has
-// no relabeling (fully connected, identity), this is a straight copy.
+// no relabeling (fully connected, identity), this is a straight copy. An end that
+// is open (on_a / on_b: whether each is connected) is -1: lightsim2grid keeps the
+// bus it was on, whose voltage has nothing to do with the branch any more -- and is
+// NaN on a row that masks that bus.
 Eigen::VectorXi concat_busids_to_solver(
     Eigen::Ref<const ls2g::IntVect> a,
     Eigen::Ref<const ls2g::IntVect> b,
+    const std::vector<bool>&        on_a,
+    const std::vector<bool>&        on_b,
     const std::vector<int>&         me_to_solver)
 {
     const int na = static_cast<int>(a.size());
@@ -114,18 +123,12 @@ Eigen::VectorXi concat_busids_to_solver(
         return me_to_solver[global_id];
     };
 
-    for (int i = 0; i < na; ++i) out[i]      = relabel(a[i]);
-    for (int i = 0; i < nb; ++i) out[na + i] = relabel(b[i]);
+    for (int i = 0; i < na; ++i) out[i]      = on_a[static_cast<size_t>(i)] ? relabel(a[i]) : -1;
+    for (int i = 0; i < nb; ++i) out[na + i] = on_b[static_cast<size_t>(i)] ? relabel(b[i]) : -1;
     return out;
 }
 
-// Pull the eight set_branch_data() arguments off the grid (lines then trafos).
-struct BranchData {
-    Eigen::VectorXi branch_from, branch_to;
-    CplxVect        yff_eff, yft_eff, ytf_eff, ytt_eff;
-    RealVect        bus_vn_kv;
-    double          sn_mva;
-};
+}  // namespace
 
 BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver)
 {
@@ -138,10 +141,10 @@ BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver)
     BranchData bd;
     bd.branch_from = concat_busids_to_solver(
         lines.get_bus_id_side_1_numpy(), trafos.get_bus_id_side_1_numpy(),
-        me_to_solver);
+        lines.get_status_side_1(), trafos.get_status_side_1(), me_to_solver);
     bd.branch_to = concat_busids_to_solver(
         lines.get_bus_id_side_2_numpy(), trafos.get_bus_id_side_2_numpy(),
-        me_to_solver);
+        lines.get_status_side_2(), trafos.get_status_side_2(), me_to_solver);
     bd.yff_eff = concat_cplx(lines.yac_eff_11(), trafos.yac_eff_11());
     bd.yft_eff = concat_cplx(lines.yac_eff_12(), trafos.yac_eff_12());
     bd.ytf_eff = concat_cplx(lines.yac_eff_21(), trafos.yac_eff_21());
@@ -168,19 +171,15 @@ BranchData extract_branch_data(const ls2g::LSGrid& grid, int n_bus_solver)
     return bd;
 }
 
+namespace {
+
 // Convert an ls2g IntVect (Eigen) to a std::vector<int>.
 std::vector<int> to_int_vector(const ls2g::IntVect& v)
 {
     return std::vector<int>(v.data(), v.data() + v.size());
 }
 
-// compute_limit_violations limits pulled off the grid (lines-then-trafos for
-// branch limits; solver bus numbering for bus limits), for
-// ContingencyAnalysisSession::set_limits().
-struct LimitData {
-    RealVect bus_vmin_kv, bus_vmax_kv;    // solver numbering, size n_bus_solver
-    RealVect limit_a1_ka, limit_a2_ka;    // lines-then-trafos, size n_branches
-};
+}  // namespace
 
 // n_bus_solver is passed in (rather than re-derived from get_Ybus_solver(),
 // which is non-const and returns a full copy) since every caller already has
@@ -252,6 +251,8 @@ LimitData extract_limits(const ls2g::LSGrid& grid, int n_bus_solver)
     }
     return ld;
 }
+
+namespace {
 
 // Pick the ledger a session is built on, honouring use_distributed_slack.
 //
@@ -717,7 +718,7 @@ std::vector<int> reference_rank_solver(const ls2g::LSGrid& grid, int n_bus_solve
 // takes them (its weights are per bus); what works per unit here -- the rows' re-weighting,
 // the pre-pass, the active-power check, the DistributedSlack loop -- knows generators and
 // storage units only: refused rather than solved with their share left out.
-static void refuse_load_sgen_slack(const ls2g::LSGrid& grid, const char* who)
+void refuse_load_sgen_slack(const ls2g::LSGrid& grid, const char* who)
 {
     const auto check = [&](const auto& container, const char* family, const char* setter) {
         for (int k = 0; k < container.nb(); ++k) {

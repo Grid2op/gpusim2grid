@@ -229,6 +229,9 @@ inline void run_nr_loop(
         if (buf.d_skip_step != nullptr)
             zero_skipped_steps_kernel<<<batch_size, BS, 0, cs>>>(buf.d_dx, buf.d_skip_step, dim_J, batch_size);
 
+        //     ... and neither does an unknown an identity row holds (a masked bus, a pinned |V|)
+        nr_zero_held_steps(buf, dim_J, batch_size, cs);
+
         // ④b Step-scaling (MaxVoltageChange), if enabled -- rescale each
         //     batch slot's dx BEFORE applying it anywhere, so Va/Vm and any
         //     extension state move together, exactly like lightsim2grid's own

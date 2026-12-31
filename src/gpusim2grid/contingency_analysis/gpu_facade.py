@@ -42,11 +42,11 @@ from . import (
     _resolve_reordering_alg,
 )
 from ._reactive_limits import ReactiveLimitsStatus
-from ._scheduling import RowStatus, check_linear_solver_args
+from ._scheduling import RowStatus, check_linear_solver_args, positive_int
 from ._strategies import (
     BranchY,
+    HeldElements,
     ResultRows,
-    RowBranch,
     RowMap,
     StrategyCondition,
     TopologyContext,
@@ -54,6 +54,7 @@ from ._strategies import (
     UnionPlan,
     compile_action,
     gc_paused,
+    held_elements,
     plan_union,
     strategy_row,
     topology_context,
@@ -228,8 +229,11 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
     precision : {"fp64", "fp32", None}, default "fp64"
         Validated against the compiled extension; precision is a build-time
         choice.  ``None`` accepts whatever was compiled.
+    batch_size : int, default 512
+        Rows solved together on the GPU: the chunk size (chunked scheduling) or the number of
+        slots (continuous). Mutable (``obj.batch_size = n``, next :meth:`compute`).
     nb_iter : int, default 4
-        Newton-Raphson iterations per contingency in the batch phase.
+        Newton-Raphson iterations per contingency in the batch phase. Mutable.
     max_iter_base, tol_base : int, float
         Base-case CPU solve / GPU fallback settings.
     device : None | int | "cuda" | "cuda:N"
@@ -442,6 +446,10 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         lightsim2grid's knob of the same name and semantics: every checked limit moves towards a
         healthy anchor, ``t * limit + (1 - t) * anchor`` (0 for currents, the bus nominal voltage
         clamped into ``[vmin, vmax]`` for voltages); records keep the configured limit.
+    violation_tol, violation_rel_tol, violation_capacity : float, float, int
+        The DIVERGENCE residual (default 1e-6), the relative margin past a limit (1e-9) and the
+        records kept per row and type (16), as the attributes of the same names. Mutable, as
+        ``violation_threshold``.
     strategy_condition : StrategyCondition, default StrategyCondition.TRUE
         When a contingency's strategies (:meth:`add_strategies`) run, pypowsybl's condition:
         all of them, or only when the contingency violates a limit (``ANY_VIOLATION``:
@@ -464,7 +472,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
     >>> grid.ac_pf(Vinit, max_iter=10, tol=1e-8)
     >>> ca = ContingencyAnalysisGPU(grid, init_from_n_powerflow=True, nb_iter=4)
     >>> ca.add_contingencies_by_branch_id([[12], [40], [12, 40]])
-    >>> V_batch = ca.compute(batch_size=512)   # DLPack (n_ctg, n_bus) complex
+    >>> V_batch = ca.compute()   # DLPack (n_ctg, n_bus) complex
     >>> residuals = ca.last_residuals()        # ‖F‖∞ per contingency
 
     Explicit-array path (no lightsim2grid grid available):
@@ -473,7 +481,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
     ...     (Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq), nb_iter=4)
     >>> ca.set_branch_data(branch_from, branch_to, yff_eff, yft_eff, ytf_eff, ytt_eff, bus_vn_kv, sn_mva)
     >>> ca.add_contingencies_by_branch_id([[12], [40], [12, 40]])
-    >>> V_batch = ca.compute(batch_size=512)
+    >>> V_batch = ca.compute()
     """
 
     _inner: _ContingencyAnalysisSolver
@@ -507,6 +515,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
 
     def __init__(self, grid: LSGrid | ArrayGrid | list[Any], *, init_from_n_powerflow: bool = True,
                  precision: PrecisionLike | None = "fp64",
+                 batch_size: IntLike = 512,
                  nb_iter: int = 4, max_iter_base: int = 10, tol_base: float = 1e-8,
                  device: int | str | None = None,
                  use_bridge: bool | None = None, handle_disconnected_grid: bool = False,
@@ -528,11 +537,13 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                  outer_loop_nb_iter: int | None = None, scheduling: SchedulingArg | None = None,
                  nb_iter_per_round: int = 1,
                  tol: float | None = None, outer_loops: bool = False, keep_outer_trace: bool = False,
-                 violation_threshold: float = 1.0,
+                 violation_threshold: float = 1.0, violation_tol: float = 1e-6,
+                 violation_rel_tol: float = 1e-9, violation_capacity: IntLike = 16,
                  outer_loops_backend: OuterLoopsBackendLike = OuterLoopsBackend.HOST,
                  strategy_condition: StrategyConditionLike = StrategyCondition.TRUE,
                  strategy_warm_start: bool = True) -> None:
         _validate_precision(precision)
+        batch_size = positive_int("batch_size", batch_size)
         check_linear_solver_args(linear_solver, reordering_alg, matching_alg)
         self._init_violation_threshold(violation_threshold)
         strategy_condition = StrategyCondition(strategy_condition)   # ValueError if not one
@@ -601,7 +612,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq = grid
             self._inner = _ContingencyAnalysisSolver(
                 Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq,
-                batch_size=100, nb_iter=nb_iter,
+                batch_size=batch_size, nb_iter=nb_iter,
                 max_iter_base=max_iter_base, tol_base=tol_base, device=device,
                 presolved_v=bool(init_from_n_powerflow),
                 reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -632,7 +643,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                 # the grid's own outer loops (see ScenarioSweepGPU's outer_loops);
                 # every contingency keeps the grid's targets
                 session = _cpp._make_ca_outer_session_from_lsgrid(
-                    grid, 100, int(nb_iter), _normalize_device(device),
+                    grid, batch_size, int(nb_iter), _normalize_device(device),
                     bool(compute_limit_violations),
                     reordering_alg=_resolve_reordering_alg(_reordering_alg),
                     matching_alg=_resolve_matching_alg(_matching_alg),
@@ -659,7 +670,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                 # bus/branch limits off the grid and enables the fused check --
                 # see ls2g_bridge.cpp:make_ca_session_from_lsgrid.
                 session = _cpp._make_ca_session_from_lsgrid(
-                    grid, bool(init_from_n_powerflow), 100, int(nb_iter),
+                    grid, bool(init_from_n_powerflow), batch_size, int(nb_iter),
                     int(max_iter_base), float(tol_base), _normalize_device(device),
                     bool(compute_limit_violations),
                     reordering_alg=_resolve_reordering_alg(_reordering_alg),
@@ -699,7 +710,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
                 self._inner = _ContingencyAnalysisSolver(
                     d["Ybus"], vinit, d["Sbus"],
                     d["slack"], d["slack_weights"], d["pv"], d["pq"],
-                    batch_size=100, nb_iter=nb_iter,
+                    batch_size=batch_size, nb_iter=nb_iter,
                     max_iter_base=max_iter_base, tol_base=tol_base, device=device,
                     presolved_v=init_from_n_powerflow,
                     reordering_alg=_reordering_alg, matching_alg=_matching_alg,
@@ -743,6 +754,9 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         self._inner.cudss_tail = cudss_tail
         self._inner.own_lu_tail = own_lu_tail
         self._inner._init_scheduling(scheduling, nb_iter_per_round, tol)
+        self.violation_tol = violation_tol
+        self.violation_rel_tol = violation_rel_tol
+        self.violation_capacity = int(violation_capacity)
 
         self._apply_physical_checks_kwargs(compute_physical_violations)
 
@@ -1004,7 +1018,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         ran, on its rows; 0 for a strategy not run."""
         return self._session_array(self._inner.get_row_iterations, 0)
 
-    def compute(self, batch_size: int = 512) -> CapsuleType | DeviceBuffer:
+    def compute(self) -> CapsuleType | DeviceBuffer:
         """Solve every contingency and return the batched voltages.
 
         Returns a DLPack capsule of shape ``(n_contingencies, n_bus)``,
@@ -1028,14 +1042,13 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         self._flows_done = False
         self._results_stale = False
         if self._strategies:
-            return self._compute_rows(int(batch_size))
+            return self._compute_rows(self.batch_size)
         self._rowmap = None
-        self._inner.batch_size = int(batch_size)
         self._rl_result = None
         self._inner.run()
         self._last_residuals = self._inner.residuals
         if self._reactive_limits_outer_loop:
-            self._run_outer_loop(int(batch_size))
+            self._run_outer_loop(self.batch_size)
         return self._inner.v_results_dlpack()
 
 
@@ -1062,7 +1075,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         self._actions = actions
         current = current_buses(self._grid)
         scratch = TrafoScratch(self._grid)  # one copy of the grid for every transformer value
-        self._compiled = [compile_action(self._grid, a, n_lines, current, scratch) for a in actions]
+        self._compiled = [compile_action(self._grid, a, n_lines, current, scratch, self.outer_loops)
+                          for a in actions]
         # branch ends (solver numbering), nominal voltages, sn_mva: row triplets and flow fix-ups
         self._branch_args = extract_branch_data(self._grid)[0]
         self._invalidate_results()
@@ -1225,6 +1239,7 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         session_release: list[list[int]] = [[] for _ in ctg]
         session_pv: list[list[tuple[int, float]]] = [[] for _ in ctg]
         session_gen_bus: list[list[tuple[int, int]]] = [[] for _ in ctg]
+        session_load_bus: list[list[tuple[int, int]]] = [[] for _ in ctg]
         # the branches whose block or ends a session row changes (its own block: the current
         # check, the flows and the max loading use it): session row, branch, y, from, to
         own_row: list[int] = []
@@ -1234,10 +1249,12 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
         # per session row, the session row of its contingency (-1: a contingency row)
         session_parent: list[int] = [-1] * n_ctg
         off: int = n_ctg
+        held = (held_elements(self._grid, self.outer_loops, self.compute_physical_violations)
+                if self._grid is not None and self._strategies else HeldElements())
         for k, (ci, acts) in enumerate(self._strategies):
             assert self._branch_args is not None  # set by set_actions
             bf, bt = self._branch_args[0], self._branch_args[1]
-            row = strategy_row(ctg[ci], [self._compiled[a] for a in acts], n_lines, bf, bt, topo)
+            row = strategy_row(ctg[ci], [self._compiled[a] for a in acts], n_lines, bf, bt, topo, held)
             if row.elements is None:
                 reasons[off + k] = row.reason
                 continue
@@ -1249,13 +1266,9 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             session_release.append(row.pv_release)
             session_pv.append(row.pv_set)
             session_gen_bus.append(row.gen_bus)
+            session_load_bus.append(row.load_bus)
             session_parent.append(ci)
-            changed: dict[int, RowBranch] = {b: (y, int(bf[b]), int(bt[b])) for b, y in row.branch_y.items()}
-            if row.branch_ends:
-                assert topo is not None  # moves run on the union pattern
-                changed.update({b: (row.branch_ends_y.get(b, topo.branch_y[b]), f2, t2)
-                                for b, (f2, t2) in row.branch_ends.items()})
-            for b, (y, f2, t2) in changed.items():
+            for b, (y, f2, t2) in row.blocks.items():
                 own_row.append(len(session_rows) - 1)
                 own_branch.append(b)
                 own_y.append(y)
@@ -1274,6 +1287,8 @@ class ContingencyAnalysisGPU(PhysicalChecksFacadeMixin[_ContingencyAnalysisSolve
             session.add_row_sbus_deltas(session_sbus)
         if any(session_release) or any(session_pv) or any(session_gen_bus):
             session.set_row_pv_moves(session_release, session_pv, session_gen_bus)
+        if self.outer_loops and any(session_load_bus):
+            session.set_row_load_bus(session_load_bus)
         self._inner.batch_size = int(batch_size)
         if stream:
             # the condition and the warm start on the device: each strategy from its own

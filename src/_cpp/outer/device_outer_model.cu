@@ -88,7 +88,7 @@ struct Dev {
     const int *bc_trafo, *bc_phase, *bc_b1, *bc_b2, *bc_has_ptc, *bc_plo, *bc_phi, *bc_rlo, *bc_rhi, *bc_tab_ptr, *bc_alpha_ptr;
     const double *bc_sign, *bc_rexp, *bc_tab_ratio, *bc_tab_block, *bc_tab_shift, *bc_alpha;
     const int *pc_trafo, *pc_e, *pc_mode, *pc_side;
-    int has_tvc, n_tvg, n_gt, n_br, n_line, tv_use_initial;
+    int has_tvc, n_tvg, n_gt, n_br, n_line, n_mv, tv_use_initial;
     const int *bc_ratio, *tvg_ptr, *tvg_bus, *gt_trafo, *gt_e, *br_b1, *br_b2, *br_trafo, *trafo_gt, *pin_of_bus;
     const double *tvg_target, *tvg_hdb;
     const double *pc_vn_kv, *pc_target;
@@ -148,7 +148,7 @@ struct Dev {
     int *bc_pos, *bc_rpos, *bc_rq, *bc_rrq, *bc_ctl, *bc_rctl;
     unsigned char *bc_out, *bc_mov, *bc_rt, *pc_pres, *pc_reg;
     double *bc_atap, *bc_rtap, *bc_tap;
-    int *tv_step, *tv_par;
+    int *tv_step, *tv_par, *tv_mvn, *tv_mv1, *tv_mv2;
     unsigned char *tv_hid, *tv_en, *tv_cand, *tv_fz, *tv_susp, *tv_closed, *tv_pv;
     double *tv_lim, *tv_rat, *tv_tvm, *tv_load, *tv_fzv;
     unsigned char *sc_pend, *sv_hid;
@@ -1445,6 +1445,12 @@ __device__ void tvc_fix_controls(const Dev& d, int s)
         if (a < 0 || b < 0 || a >= d.n_bus || b >= d.n_bus) continue;
         parent[tvc_root(parent, a)] = tvc_root(parent, b);
     }
+    // the branches the row closes or moves, at its own ends (none of them regulated)
+    for (int k = 0; k < S1(tv_mvn); ++k) {
+        const int a = SLOT(tv_mv1, d.n_mv)[k], b = SLOT(tv_mv2, d.n_mv)[k];
+        if (a < 0 || b < 0 || a >= d.n_bus || b >= d.n_bus) continue;
+        parent[tvc_root(parent, a)] = tvc_root(parent, b);
+    }
     for (int k = 0; k < d.rl_n_bus_q; ++k) {
         if (!SLOT(rl_present, d.rl_n)[k] || !d.rl_local[k]) continue;
         if (tvc_voltage_control_off(d, s, d.rl_bus[k])) continue;
@@ -2062,7 +2068,7 @@ public:
     // correction bus, and the driver then launches no Sbus correction
     int sbus_block() const override { return nc_; }
     int vm_reset_block() const override { return vcap_; }
-    void write_controls(int n, const int* d_slots, const ControlTargets& t, void* stream) override {
+    void write_controls(int n, const int* d_slots, const int*, const ControlTargets& t, void* stream) override {
         if (n == 0) return;
         write_controls_kernel<<<n, 128, 0, static_cast<cudaStream_t>(stream)>>>(dev_, d_slots, n, t);
         check_cuda(cudaGetLastError(), "write_controls");
@@ -2425,6 +2431,7 @@ void DeviceOuterModel::init_tables()
     X(tv_step, 0, 1) X(tv_lim, 2, 1) X(tv_hid, 1, t_.n_tvg) X(tv_en, 1, t_.n_gt) X(tv_rat, 2, 6 * t_.n_gt)  \
     X(tv_cand, 1, tvr_) X(tv_tvm, 2, tvr_) X(tv_load, 2, tvr_) X(tv_fz, 1, tvr_) X(tv_fzv, 2, tvr_)       \
     X(tv_susp, 1, tvb_) X(tv_par, 0, tvb_) X(tv_pv, 1, tvb_) X(tv_closed, 1, t_.n_br)                    \
+    X(tv_mvn, 0, 1) X(tv_mv1, 0, t_.n_mv) X(tv_mv2, 0, t_.n_mv)                                          \
     X(dset, 1, nc_) X(fset, 1, nc_) X(dre, 2, nc_) X(dim, 2, nc_) X(fq, 2, nc_)                          \
     X(vmr_bus, 0, vcap_) X(vmr_vm, 2, vcap_)                                                             \
     X(rl_present, 1, t_.rl_n) X(rl_tp, 2, t_.rl_n) X(rl_fq, 2, t_.rl_n) X(rl_state, 0, t_.rl_n)            \
@@ -2520,7 +2527,7 @@ void DeviceOuterModel::build_dev()
     d.bc_tab_block = raw(d_bc_tab_block_); d.bc_tab_shift = raw(d_bc_tab_shift_); d.bc_alpha = raw(d_bc_alpha_);
     d.pc_trafo = raw(i_pc_trafo_); d.pc_e = raw(i_pc_e_); d.pc_mode = raw(i_pc_mode_); d.pc_side = raw(i_pc_side_);
     d.pc_vn_kv = raw(d_pc_vn_kv_); d.pc_target = raw(d_pc_target_);
-    d.has_tvc = t_.has_tvc; d.n_tvg = t_.n_tvg; d.n_gt = t_.n_gt; d.n_br = t_.n_br;
+    d.has_tvc = t_.has_tvc; d.n_tvg = t_.n_tvg; d.n_gt = t_.n_gt; d.n_br = t_.n_br; d.n_mv = t_.n_mv;
     d.n_line = t_.n_br - static_cast<int>(t_.trafo_gt.size()); d.tv_use_initial = t_.tv_use_initial;
     d.bc_ratio = raw(i_bc_ratio_); d.tvg_ptr = raw(i_tvg_ptr_); d.tvg_bus = raw(i_tvg_bus_); d.gt_trafo = raw(i_gt_trafo_);
     d.gt_e = raw(i_gt_e_); d.br_b1 = raw(i_br_b1_); d.br_b2 = raw(i_br_b2_); d.br_trafo = raw(i_br_trafo_);
@@ -2601,7 +2608,8 @@ void DeviceOuterModel::note_plain_rows(const RowOverrides& ov)
                          k == DL_TRANSFORMER_VOLTAGE_CONTROL;
     size_t n = 0;
     for (size_t m : {ov.masked.size(), ov.pq_buses.size(), ov.vc_tripped.size(), ov.hvdc_off.size(),
-                     ov.gen_bus.size(), ov.lost_p_mw.size(), ov.branch_off.size()}) n = std::max(n, m);
+                     ov.gen_bus.size(), ov.load_bus.size(), ov.branch_ends.size(), ov.lost_p_mw.size(),
+                     ov.branch_off.size()}) n = std::max(n, m);
     const size_t ng = static_cast<size_t>(t_.n_gen), ns = static_cast<size_t>(t_.n_sto), ngr = static_cast<size_t>(t_.n_grp);
     if (ng > 0) n = std::max({n, ov.gen_off.size() / ng, ov.gen_vm.size() / ng});
     if (ns > 0) n = std::max(n, ov.storage_off.size() / ns);
@@ -2642,9 +2650,11 @@ void DeviceOuterModel::note_plain_rows(const RowOverrides& ov)
         changes = changes || any_set(ov.storage_off, r, ns);
         changes = changes || any_row(ov.vc_v_set, r, ngr, [](double v) { return !std::isnan(v); });
         changes = changes || (loads_matter && any_set(ov.load_off, r, nl));
+        changes = changes || (loads_matter && r < ov.load_bus.size() && !ov.load_bus[r].empty());
         if (topo_dependent) {
             const bool opens = r < ov.branch_off.size() && !ov.branch_off[r].empty();
-            changes = changes || opens || has_mask;
+            const bool moves = r < ov.branch_ends.size() && !ov.branch_ends[r].empty();
+            changes = changes || opens || moves || has_mask;
         }
         // masks on spare buses only: still plain (copied from a template, then masked on the device)
         bool real_mask = false;
@@ -2891,6 +2901,11 @@ void DeviceOuterModel::fill_row(const DeviceSlotImage& img, HostRow& hr)
         set_field(hr.f, I("tv_load"), img.tv_load); set_field(hr.u, I("tv_fz"), img.tv_frozen);
         set_field(hr.f, I("tv_fzv"), img.tv_frozen_vm); set_field(hr.u, I("tv_susp"), img.tv_susp);
         set_field(hr.u, I("tv_closed"), img.br_closed);
+        if (img.mv_b1.size() > static_cast<size_t>(t_.n_mv))
+            throw std::logic_error("device outer model: a row moves " + std::to_string(img.mv_b1.size()) +
+                                   " branches, the tables have room for " + std::to_string(t_.n_mv));
+        hr.i[I("tv_mvn")] = static_cast<int>(img.mv_b1.size());
+        set_field(hr.i, I("tv_mv1"), img.mv_b1); set_field(hr.i, I("tv_mv2"), img.mv_b2);
     }
     set_field(hr.f, I("slp"), img.slope);
     set_field(hr.f, I("row_sp"), img.row_sto_p);

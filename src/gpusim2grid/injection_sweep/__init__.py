@@ -93,6 +93,7 @@ from ..contingency_analysis._physical_checks import (
 )
 from ..contingency_analysis._scheduling import (
     SchedulingEngineMixin,
+    positive_int,
 )
 from ..contingency_analysis._scheduling import (
     SchedulingFacadeMixin as SchedulingFacadeMixin,
@@ -294,7 +295,8 @@ class _InjectionSweepSolver(  # pyright: ignore[reportUnusedClass]  # used by gp
         # (consumed by run()); see contingency_analysis's identical pattern.
         self._s = _InjectionSweepSession(
             Ybus, Vinit, Sbus, slack_ids, slack_weights, pv, pq,
-            int(batch_size), int(nb_iter), self._max_iter_base, self._tol_base,
+            positive_int("batch_size", batch_size), positive_int("nb_iter", nb_iter),
+            self._max_iter_base, self._tol_base,
             _normalize_device(device), presolved_v=bool(presolved_v),
             reordering_alg=_resolve_reordering_alg(reordering_alg),
             matching_alg=_resolve_matching_alg(matching_alg),
@@ -331,22 +333,6 @@ class _InjectionSweepSolver(  # pyright: ignore[reportUnusedClass]  # used by gp
         return self
 
     # --- mutable config ---
-    @property
-    def batch_size(self) -> int:
-        return self._s.batch_size
-
-    @batch_size.setter
-    def batch_size(self, value: int) -> None:
-        self._s.batch_size = int(value)
-
-    @property
-    def nb_iter(self) -> int:
-        return self._s.nb_iter
-
-    @nb_iter.setter
-    def nb_iter(self, value: int) -> None:
-        self._s.nb_iter = int(value)
-
     @property
     def scaling_max_voltage_change(self) -> bool:
         """NR step-scaling (mirrors lightsim2grid's own

@@ -148,9 +148,9 @@ def _gpu_n1(c: dict[str,
     from gpusim2grid import ContingencyAnalysisGPU
 
     n_br = c["n_branches"]
-    g = ContingencyAnalysisGPU(c["grid"], precision=None, nb_iter=15, tol_base=1e-10)
+    g = ContingencyAnalysisGPU(c["grid"], precision=None, nb_iter=15, tol_base=1e-10, batch_size=64)
     g.add_contingencies_by_branch_id([[b] for b in range(n_br)])
-    g.compute(batch_size=64)
+    g.compute()
     g.compute_flows()
     V = g.V_results.to_numpy().reshape(n_br, -1)
     or_amps = g.or_amps.to_numpy().reshape(n_br, n_br)

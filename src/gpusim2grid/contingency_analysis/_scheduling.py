@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         TailCalibration,
         TailConfig,
         UnrealisticVoltage,
+        _MultiGridContingencySession,
     )
     from .._options import (
         CudssTailArg,
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
         OwnLuTailOptions,
         RunContext,
     )
-    from .._typing import IntArray, NDArray
+    from .._typing import IntArray, IntLike, NDArray
     from ..enums import (
         LinearSolverKindLike,
         LinearSolverKindName,
@@ -176,7 +177,8 @@ def outer_failure_violations(
 
 
 def unrealistic_voltages_by_row(
-    session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession,
+    session: ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession
+    | _MultiGridContingencySession,
     status: Sequence[int] | IntArray,
 ) -> dict[int, list[UnrealisticVoltage]]:
     """Per row rejected as unrealistic (``status``), the buses it was rejected on:
@@ -263,7 +265,15 @@ class _RemovedTailNames:
 
 #: the compiled session of an engine carrying :class:`SchedulingEngineMixin`
 _SchedSession = TypeVar("_SchedSession", "ContingencyAnalysisSession", "InjectionSweepSession",
-                        "ScenarioSweepSession")
+                        "ScenarioSweepSession", "_MultiGridContingencySession")
+
+
+def positive_int(name: str, value: IntLike) -> int:
+    """``int(value)``, refused below 1 (ValueError naming the option)."""
+    v = int(value)
+    if v < 1:
+        raise ValueError(f"{name} must be >= 1, got {v}")
+    return v
 
 
 class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
@@ -278,6 +288,26 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
         self.nb_iter_per_round = nb_iter_per_round
         self.tol = tol
         self.scheduling = scheduling
+
+    @property
+    def batch_size(self) -> int:
+        """int (>= 1): rows solved together (chunked: the chunk size; continuous: the
+        slots). Takes effect on the next run()."""
+        return self._s.batch_size
+
+    @batch_size.setter
+    def batch_size(self, value: int) -> None:
+        self._s.batch_size = positive_int("batch_size", value)
+
+    @property
+    def nb_iter(self) -> int:
+        """int (>= 1): Newton iterations of a row (with the outer loops: of each inner
+        solve). Takes effect on the next run()."""
+        return self._s.nb_iter
+
+    @nb_iter.setter
+    def nb_iter(self, value: int) -> None:
+        self._s.nb_iter = positive_int("nb_iter", value)
 
     @property
     def scheduling(self) -> SchedulingName:
@@ -564,8 +594,9 @@ class SchedulingEngineMixin(_RemovedTailNames, Generic[_SchedSession]):
         g = self._resolved_tail_config().cudss.group_size if group_size is None else int(group_size)
         if g < 1:
             raise ValueError("group_size must be >= 1")
-        return self._s.calibrate_tail_cudss(
-            int(n_repeat), -1 if batch_size is None else int(batch_size), g)
+        # the multi-grid facade overrides this method: its session has no calibration
+        s = cast("ContingencyAnalysisSession | InjectionSweepSession | ScenarioSweepSession", self._s)
+        return s.calibrate_tail_cudss(int(n_repeat), -1 if batch_size is None else int(batch_size), g)
 
     @property
     def tol(self) -> float:
@@ -617,6 +648,25 @@ class SchedulingFacadeMixin(_RemovedTailNames, Generic[_SchedEngine]):
     (``SchedulingFacadeMixin[_ScenarioSweepSolver]``)."""
 
     _inner: _SchedEngine
+
+    @property
+    def batch_size(self) -> int:
+        """See :attr:`SchedulingEngineMixin.batch_size`. A constructor argument (default
+        512); set it between two :meth:`compute` calls to sweep batch sizes."""
+        return self._inner.batch_size
+
+    @batch_size.setter
+    def batch_size(self, value: int) -> None:
+        self._inner.batch_size = value
+
+    @property
+    def nb_iter(self) -> int:
+        """See :attr:`SchedulingEngineMixin.nb_iter`."""
+        return self._inner.nb_iter
+
+    @nb_iter.setter
+    def nb_iter(self, value: int) -> None:
+        self._inner.nb_iter = value
 
     def effective_options(self) -> OptionsReport:
         """See :meth:`SchedulingEngineMixin.effective_options`."""

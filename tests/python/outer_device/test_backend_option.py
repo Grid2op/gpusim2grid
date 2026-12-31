@@ -192,7 +192,8 @@ def test_device_runs_every_loop(grid_all_loops: Any, facade: int):
             load_q[None, :],
             np.asarray(g.get_gen_target_p())[None, :],
         )
-    obj.compute(batch_size=1)
+    obj.batch_size = 1
+    obj.compute()
     assert int(obj.get_row_status()[0]) == RowStatus.CONVERGED
     (res,) = obj.get_outer_results()
     assert res.status == 0, res.decisions  # OuterLoopStatus STABLE
@@ -216,9 +217,9 @@ def test_host_backend_is_todays_path(grid: Any):
 
     def run(**kw: Any) -> tuple[np.ndarray, np.ndarray]:
         tol: float = TOL_MVA / grid.get_sn_mva()
-        ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, tol=tol, **kw)
+        ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=MAX_IT, tol=tol, **kw, batch_size=3)
         ca.add_contingencies_by_branch_id([[i] for i in range(n_rows)])
-        ca.compute(batch_size=3)
+        ca.compute()
         return np.asarray(ca.get_row_status()), ca.V_results.to_numpy().reshape(n_rows, -1)
 
     st_default, v_default = run()

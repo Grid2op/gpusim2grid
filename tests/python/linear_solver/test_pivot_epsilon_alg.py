@@ -85,12 +85,12 @@ class TestContingencyAnalysisGpuPivotEpsilonAlg:
         branch_data, n_lines, _ = branch_data_arrays(ieee14_grid)
 
         ca = ContingencyAnalysisGPU(grid_tuple, init_from_n_powerflow=False,
-                                    nb_iter=10)
+                                    nb_iter=10, batch_size=5)
         assert ca.pivot_epsilon_alg == 'default'
 
         ca.set_branch_data(*branch_data)
         ca.add_contingencies_by_branch_id([[i] for i in range(min(5, n_lines))])
-        ca.compute(batch_size=5)
+        ca.compute()
         assert np.all(ca.last_residuals() < 100 * residual_atol)
 
     @pytest.mark.parametrize("alg", ['scaled', 'static'])
@@ -104,11 +104,11 @@ class TestContingencyAnalysisGpuPivotEpsilonAlg:
         branch_data, n_lines, _ = branch_data_arrays(ieee14_grid)
 
         ca = ContingencyAnalysisGPU(grid_tuple, init_from_n_powerflow=False,
-                                    nb_iter=10)
+                                    nb_iter=10, batch_size=5)
         ca.pivot_epsilon_alg = alg
         ca.set_branch_data(*branch_data)
         ca.add_contingencies_by_branch_id([[i] for i in range(min(5, n_lines))])
-        ca.compute(batch_size=5)
+        ca.compute()
         assert np.all(ca.last_residuals() < 100 * residual_atol)
 
     def test_invalid_string_raises(self, ieee14_base_case):
@@ -130,13 +130,13 @@ class TestInjectionSweepGpuPivotEpsilonAlg:
         grid_tuple = (d["Ybus"], d["v_init"].copy(), d["Sbus"],
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         sweep = InjectionSweepGPU(grid_tuple, init_from_n_powerflow=False,
-                                  nb_iter=10)
+                                  nb_iter=10, batch_size=2)
         assert sweep.pivot_epsilon_alg == 'default'
 
         p_mw = np.tile(d["Sbus"].real * 100.0, (2, 1))
         q_mvar = np.tile(d["Sbus"].imag * 100.0, (2, 1))
         sweep.set_injections(p_mw, q_mvar, sn_mva=100.0)
-        sweep.compute(batch_size=2)
+        sweep.compute()
         residuals = sweep.last_residuals()
         assert np.all(residuals < 1e-4)
 
@@ -148,12 +148,12 @@ class TestInjectionSweepGpuPivotEpsilonAlg:
         grid_tuple = (d["Ybus"], d["v_init"].copy(), d["Sbus"],
                       d["slack"], d["slack_weights"], d["pv"], d["pq"])
         sweep = InjectionSweepGPU(grid_tuple, init_from_n_powerflow=False,
-                                  nb_iter=10)
+                                  nb_iter=10, batch_size=2)
         sweep.pivot_epsilon_alg = alg
         p_mw = np.tile(d["Sbus"].real * 100.0, (2, 1))
         q_mvar = np.tile(d["Sbus"].imag * 100.0, (2, 1))
         sweep.set_injections(p_mw, q_mvar, sn_mva=100.0)
-        sweep.compute(batch_size=2)
+        sweep.compute()
         residuals = sweep.last_residuals()
         assert np.all(residuals < 1e-4)
 

@@ -25,6 +25,9 @@ callers without a lightsim2grid grid.
 .. autoclass:: gpusim2grid.ScenarioSweepGPU
    :members:
 
+.. autoclass:: gpusim2grid.MultiGridContingencyAnalysisGPU
+   :members:
+
 .. autoclass:: gpusim2grid.AcPfGPU
    :members:
 
@@ -65,7 +68,7 @@ contingency's converged state; the schedule is then continuous (``scheduling=Non
         Action(load_bus={2: -1}),                      # shed load 2
     ])
     ca.add_strategies([(c, [a]) for c in range(3) for a in range(2)])   # or two index arrays
-    ca.compute(batch_size=512)
+    ca.compute()
     rho, branch = ca.get_max_loading()   # per row (contingencies, then strategies): max |I| / limit
     ran = ca.get_strategy_ran()          # which strategies were solved
 
@@ -87,6 +90,9 @@ What an action can do:
   its set-point (its former bus turns PQ when nothing else regulates it); one of a
   voltage-control group leaves its group on that row. Moving the closed end of a half-open
   branch moves its admittance, Kron-reduced onto that end, and the open end stays open;
+- **close a line or a transformer** the base case holds open, at both ends or at one: name the
+  bus of each open end, ``Action(line_bus1={5: b1}, line_bus2={5: b2})`` (an end not named keeps
+  its state: a line open at both ends with one end named is energized from that end only);
 - with ``outer_loops=True``, all of the above: the loops see each row's buses and machines
   (a moved generator's reactive limits on its new bus).
 
@@ -103,8 +109,9 @@ only what the actions lose beyond the contingency. A contingency that did not co
 its strategies the base start.
 
 Not supported (the row is reported in ``get_batch_unsupported_reasons()`` with NaN results,
-never raised for the batch): putting back an element disconnected in the base case, moving
-a storage unit, the slack generator, a generator taking part in the slack or one regulating a
+never raised for the batch): reconnecting a load, a generator, a shunt or a storage unit
+disconnected in the base case, closing a branch onto a substation with no bus in the solved grid
+or, with the outer loops, a transformer whose tap changer regulates, moving a storage unit, the slack generator, a generator taking part in the slack or one regulating a
 remote bus (as lightsim2grid's ScenarioSweep), two actions of one strategy setting different
 buses or values on one element. The full example is ``examples/contingency_x_actions.py``;
 the design and its status are in ``docs/dev_notes/topology_actions_plan.md``.
@@ -119,6 +126,45 @@ the design and its status are in ``docs/dev_notes/topology_actions_plan.md``.
 
 .. automodule:: gpusim2grid.actions
    :members: Action, substation_elements
+
+Several snapshots in one batch
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``MultiGridContingencyAnalysisGPU`` runs the contingency analyses of P solved grids -- the
+snapshots of one network, e.g. a day's -- in one GPU batch. The grids share one Jacobian pattern
+(the union of theirs: one cuDSS analysis / own-LU plan for every snapshot) and the batch's slots,
+so the rows of every snapshot fill the same batch and its tail is paid once instead of P times;
+each grid keeps its own data. **Every row is its own grid's** ``ContingencyAnalysisGPU`` **row**:
+the same status and Newton iterations, the same V to rounding (``reference_slack="grid"`` on
+the single-grid side, ``scheduling="continuous"``, ``handle_disconnected_grid=True``: the
+settings the batch runs with). Results come back per grid, in that grid's own numbering.
+
+.. code-block:: python
+
+    from gpusim2grid import MultiGridContingencyAnalysisGPU
+
+    mg = MultiGridContingencyAnalysisGPU(grids, batch_size=2048, linear_solver="own_lu",
+                                         outer_loops=True, ir_n_steps=1)   # loops on the device
+    mg.add_all_n1_contingencies()            # or one list per grid, or the same list by name
+    mg.compute()
+    V = mg.get_V(p)                          # grid p's rows, its own solver buses
+    status = mg.get_row_status(p)
+    records = mg.get_violations(p)           # with compute_limit_violations=True
+
+The contingencies are given per grid (:meth:`~gpusim2grid.MultiGridContingencyAnalysisGPU.add_contingencies_by_branch_id`,
+each grid's own ids), as one list for every grid by branch name
+(:meth:`~gpusim2grid.MultiGridContingencyAnalysisGPU.add_contingencies_by_name`, row ``k`` of every grid
+is contingency ``k``: ``get_V_across(k)``) or as each grid's N-1. Remedial actions and strategies
+work as on ``ContingencyAnalysisGPU``, one list per grid. With ``outer_loops=True`` the loops run
+on the device (``outer_loops_backend="device"``), every row resuming from where its grid's own
+solve left them.
+
+What it does not take yet, refused at construction rather than solved differently: the host
+outer-loop backend, the tap-changer and shunt outer loops (PhaseControl,
+TransformerVoltageControl, ShuntVoltageControl), gradients, the physical checks,
+``redistribute_slack``, array (tuple) grids; rows tripping static generators, storage units,
+SVCs or HVDC lines. The full list, with what each would take, is § 4 of
+``docs/dev_notes/multi_network_plan.md``. The example is ``examples/multi_grid_day.py``.
 
 Batch scheduling
 ~~~~~~~~~~~~~~~~
@@ -159,7 +205,7 @@ Jacobian from the forward and rebuilds them in the backward (see below).
     ca = ContingencyAnalysisGPU(grid, nb_iter=8, scheduling="continuous",
                                 nb_iter_per_round=1)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_branches)])
-    ca.compute(batch_size=512)
+    ca.compute()
     ca.get_row_status()        # RowStatus per contingency
     ca.get_row_iterations()    # Newton iterations each one ran
     ca.timings.occupancy
@@ -186,15 +232,15 @@ the same rows are in that run's ``timings.to_dict()["options"]``.
     import gpusim2grid
     from gpusim2grid import ContingencyAnalysisGPU, OwnLuOptions
 
-    ca = ContingencyAnalysisGPU(grid, linear_solver="own_lu",
+    ca = ContingencyAnalysisGPU(grid, batch_size=4096, linear_solver="own_lu",
                                 linear_solver_options=OwnLuOptions(top=True, low_rank=True))
-    ca.compute(batch_size=4096)
+    ca.compute()
     print(ca.effective_options())        # e.g. "own_lu.low_rank  True  argument  True  8211 of ..."
 
     # for every facade of the process (arguments still win), or for one block only
     gpusim2grid.set_default_options(linear_solver="own_lu", linear_solver_options={"top": True})
     with gpusim2grid.options(async_timers=True):
-        ca.compute(batch_size=4096)
+        ca.compute()
 
 .. autoclass:: gpusim2grid.OwnLuOptions
 
@@ -239,8 +285,8 @@ low-rank residual check, a dump of the Jacobians. Nothing is printed.
 
 .. code-block:: python
 
-    ca = ContingencyAnalysisGPU(grid, outer_loops=True, diagnostics={"profile": True})
-    ca.compute(batch_size=4096)
+    ca = ContingencyAnalysisGPU(grid, batch_size=4096, outer_loops=True, diagnostics={"profile": True})
+    ca.compute()
     d = ca.diagnostic_data()
     print(d)                                         # one table per source
     d["outer/host", "check ReactiveLimits"]          # ms over the run
@@ -292,7 +338,7 @@ explicit-array (tuple) mode.
     grid.ac_pf(V0, 30, 1e-8)
     ca = ContingencyAnalysisGPU(grid, outer_loops=True, nb_iter=30)
     ca.add_contingencies_by_branch_id([[i] for i in range(n_branches)])
-    ca.compute(batch_size=512)
+    ca.compute()
     ca.get_outer_results()[0].nb_outer_iterations
 
 .. warning::
@@ -529,7 +575,7 @@ Quick start:
     # the injections above. An empty list means "nothing tripped this row".
     sweep.set_topology([[], [3], [], [3, 40]])
 
-    V_batch = sweep.compute(batch_size=512)   # DLPack (n_scenarios, n_bus)
+    V_batch = sweep.compute()   # DLPack (n_scenarios, n_bus)
     residuals = sweep.last_residuals()
     disconnected = sweep.get_disconnected()   # which rows were skipped (NaN)
 

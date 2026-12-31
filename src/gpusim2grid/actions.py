@@ -29,7 +29,8 @@ hashable, comparable::
 ``-1`` on one end of a line or transformer opens that end only: the branch stays energized
 from its other end and keeps its charging (lightsim2grid's ``deactivate_powerline_side1``, a
 contingency's ``branch_ids_side1``, OpenLoadFlow's breaker opening at one end); on both ends the
-branch trips. ``ContingencyAnalysisGPU.set_actions`` runs actions in batch
+branch trips. A bus on an open end closes it (name both ends of a branch open at both).
+``ContingencyAnalysisGPU.set_actions`` runs actions in batch
 (docs/dev_notes/topology_actions_plan.md).
 """
 
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BUS_FIELDS",
     "DISCONNECTED",
+    "OTHER_END",
     "VALUE_FIELDS",
     "Action",
     "ElementRef",
@@ -180,7 +182,8 @@ class Action:
         """The action putting the elements of substation ``sub`` on the target partition
         ``groups`` (elements sharing a bus), ``disconnected`` ones on no bus.
 
-        Every element of the substation (``substation_elements``) must be listed, once. Each
+        Every connected element of the substation (``substation_elements``) must be listed, once; a
+        disconnected one may be, and is reconnected on its group's bus. Each
         bus in use now is kept by the group holding most of its elements (ties: the earlier
         group); a group keeps at most one bus; the groups left take the free local buses in
         order. Elements already where they go are not named in the action."""
@@ -189,9 +192,13 @@ class Action:
         expected = set(substation_elements(grid, sub))
         if len(set(listed)) != len(listed):
             raise ValueError("an element is listed twice in the partition")
-        if set(listed) != expected:
-            missing = sorted(expected - set(listed))
-            extra = sorted(set(listed) - expected)
+        missing = sorted(expected - set(listed))
+        others = set(listed) - expected
+        if others:  # disconnected now: of this substation?
+            subs = element_substations(grid)
+            others = {e for e in others if subs.get(e) != sub}
+        extra = sorted(others)
+        if missing or extra:
             raise ValueError(
                 f"the partition of substation {sub} must list its elements exactly: "
                 f"missing {missing}, not in it {extra}"
@@ -261,19 +268,21 @@ class Action:
                     raise ValueError(f"trafo_ratio[{el}] = {v}: a ratio must be positive")
 
     def apply_to(self, grid: LSGrid) -> None:
-        """Make the action's lightsim2grid calls on ``grid`` (``change_bus*``, ``deactivate_*``,
-        ``change_ratio_trafo``, ``change_shift_trafo_deg``): what a row of the batch solves.
+        """Make the action's lightsim2grid calls on ``grid`` (``change_bus*``, ``reactivate_*``,
+        ``deactivate_*``, ``change_ratio_trafo``, ``change_shift_trafo_deg``): what a row of the batch solves.
+
+        An element end that is disconnected is reconnected where the action places it
+        (``reactivate_*``: ``change_bus*`` alone leaves it open).
 
         A branch end the action moves never closes the other end: a half-open branch stays
         half-open, as a switch move leaves it (lightsim2grid's ``change_bus*`` alone would
         reconnect it, grid2op's ``set_bus``); that end is opened again after the move."""
         placed: set[ElementRef] = {(name, el) for name, el, bus in self.bus_items() if bus != DISCONNECTED}
         moved_branches: set[ElementRef] = {
-            (_OTHER_END[name], el) for name, el in placed if name in _OTHER_END
+            (OTHER_END[name], el) for name, el in placed if name in OTHER_END
         } - placed
-        open_before: set[ElementRef] = {
-            ref for ref, _, bus in _element_ends(grid) if ref in moved_branches and bus == DISCONNECTED
-        }
+        open_now: set[ElementRef] = {ref for ref, _, bus in _element_ends(grid) if bus == DISCONNECTED}
+        open_before: set[ElementRef] = open_now & moved_branches
         # one end opens alone (since lightsim2grid 1.3.2 ``deactivate_*_side*`` opens both ends
         # while the grid synchronises them, its default); the grid's setting is put back
         synch = bool(grid.get_synch_status_both_side())
@@ -283,6 +292,8 @@ class Action:
             # other end of its branch would close that end again
             for name, el, bus in self.bus_items():
                 if bus != DISCONNECTED:
+                    if (name, el) in open_now:
+                        getattr(grid, _REACTIVATE[name])(int(el))
                     getattr(grid, _CHANGE_BUS[name])(int(el), int(bus))
             for name, el, bus in self.bus_items():
                 if bus == DISCONNECTED:
@@ -298,7 +309,7 @@ class Action:
 
 
 #: the other end of a branch end
-_OTHER_END: dict[str, str] = {
+OTHER_END: dict[str, str] = {
     "line_bus1": "line_bus2",
     "line_bus2": "line_bus1",
     "trafo_bus1": "trafo_bus2",
@@ -325,6 +336,9 @@ _DEACTIVATE: dict[str, str] = {
     "sgen_bus": "deactivate_sgen",
     "shunt_bus": "deactivate_shunt",
     "storage_bus": "deactivate_storage",
+}
+_REACTIVATE: dict[str, str] = {
+    name: call.replace("deactivate", "reactivate") for name, call in _DEACTIVATE.items()
 }
 
 

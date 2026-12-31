@@ -58,7 +58,7 @@ def test_branch_values_match_lightsim2grid(settings: dict[str, Any], solver_atol
     ca.add_contingencies_by_branch_id(ctgs)
     ca.set_actions(actions)
     ca.add_strategies(strategies)
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     assert ca.n_spare_buses == 0
     V = batch_V_global(ca, len(ctgs) + len(strategies), grid.total_bus())
     for r, (c, (a,)) in enumerate(strategies):
@@ -82,8 +82,7 @@ def test_compiled_values_match_a_fresh_copy_per_action():
     assert len(ca._compiled) == len(actions)
     for a, got in zip(actions, ca._compiled, strict=True):
         want = compile_action(grid, a, n_lines)
-        assert got.branch_y == want.branch_y
-        assert got.base_y == want.base_y
+        assert got.values == want.values and got.values
 
 
 def test_flows_use_the_rows_branch_values(solver_atol: float):
@@ -98,7 +97,7 @@ def test_flows_use_the_rows_branch_values(solver_atol: float):
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     ca.compute_flows()
     nb = nn(ca.n_branches)
     or_ka: np.ndarray = ca.or_amps.to_numpy().reshape(2, nb) * 1e-3  # A -> kA
@@ -128,7 +127,7 @@ def test_current_violation_of_the_changed_transformer(factor: float, violates: b
     ca.set_actions([a])
     ca.add_strategies([(0, [0])])
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     _, ref = oracle(grid, action=a)
     ref_ka: float = float(np.asarray(ref.get_trafo_res1()[3])[0])
     rec = [
@@ -157,7 +156,7 @@ def test_changed_branch_results_read_only_their_rows(monkeypatch: pytest.MonkeyP
     ca.set_actions(_actions(grid))
     ca.add_strategies([(c, [a]) for c in range(2) for a in range(4)])
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     expected = (ca.get_violation_counts(), ca.get_violations(), ca.get_max_loading())
 
     def every_row(self: ContingencyAnalysisGPU) -> Any:
@@ -183,7 +182,7 @@ def test_result_rows_select_the_rows():
     ca.set_actions(_actions(grid))
     ca.add_strategies([(c, [a]) for c in range(2) for a in range(4)])
     ca.set_limits_from_grid()
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     every = slice(None)
     for rows, part in ((ResultRows.CONTINGENCIES, slice(0, 2)), (ResultRows.STRATEGIES, slice(2, None))):
         counts, all_counts = ca.get_violation_counts(rows), ca.get_violation_counts()

@@ -36,7 +36,7 @@ def _block_args(rows: list[int], branches: list[int]) -> tuple[np.ndarray, ...]:
 def _solved_session() -> Any:
     ca = make_ca(case14(), {}, batch_size=BATCH)
     ca.add_contingencies_by_branch_id([[3], [10]])
-    ca.compute(batch_size=BATCH)
+    ca.compute()
     return ca._inner._s
 
 
